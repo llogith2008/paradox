@@ -1,4 +1,4 @@
-"""Tests for HKUDS/CLI-Anything & cli-hub safe integration inside JARVIS."""
+"""Tests for HKUDS/CLI-Anything & cli-hub safe integration inside PARADOX."""
 
 from __future__ import annotations
 
@@ -9,10 +9,10 @@ from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
-from jarvis.apps.cli_anything import find_cli_hub, run_cli_anything, validate_cli_args
-from jarvis.memory.store import MemoryStore
-from jarvis.server.app import create_app
-from jarvis.tools import build_default_registry
+from paradox.apps.cli_anything import find_cli_hub, run_cli_anything, validate_cli_args
+from paradox.memory.store import MemoryStore
+from paradox.server.app import create_app
+from paradox.tools import build_default_registry
 
 
 def test_cli_hub_binary_and_safety_validation(tmp_path: Path) -> None:
@@ -24,7 +24,7 @@ def test_cli_hub_binary_and_safety_validation(tmp_path: Path) -> None:
     assert toks == ["render", "--output", "scene.png", "--json"]
 
     # Saved personal data files & OS paths must be blocked
-    for bad_arg in ("~/.jarvis/memory.db", "/home/logith/.jarvis/.env", "/etc/passwd", "~/Documents/../.jarvis/settings.json"):
+    for bad_arg in ("~/.paradox/memory.db", "/home/logith/.paradox/.env", "/etc/passwd", "~/Documents/../.paradox/settings.json"):
         bad_ok, _, reason = validate_cli_args(bad_arg)
         assert bad_ok is False
         assert reason
@@ -44,7 +44,7 @@ def test_cli_anything_tools_and_confirmation_gates(tmp_path: Path) -> None:
     assert gated_inst.requires_confirmation is True
 
     # CLI_APP_RUN blocks saved-data arguments and confirmation-gates destructive verbs
-    blocked_run = asyncio.run(registry.execute("CLI_APP_RUN", {"name": "blender", "args": "open ~/.jarvis/memory.db"}))
+    blocked_run = asyncio.run(registry.execute("CLI_APP_RUN", {"name": "blender", "args": "open ~/.paradox/memory.db"}))
     assert blocked_run.ok is False
 
     gated_del = asyncio.run(registry.execute("CLI_APP_RUN", {"name": "blender", "args": "delete cube"}, confirmed=False))
@@ -52,9 +52,9 @@ def test_cli_anything_tools_and_confirmation_gates(tmp_path: Path) -> None:
 
     # Safe mocked execution parses JSON cleanly without shell=True
     with (
-        patch("jarvis.apps.cli_anything._resolve_cli_binary", return_value=("/tmp/cli-anything-gimp", "gimp")),
+        patch("paradox.apps.cli_anything._resolve_cli_binary", return_value=("/tmp/cli-anything-gimp", "gimp")),
         patch(
-            "jarvis.apps.cli_anything.subprocess.run",
+            "paradox.apps.cli_anything.subprocess.run",
             return_value=subprocess.CompletedProcess([], 0, stdout='{"status": "exported", "width": 800}', stderr=""),
         ),
     ):

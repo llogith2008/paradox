@@ -1,9 +1,9 @@
-"""Regression tests for parsing <tool_call>, single-tool JSON, and jarvis-plan blocks."""
+"""Regression tests for parsing <tool_call>, single-tool JSON, and paradox-plan blocks."""
 
 from __future__ import annotations
 
-import jarvis.tools  # noqa: F401
-from jarvis.planner.engine import parse_plan_from_response
+import paradox.tools  # noqa: F401
+from paradox.planner.engine import parse_plan_from_response
 
 
 def test_parse_tool_call_tags_and_single_json() -> None:

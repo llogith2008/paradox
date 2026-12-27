@@ -8,14 +8,14 @@ from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
-from jarvis.ai.base import ModelResponse
-from jarvis.blender import create_blender_model
-from jarvis.memory.store import MemoryStore
-from jarvis.planner.engine import TaskPlanner
-from jarvis.research.interactive_browser import actions_require_confirmation, parse_browser_actions
-from jarvis.server.app import create_app
-from jarvis.tools import build_default_registry
-from jarvis.tools.base import ToolResult, ToolSpec
+from paradox.ai.base import ModelResponse
+from paradox.blender import create_blender_model
+from paradox.memory.store import MemoryStore
+from paradox.planner.engine import TaskPlanner
+from paradox.research.interactive_browser import actions_require_confirmation, parse_browser_actions
+from paradox.server.app import create_app
+from paradox.tools import build_default_registry
+from paradox.tools.base import ToolResult, ToolSpec
 
 
 def test_blender_visual_self_check_refines_geometry(tmp_path: Path) -> None:
@@ -53,8 +53,8 @@ def test_blender_visual_self_check_refines_geometry(tmp_path: Path) -> None:
         return type("Proc", (), {"returncode": 0, "stdout": "OK", "stderr": ""})()
 
     with (
-        patch("jarvis.blender.bridge.find_blender", return_value="/snap/bin/blender"),
-        patch("jarvis.blender.bridge.subprocess.run", side_effect=_fake_blender_run),
+        patch("paradox.blender.bridge.find_blender", return_value="/snap/bin/blender"),
+        patch("paradox.blender.bridge.subprocess.run", side_effect=_fake_blender_run),
     ):
         res = asyncio.run(
             create_blender_model(
@@ -99,7 +99,7 @@ def test_adaptive_planner_recovery_succeeds(tmp_path: Path) -> None:
             txt = messages[0].content
             if "Error/Summary: Locked" in txt:
                 return ModelResponse(
-                    text='```jarvis-plan\n{"mode":"plan","goal":"recover","steps":[{"tool":"FAKE_UNLOCK","args":{},"reason":"unlock"},{"tool":"FAKE_WORK","args":{},"reason":"retry"}]}\n```',
+                    text='```paradox-plan\n{"mode":"plan","goal":"recover","steps":[{"tool":"FAKE_UNLOCK","args":{},"reason":"unlock"},{"tool":"FAKE_WORK","args":{},"reason":"retry"}]}\n```',
                     provider="gemini",
                     model="fake",
                     latency_ms=5,
@@ -126,19 +126,19 @@ def test_clipboard_browser_and_tray_tools(tmp_path: Path) -> None:
     store = MemoryStore(db_path=tmp_path / "cb.db")
     registry = build_default_registry(store, plugins_dir=tmp_path / "plugins", screenshots_dir=tmp_path / "shots")
 
-    with patch("jarvis.tools.clipboard_tools.read_clipboard_sync", return_value={"ok": True, "text": "TypeError: foo()", "backend": "gtk3"}):
+    with patch("paradox.tools.clipboard_tools.read_clipboard_sync", return_value={"ok": True, "text": "TypeError: foo()", "backend": "gtk3"}):
         rd = asyncio.run(registry.execute("CLIPBOARD_READ", {}))
     assert rd.ok is True
     assert "TypeError" in rd.summary
 
-    with patch("jarvis.tools.clipboard_tools.write_clipboard_sync", return_value={"ok": True, "chars": 11, "backend": "gtk3"}):
+    with patch("paradox.tools.clipboard_tools.write_clipboard_sync", return_value={"ok": True, "chars": 11, "backend": "gtk3"}):
         wr = asyncio.run(registry.execute("CLIPBOARD_WRITE", {"text": "Hello World"}))
     assert wr.ok is True
 
     acts = parse_browser_actions('[{"action":"click","text":"Purchase Order"}]')
     assert actions_require_confirmation(acts, submit=False) is True
 
-    with patch("jarvis.tools.web_tools.is_online", return_value=True):
+    with patch("paradox.tools.web_tools.is_online", return_value=True):
         # SSRF blocked on localhost
         bad_url = asyncio.run(registry.execute("BROWSER_INTERACT", {"url": "http://127.0.0.1:8765/api/health"}))
         assert bad_url.ok is False
@@ -154,7 +154,7 @@ def test_clipboard_browser_and_tray_tools(tmp_path: Path) -> None:
         assert gated.requires_confirmation is True
 
         with patch(
-            "jarvis.research.interactive_browser.interact_browser_page",
+            "paradox.research.interactive_browser.interact_browser_page",
             return_value={
                 "ok": True,
                 "url": "https://example.com",
@@ -197,17 +197,17 @@ def test_server_phase8_health_and_tray_endpoint(tmp_path: Path) -> None:
         names = {t["name"] for t in client.get("/api/tools").json()["tools"]}
         assert {"CLIPBOARD_READ", "CLIPBOARD_WRITE", "BROWSER_INTERACT", "TRAY_LAUNCH", "SCREEN_TYPE_ANSWER"}.issubset(names)
 
-        with patch("jarvis.server.app.launch_tray_dock", return_value={"ok": True, "applet": "tray_applet.py"}):
+        with patch("paradox.server.app.launch_tray_dock", return_value={"ok": True, "applet": "tray_applet.py"}):
             tr = client.post("/api/tray/launch").json()
         assert tr["ok"] is True
 
     import py_compile
-    tray_file = Path(__file__).resolve().parent.parent / "jarvis" / "desktop" / "tray_applet.py"
+    tray_file = Path(__file__).resolve().parent.parent / "paradox" / "desktop" / "tray_applet.py"
     py_compile.compile(str(tray_file), doraise=True)
 
 
 def test_type_code_text_auto_indent_and_chunking() -> None:
-    from jarvis.vision.input_ctrl import LinuxInputController
+    from paradox.vision.input_ctrl import LinuxInputController
 
     ctrl = LinuxInputController()
     sent: list[dict] = []
@@ -215,7 +215,7 @@ def test_type_code_text_auto_indent_and_chunking() -> None:
     with (
         patch.object(ctrl, "is_wayland", return_value=True),
         patch.object(ctrl, "_send_portal_cmd", side_effect=lambda cmd: (sent.append(cmd), (True, ""))[1]),
-        patch("jarvis.vision.input_ctrl.time.sleep", return_value=None),
+        patch("paradox.vision.input_ctrl.time.sleep", return_value=None),
     ):
         ok, err = ctrl.type_code_text("def f():\n    return 1", auto_indent_editor=True, delay_ms=5)
         assert ok is True and err == ""
@@ -234,14 +234,14 @@ def test_type_code_text_auto_indent_and_chunking() -> None:
 
 
 def test_screen_type_answer_flow_and_integrity_guard(tmp_path: Path) -> None:
-    from jarvis.ai.router import ModelRouter
-    from jarvis.config import JarvisSettings
-    from jarvis.vision.camera import CameraManager
-    from jarvis.vision.input_ctrl import LinuxInputController
-    from jarvis.vision.screen import ScreenCaptureManager
+    from paradox.ai.router import ModelRouter
+    from paradox.config import ParadoxSettings
+    from paradox.vision.camera import CameraManager
+    from paradox.vision.input_ctrl import LinuxInputController
+    from paradox.vision.screen import ScreenCaptureManager
 
     store = MemoryStore(db_path=tmp_path / "sta.db")
-    router = ModelRouter(JarvisSettings())
+    router = ModelRouter(ParadoxSettings())
     screen_mgr = ScreenCaptureManager(output_dir=tmp_path / "shots")
     input_ctrl = LinuxInputController()
     camera_mgr = CameraManager(output_dir=tmp_path / "cam")
@@ -270,16 +270,16 @@ def test_screen_type_answer_flow_and_integrity_guard(tmp_path: Path) -> None:
 
     with patch.object(screen_mgr, "capture_screen", return_value=fake_shot):
         # 1. Integrity guard refuses proctored/graded exam or CAPTCHA screens
-        with patch("jarvis.tools.vision_tools.extract_ocr_text", return_value="Proctored Certification Exam - Question 1"):
+        with patch("paradox.tools.vision_tools.extract_ocr_text", return_value="Proctored Certification Exam - Question 1"):
             refused = asyncio.run(registry.execute("SCREEN_TYPE_ANSWER", {"text": "print(1)"}, confirmed=True))
         assert refused.ok is False
         assert "Refused" in refused.summary
 
         # 2. Practice page: Vision AI solves code, locates editor, and pauses for confirmation
         with (
-            patch("jarvis.tools.vision_tools.extract_ocr_text", return_value="Python Practice: Write add(a, b)"),
+            patch("paradox.tools.vision_tools.extract_ocr_text", return_value="Python Practice: Write add(a, b)"),
             patch(
-                "jarvis.tools.vision_tools.VisionScreenAnalyzer.identify_ui_target",
+                "paradox.tools.vision_tools.VisionScreenAnalyzer.identify_ui_target",
                 return_value={"found": True, "x": 500, "y": 320, "confidence": 0.94},
             ),
         ):
@@ -293,7 +293,7 @@ def test_screen_type_answer_flow_and_integrity_guard(tmp_path: Path) -> None:
 
         # 3. Confirmed execution clicks editor and types code via real keystrokes
         with (
-            patch("jarvis.tools.vision_tools.extract_ocr_text", return_value="Python Practice: Write add(a, b)"),
+            patch("paradox.tools.vision_tools.extract_ocr_text", return_value="Python Practice: Write add(a, b)"),
             patch.object(input_ctrl, "click", return_value=(True, "")) as mock_click,
             patch.object(input_ctrl, "type_code_text", return_value=(True, "")) as mock_type,
         ):
@@ -312,7 +312,7 @@ def test_screen_type_answer_flow_and_integrity_guard(tmp_path: Path) -> None:
 
 def test_wayland_portal_worker_syntax_and_click_scaling() -> None:
     import ast
-    from jarvis.vision.input_ctrl import _PORTAL_INPUT_WORKER, LinuxInputController
+    from paradox.vision.input_ctrl import _PORTAL_INPUT_WORKER, LinuxInputController
 
     tree = ast.parse(_PORTAL_INPUT_WORKER)
     assert tree is not None

@@ -1,4 +1,4 @@
-"""Tests for JARVIS SKILL.md loader, parallel subagent workflow, MCP client, and checklist/question tools."""
+"""Tests for PARADOX SKILL.md loader, parallel subagent workflow, MCP client, and checklist/question tools."""
 
 from __future__ import annotations
 
@@ -7,10 +7,10 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
-from jarvis.skills import discover_skills, list_skills_summary, load_skill_content
-from jarvis.tools.agent_tools import register_agent_tools
-from jarvis.tools.base import ToolRegistry
-from jarvis.tools.mcp_tools import register_mcp_tools
+from paradox.skills import discover_skills, list_skills_summary, load_skill_content
+from paradox.tools.agent_tools import register_agent_tools
+from paradox.tools.base import ToolRegistry
+from paradox.tools.mcp_tools import register_mcp_tools
 
 
 def test_skill_loader_discovers_and_loads_builtin_skills() -> None:
@@ -90,8 +90,8 @@ def test_mcp_tools_add_and_list_servers(tmp_path: Path) -> None:
 
 
 def test_visual_audit_pptx_structural(tmp_path: Path) -> None:
-    from jarvis.research.pptx_designer import create_pptx_deck
-    from jarvis.research.visual_audit import audit_visual_document
+    from paradox.research.pptx_designer import create_pptx_deck
+    from paradox.research.visual_audit import audit_visual_document
 
     out_pptx = tmp_path / "audit_test.pptx"
     asyncio.run(
@@ -109,8 +109,8 @@ def test_visual_audit_pptx_structural(tmp_path: Path) -> None:
 
 
 def test_all_11_skills_and_web_builder(tmp_path: Path) -> None:
-    from jarvis.knowledge import needs_reasoning_model, select_knowledge_playbooks
-    from jarvis.research.web_builder import build_modern_website
+    from paradox.knowledge import needs_reasoning_model, select_knowledge_playbooks
+    from paradox.research.web_builder import build_modern_website
 
     skills = discover_skills()
     for expected in (
@@ -141,7 +141,7 @@ def test_all_11_skills_and_web_builder(tmp_path: Path) -> None:
 
 
 def test_engineering_reference_skill_and_reference_sheet_pdf() -> None:
-    from jarvis.research.pdf_designer import render_reference_sheet_html
+    from paradox.research.pdf_designer import render_reference_sheet_html
 
     spec = load_skill_content("engineering-reference")
     assert spec is not None
@@ -159,10 +159,10 @@ def test_engineering_reference_skill_and_reference_sheet_pdf() -> None:
 
 
 def test_tool_equipped_subagent_and_context_compaction(tmp_path: Path) -> None:
-    from jarvis.ai.router import ModelRouter
-    from jarvis.config import JarvisSettings
-    from jarvis.memory.context import ConversationManager
-    from jarvis.memory.store import MemoryStore
+    from paradox.ai.router import ModelRouter
+    from paradox.config import ParadoxSettings
+    from paradox.memory.context import ConversationManager
+    from paradox.memory.store import MemoryStore
 
     call_n = 0
 
@@ -180,7 +180,7 @@ def test_tool_equipped_subagent_and_context_compaction(tmp_path: Path) -> None:
     assert "LOAD_SKILL" in r.data["tools_used"]
 
     store = MemoryStore(db_path=tmp_path / "m.db")
-    eng = ConversationManager(store=store, router=ModelRouter(JarvisSettings()), settings=JarvisSettings())
+    eng = ConversationManager(store=store, router=ModelRouter(ParadoxSettings()), settings=ParadoxSettings())
     msgs = [{"id": i, "role": "user" if i % 2 == 0 else "assistant", "content": f"Turn {i} details"} for i in range(20)]
     tail, summary = eng._compact_history(msgs, keep_tail=6)
     assert len(tail) == 6
@@ -188,9 +188,9 @@ def test_tool_equipped_subagent_and_context_compaction(tmp_path: Path) -> None:
 
 
 def test_branched_coding_subagent_and_generate_image(tmp_path: Path, monkeypatch) -> None:
-    from jarvis.ai.router import ModelRouter
-    from jarvis.config import JarvisSettings
-    from jarvis.tools.doc_tools import register_doc_tools
+    from paradox.ai.router import ModelRouter
+    from paradox.config import ParadoxSettings
+    from paradox.tools.doc_tools import register_doc_tools
 
     async def _fake_coder(*, system_prompt, messages, temperature=0.3, reasoning_mode=True):
         assert "Isolated workspace directory:" in system_prompt
@@ -209,9 +209,9 @@ def test_branched_coding_subagent_and_generate_image(tmp_path: Path, monkeypatch
         return {"ok": True, "path": str(output_path or fake_img), "source": "mock"}
 
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
-    monkeypatch.setattr("jarvis.research.visual_gen.generate_ai_image", _fake_gen_img)
+    monkeypatch.setattr("paradox.research.visual_gen.generate_ai_image", _fake_gen_img)
     doc_reg = ToolRegistry()
-    register_doc_tools(doc_reg, ModelRouter(JarvisSettings()))
+    register_doc_tools(doc_reg, ModelRouter(ParadoxSettings()))
     r_img = asyncio.run(doc_reg.execute("GENERATE_IMAGE", {"prompt": "Futuristic solar boat", "folder": "~/Downloads"}))
     assert r_img.ok is True
     assert doc_reg.get("GENERATE_IMAGE") is not None

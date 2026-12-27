@@ -1,9 +1,9 @@
 """Tests for voice utilities and Linux host telemetry."""
 
-from jarvis.config import VoiceSettings
-from jarvis.system.telemetry import collect_telemetry, format_telemetry_summary
-from jarvis.voice.manager import is_stop_phrase, parse_wake_command
-from jarvis.voice.tts import clean_text_for_speech, rate_float_to_edge_str
+from paradox.config import VoiceSettings
+from paradox.system.telemetry import collect_telemetry, format_telemetry_summary
+from paradox.voice.manager import is_stop_phrase, parse_wake_command
+from paradox.voice.tts import clean_text_for_speech, rate_float_to_edge_str
 
 
 def test_speech_text_cleanup_and_rate() -> None:
@@ -19,8 +19,8 @@ def test_speech_text_cleanup_and_rate() -> None:
 
 
 def test_wake_word_and_stop_phrase() -> None:
-    assert parse_wake_command("Hey Jarvis, epdi irukka?", require_wake=True) == (True, "epdi irukka?")
-    assert parse_wake_command("Jarvis what is the time", require_wake=True) == (True, "what is the time")
+    assert parse_wake_command("Hey Paradox, epdi irukka?", require_wake=True) == (True, "epdi irukka?")
+    assert parse_wake_command("Paradox what is the time", require_wake=True) == (True, "what is the time")
     assert parse_wake_command("Random background chatter", require_wake=True) == (False, "")
     assert parse_wake_command("Random command", require_wake=False) == (True, "Random command")
 

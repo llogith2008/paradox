@@ -9,15 +9,15 @@ from fastapi.testclient import TestClient
 from PIL import Image, ImageDraw
 from pypdf import PdfReader
 
-from jarvis.ai.base import ModelResponse
-from jarvis.ai.router import ModelRouter
-from jarvis.config import JarvisSettings
-from jarvis.memory.store import MemoryStore
-from jarvis.research.browser import _extract_html_content, browse_page
-from jarvis.research.images import _sync_download_and_validate
-from jarvis.research.pdf_designer import render_magazine_html, render_pdf_from_html
-from jarvis.server.app import create_app
-from jarvis.tools import build_default_registry
+from paradox.ai.base import ModelResponse
+from paradox.ai.router import ModelRouter
+from paradox.config import ParadoxSettings
+from paradox.memory.store import MemoryStore
+from paradox.research.browser import _extract_html_content, browse_page
+from paradox.research.images import _sync_download_and_validate
+from paradox.research.pdf_designer import render_magazine_html, render_pdf_from_html
+from paradox.server.app import create_app
+from paradox.tools import build_default_registry
 
 
 def _make_photo_data_uri(color=(20, 120, 220)) -> tuple[bytes, str]:
@@ -79,11 +79,11 @@ def test_image_validation_rejects_tiny_icons(tmp_path: Path, monkeypatch) -> Non
             self.content = content
             self.status_code = status_code
 
-    monkeypatch.setattr("jarvis.research.images.requests.get", lambda *a, **kw: _FakeResp(tiny_bytes))
+    monkeypatch.setattr("paradox.research.images.requests.get", lambda *a, **kw: _FakeResp(tiny_bytes))
     assert _sync_download_and_validate({"url": "https://example.org/tiny.png"}, tmp_path) is None
 
     big_bytes, _ = _make_photo_data_uri()
-    monkeypatch.setattr("jarvis.research.images.requests.get", lambda *a, **kw: _FakeResp(big_bytes))
+    monkeypatch.setattr("paradox.research.images.requests.get", lambda *a, **kw: _FakeResp(big_bytes))
     saved = _sync_download_and_validate({"url": "https://example.org/photo.jpg", "alt": "Big Photo"}, tmp_path)
     assert saved is not None
     assert saved["width"] == 600
@@ -119,7 +119,7 @@ def test_magazine_html_to_chrome_pdf_and_case_study_tool(tmp_path: Path, monkeyp
 
     # Test CREATE_CASE_STUDY tool wired with mocked deep_research_topic
     store = MemoryStore(db_path=tmp_path / "mem.db")
-    router = ModelRouter(JarvisSettings())
+    router = ModelRouter(ParadoxSettings())
 
     async def _fake_gen(*, system_prompt, messages, temperature=None):
         return ModelResponse(
@@ -139,8 +139,8 @@ def test_magazine_html_to_chrome_pdf_and_case_study_tool(tmp_path: Path, monkeyp
         }
 
     router.generate = _fake_gen  # type: ignore[method-assign]
-    monkeypatch.setattr("jarvis.tools.doc_tools.deep_research_topic", _fake_deep)
-    monkeypatch.setattr("jarvis.tools.doc_tools.is_online", lambda: True)
+    monkeypatch.setattr("paradox.tools.doc_tools.deep_research_topic", _fake_deep)
+    monkeypatch.setattr("paradox.tools.doc_tools.is_online", lambda: True)
 
     registry = build_default_registry(store, router=router)
     res = asyncio.run(

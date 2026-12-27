@@ -14,12 +14,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 COPY pyproject.toml ./
-COPY jarvis ./jarvis
+COPY paradox ./paradox
 
 RUN pip install --upgrade pip && pip install .
 
-RUN mkdir -p /root/.jarvis
+RUN mkdir -p /root/.paradox
 
 EXPOSE 8765
 
-CMD ["sh", "-c", "uvicorn jarvis.server.app:app --host 0.0.0.0 --port ${PORT:-8765}"]
+CMD ["sh", "-c", "uvicorn paradox.server.app:app --host 0.0.0.0 --port ${PORT:-8765}"]

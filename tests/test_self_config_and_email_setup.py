@@ -1,4 +1,4 @@
-"""Tests for JARVIS self-configuration, email setup, memory tools, and secret redaction."""
+"""Tests for PARADOX self-configuration, email setup, memory tools, and secret redaction."""
 
 from __future__ import annotations
 
@@ -11,11 +11,11 @@ from unittest.mock import patch
 import pytest
 from fastapi.testclient import TestClient
 
-from jarvis.config import JarvisSettings, load_settings, mask_secret, update_env_vars
-from jarvis.memory.store import MemoryStore
-from jarvis.planner.engine import ActiveTask, PlannedStep
-from jarvis.server.app import create_app
-from jarvis.tools import build_default_registry
+from paradox.config import ParadoxSettings, load_settings, mask_secret, update_env_vars
+from paradox.memory.store import MemoryStore
+from paradox.planner.engine import ActiveTask, PlannedStep
+from paradox.server.app import create_app
+from paradox.tools import build_default_registry
 
 
 def test_update_env_vars_allowlist_and_permissions(tmp_path: Path) -> None:
@@ -46,7 +46,7 @@ def test_self_configure_email_settings_and_memory_tools(tmp_path: Path) -> None:
     env_file = tmp_path / ".env"
     settings_file = tmp_path / "settings.json"
     store = MemoryStore(db_path=tmp_path / "self.db")
-    settings = JarvisSettings()
+    settings = ParadoxSettings()
     events: list[dict] = []
 
     registry = build_default_registry(
@@ -73,8 +73,8 @@ def test_self_configure_email_settings_and_memory_tools(tmp_path: Path) -> None:
 
         # 2) Confirmed execution writes .env, updates user_info:email memory, and checks IMAP
         with (
-            patch("jarvis.tools.self_tools.is_online", return_value=True),
-            patch("jarvis.tools.self_tools._verify_email_connection_sync", return_value={"ok": True, "address": "logith@outlook.com", "imap_host": "outlook.office365.com"}),
+            patch("paradox.tools.self_tools.is_online", return_value=True),
+            patch("paradox.tools.self_tools._verify_email_connection_sync", return_value={"ok": True, "address": "logith@outlook.com", "imap_host": "outlook.office365.com"}),
         ):
             res = asyncio.run(
                 registry.execute(
@@ -153,8 +153,8 @@ def test_task_redaction_and_integrations_api_endpoints(tmp_path: Path) -> None:
 
     with patch.dict(os.environ, {}, clear=False), TestClient(app) as client:
         with (
-            patch("jarvis.server.app.is_online", return_value=True),
-            patch("jarvis.server.app._verify_email_connection_sync", return_value={"ok": True, "address": "logith@gmail.com", "imap_host": "imap.gmail.com"}),
+            patch("paradox.server.app.is_online", return_value=True),
+            patch("paradox.server.app._verify_email_connection_sync", return_value={"ok": True, "address": "logith@gmail.com", "imap_host": "imap.gmail.com"}),
         ):
             post_res = client.post(
                 "/api/config/email",

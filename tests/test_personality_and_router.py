@@ -3,15 +3,15 @@
 import asyncio
 import pytest
 
-from jarvis.ai.base import AIProvider, ChatMessage, ModelResponse, ProviderError
-from jarvis.ai.personality import build_system_prompt, detect_language_style, detect_mood
-from jarvis.ai.router import ModelRouter
-from jarvis.config import JarvisSettings
+from paradox.ai.base import AIProvider, ChatMessage, ModelResponse, ProviderError
+from paradox.ai.personality import build_system_prompt, detect_language_style, detect_mood
+from paradox.ai.router import ModelRouter
+from paradox.config import ParadoxSettings
 
 
 def test_language_detection() -> None:
     assert detect_language_style("Open my schedule for tomorrow") == "english"
-    assert detect_language_style("Epdi irukka Jarvis, nalla irukkiya?") == "tanglish"
+    assert detect_language_style("Epdi irukka Paradox, nalla irukkiya?") == "tanglish"
     assert detect_language_style("வணக்கம் ஜார்விஸ், எப்படி இருக்கீங்க?") == "tamil"
 
 
@@ -57,7 +57,7 @@ class _OkProvider(AIProvider):
 
 
 def test_router_automatic_fallback() -> None:
-    settings = JarvisSettings(
+    settings = ParadoxSettings(
         primary_provider="gemini",
         primary_model="gemini-3.1-flash-lite",
         fallback_provider="nvidia",
@@ -76,7 +76,7 @@ def test_router_automatic_fallback() -> None:
 
 
 def test_router_emergency_backup_when_primary_and_fallback_same_failing() -> None:
-    settings = JarvisSettings(
+    settings = ParadoxSettings(
         primary_provider="gemini",
         primary_model="gemini-3.1-flash-lite",
         fallback_provider="gemini",

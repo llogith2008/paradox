@@ -11,13 +11,13 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 from pptx import Presentation
 
-from jarvis.blender import build_blender_wrapper_script, validate_blender_script
-from jarvis.memory.store import MemoryStore
-from jarvis.research.pptx_designer import create_pptx_deck
-from jarvis.research.youtube import extract_youtube_video_id, fetch_youtube_transcript
-from jarvis.server.app import create_app
-from jarvis.system.routines import pop_due_routines
-from jarvis.tools import build_default_registry
+from paradox.blender import build_blender_wrapper_script, validate_blender_script
+from paradox.memory.store import MemoryStore
+from paradox.research.pptx_designer import create_pptx_deck
+from paradox.research.youtube import extract_youtube_video_id, fetch_youtube_transcript
+from paradox.server.app import create_app
+from paradox.system.routines import pop_due_routines
+from paradox.tools import build_default_registry
 
 
 def test_blender_ast_safety_and_wrapper(tmp_path: Path) -> None:
@@ -28,7 +28,7 @@ def test_blender_ast_safety_and_wrapper(tmp_path: Path) -> None:
     assert ok_good is True
 
     # Must block access to saved personal data files & dangerous host calls
-    ok_bad_mem, reason_mem = validate_blender_script("x = '~/.jarvis/memory.db'")
+    ok_bad_mem, reason_mem = validate_blender_script("x = '~/.paradox/memory.db'")
     assert ok_bad_mem is False
     assert "protected" in reason_mem.lower()
 
@@ -55,7 +55,7 @@ def test_youtube_transcript_and_pptx_deck(tmp_path: Path) -> None:
     assert extract_youtube_video_id("bad") is None
 
     with patch(
-        "jarvis.research.youtube._fetch_transcript_sync",
+        "paradox.research.youtube._fetch_transcript_sync",
         return_value={"ok": True, "video_id": "dQw4w9WgXcQ", "segments_count": 2, "char_count": 25, "transcript": "Hello world Python guide"},
     ):
         tr = asyncio.run(fetch_youtube_transcript("https://youtu.be/dQw4w9WgXcQ"))
@@ -67,7 +67,7 @@ def test_youtube_transcript_and_pptx_deck(tmp_path: Path) -> None:
         create_pptx_deck(
             output_path=out_pptx,
             title="Cloud Architecture",
-            subtitle="JARVIS Presentation",
+            subtitle="PARADOX Presentation",
             slides_data=[
                 {"heading": "Overview", "bullets": ["Scalable services", "Zero-downtime deploys"]},
                 {"heading": "Security", "bullets": ["Least privilege", "Encrypted transport"]},
@@ -94,7 +94,7 @@ def test_routines_calendar_aec_and_dev_safety(tmp_path: Path) -> None:
     assert saved_rt.ok is True
 
     now_local = datetime(2026, 12, 12, 8, 5)
-    with patch("jarvis.system.routines.send_desktop_notification", return_value=True):
+    with patch("paradox.system.routines.send_desktop_notification", return_value=True):
         due1 = pop_due_routines(store, now_local=now_local)
         due2 = pop_due_routines(store, now_local=now_local)
     assert len(due1) == 1
@@ -117,8 +117,8 @@ def test_routines_calendar_aec_and_dev_safety(tmp_path: Path) -> None:
     assert listed_cal.ok is True
     assert any(ev["title"] == "Project Review" for ev in listed_cal.data["events"])
 
-    # Dev tools must block saved personal data directory (~/.jarvis)
-    from jarvis.config import DATA_DIR
+    # Dev tools must block saved personal data directory (~/.paradox)
+    from paradox.config import DATA_DIR
     bad_dev = asyncio.run(registry.execute("CODE_DIAGNOSE", {"project_dir": str(DATA_DIR)}))
     assert bad_dev.ok is False
 
@@ -196,7 +196,7 @@ def test_server_phase7_endpoints_and_backup(tmp_path: Path) -> None:
 
 def test_stream_executes_plan_even_with_leading_prose(tmp_path: Path) -> None:
     import json as _json
-    from jarvis.ai.base import ChatMessage, ModelResponse
+    from paradox.ai.base import ChatMessage, ModelResponse
 
     app = create_app(
         db_path=tmp_path / "stream_plan.db",
@@ -215,7 +215,7 @@ def test_stream_executes_plan_even_with_leading_prose(tmp_path: Path) -> None:
     async def _fake_stream(*, system_prompt: str, messages: list[ChatMessage]):
         chunks = [
             "I can check your system right now.\n\n",
-            "```jarvis-plan\n",
+            "```paradox-plan\n",
             '{"mode": "plan", "goal": "Inspect system", "steps": [{"tool": "SYSTEM_INFO", "args": {}, "reason": "test"}]}',
             "\n```",
         ]
@@ -227,9 +227,9 @@ def test_stream_executes_plan_even_with_leading_prose(tmp_path: Path) -> None:
 
     with TestClient(app) as client:
         with (
-            patch("jarvis.ai.router.ModelRouter.stream_generate", side_effect=_fake_stream),
-            patch("jarvis.ai.router.ModelRouter.generate", side_effect=_fake_generate),
-            patch("jarvis.voice.tts.TTSEngine.synthesize_mp3", return_value=b""),
+            patch("paradox.ai.router.ModelRouter.stream_generate", side_effect=_fake_stream),
+            patch("paradox.ai.router.ModelRouter.generate", side_effect=_fake_generate),
+            patch("paradox.voice.tts.TTSEngine.synthesize_mp3", return_value=b""),
         ):
             resp = client.post("/api/chat/stream", json={"message": "check system", "source": "text"})
         assert resp.status_code == 200
@@ -238,5 +238,5 @@ def test_stream_executes_plan_even_with_leading_prose(tmp_path: Path) -> None:
         assert done["task"] is not None
         assert done["task"]["status"] == "completed"
         assert done["task"]["steps"][0]["tool"] == "SYSTEM_INFO"
-        assert "jarvis-plan" not in done["assistant_message"]["content"]
+        assert "paradox-plan" not in done["assistant_message"]["content"]
 

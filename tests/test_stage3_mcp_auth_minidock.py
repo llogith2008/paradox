@@ -10,15 +10,15 @@ from pathlib import Path
 
 from fastapi.testclient import TestClient
 
-from jarvis.mcp.client import MCPClientManager
-from jarvis.memory.store import MemoryStore
-from jarvis.server.app import create_app
-from jarvis.tools import build_default_registry
+from paradox.mcp.client import MCPClientManager
+from paradox.memory.store import MemoryStore
+from paradox.server.app import create_app
+from paradox.tools import build_default_registry
 
 
 def test_stage3_lan_bearer_auth_middleware(tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.setenv("JARVIS_API_TOKEN", "secret-lan-token-123")
-    monkeypatch.setenv("JARVIS_AUTH_ALLOW_LOCALHOST", "0")
+    monkeypatch.setenv("PARADOX_API_TOKEN", "secret-lan-token-123")
+    monkeypatch.setenv("PARADOX_AUTH_ALLOW_LOCALHOST", "0")
 
     app = create_app(
         db_path=tmp_path / "auth.db",
@@ -90,7 +90,7 @@ for line in sys.stdin:
 
 
 def test_stage3_minidock_v2_compiles() -> None:
-    tray_file = Path(__file__).resolve().parent.parent / "jarvis" / "desktop" / "tray_applet.py"
+    tray_file = Path(__file__).resolve().parent.parent / "paradox" / "desktop" / "tray_applet.py"
     py_compile.compile(str(tray_file), doraise=True)
     src = tray_file.read_text(encoding="utf-8")
     assert "/api/chat/stream" in src

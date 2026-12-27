@@ -5,13 +5,13 @@ from pathlib import Path
 
 from fastapi.testclient import TestClient
 
-from jarvis.ai.base import ModelResponse
-from jarvis.config import JarvisSettings
-from jarvis.memory.store import MemoryStore
-from jarvis.ai.router import ModelRouter
-from jarvis.server.app import create_app
-from jarvis.tools import WebSessionState, build_default_registry
-from jarvis.tools.web_tools import _is_safe_public_url
+from paradox.ai.base import ModelResponse
+from paradox.config import ParadoxSettings
+from paradox.memory.store import MemoryStore
+from paradox.ai.router import ModelRouter
+from paradox.server.app import create_app
+from paradox.tools import WebSessionState, build_default_registry
+from paradox.tools.web_tools import _is_safe_public_url
 
 
 def test_ssrf_url_validation_and_search_result_memory(tmp_path: Path, monkeypatch) -> None:
@@ -30,7 +30,7 @@ def test_ssrf_url_validation_and_search_result_memory(tmp_path: Path, monkeypatc
         ],
     )
     opened: list[str] = []
-    monkeypatch.setattr("jarvis.tools.web_tools._open_in_browser", lambda u: (opened.append(u) or True, f"Opened {u}"))
+    monkeypatch.setattr("paradox.tools.web_tools._open_in_browser", lambda u: (opened.append(u) or True, f"Opened {u}"))
 
     registry = build_default_registry(store, web_state=web_state)
     res = asyncio.run(registry.execute("OPEN_URL", {"result_index": 2}))
@@ -41,7 +41,7 @@ def test_ssrf_url_validation_and_search_result_memory(tmp_path: Path, monkeypatc
 def test_formatted_pdf_docx_assignment_and_read_pdf(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     store = MemoryStore(db_path=tmp_path / "mem.db")
-    router = ModelRouter(JarvisSettings())
+    router = ModelRouter(ParadoxSettings())
 
     async def _fake_gen(*, system_prompt, messages, temperature=None):
         return ModelResponse(
@@ -100,7 +100,7 @@ def test_formatted_pdf_docx_assignment_and_read_pdf(tmp_path: Path, monkeypatch)
 
 
 def test_whatsapp_find_and_confirmation_gate(tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.setattr("jarvis.tools.whatsapp_tools.is_online", lambda: True)
+    monkeypatch.setattr("paradox.tools.whatsapp_tools.is_online", lambda: True)
     store = MemoryStore(db_path=tmp_path / "mem.db")
     store.upsert_memory("whatsapp_contacts", "Amma", "+919876543210")
 

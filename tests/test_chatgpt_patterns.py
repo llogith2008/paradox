@@ -6,12 +6,12 @@ import asyncio
 from datetime import datetime
 from pathlib import Path
 
-from jarvis.ai.personality import build_system_prompt
-from jarvis.config import JarvisSettings
-from jarvis.memory.store import MemoryStore
-from jarvis.system.routines import _matches_day
-from jarvis.tools import build_default_registry
-from jarvis.tools.base import ToolRegistry, ToolResult, ToolSpec
+from paradox.ai.personality import build_system_prompt
+from paradox.config import ParadoxSettings
+from paradox.memory.store import MemoryStore
+from paradox.system.routines import _matches_day
+from paradox.tools import build_default_registry
+from paradox.tools.base import ToolRegistry, ToolResult, ToolSpec
 
 
 def test_tool_envelope_retries_timeout_and_secret_redaction(tmp_path: Path) -> None:
@@ -47,7 +47,7 @@ def test_tool_envelope_retries_timeout_and_secret_redaction(tmp_path: Path) -> N
 
 
 def test_runtime_personality_and_theme_settings(tmp_path: Path) -> None:
-    settings = JarvisSettings()
+    settings = ParadoxSettings()
     store = MemoryStore(tmp_path / "mem.db")
     reg = build_default_registry(store, settings=settings, settings_path=tmp_path / "settings.json")
 

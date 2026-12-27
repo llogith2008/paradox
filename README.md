@@ -1,4 +1,4 @@
-# J.A.R.V.I.S — Linux Neural Command Center
+# P.A.R.A.D.O.X — Linux Neural Command Center
 
 A local-first, modular-monolith **Personal AI Operating System for Linux** built with FastAPI, WebSockets, SQLite (`FTS5`), Playwright, Linux `AT-SPI2`, Whisper/Edge-TTS, and Blender 3D integration.
 
@@ -32,7 +32,7 @@ A local-first, modular-monolith **Personal AI Operating System for Linux** built
 
 ## Project Overview
 
-`jarvis-linux` (`pyproject.toml`, v`0.1.0`) is a Python 3.11+ desktop assistant server and holographic browser HUD (`http://127.0.0.1:8765`) designed specifically for Linux desktops (Ubuntu/GNOME, X11/Wayland). It combines multi-provider LLM routing, a 167-tool execution registry, persistent SQLite memory with `FTS5` search, voice I/O, desktop UI automation, WhatsApp Web messaging/monitoring, and Blender 3D asset & Cycles rendering pipelines.
+`paradox-linux` (`pyproject.toml`, v`0.1.0`) is a Python 3.11+ desktop assistant server and holographic browser HUD (`http://127.0.0.1:8765`) designed specifically for Linux desktops (Ubuntu/GNOME, X11/Wayland). It combines multi-provider LLM routing, a 167-tool execution registry, persistent SQLite memory with `FTS5` search, voice I/O, desktop UI automation, WhatsApp Web messaging/monitoring, and Blender 3D asset & Cycles rendering pipelines.
 
 ---
 
@@ -40,9 +40,9 @@ A local-first, modular-monolith **Personal AI Operating System for Linux** built
 
 **Problem:** Most open-source AI assistants are either chat-only wrappers or Windows-specific (`UIA COM`), lack persistent local memory, cannot inspect/control Linux desktop windows safely, and fail when asked to create complex 3D assets from raw code.
 
-**Solution:** JARVIS implements a unified **Modular Monolith + Client-Server + Multi-Provider Agent** architecture on Linux:
+**Solution:** PARADOX implements a unified **Modular Monolith + Client-Server + Multi-Provider Agent** architecture on Linux:
 - **Multi-provider LLM routing** (`Gemini`, `NVIDIA NIM`, `Groq`, custom OpenAI-compatible endpoints) with automatic fallback.
-- **Native Linux integration** via `AT-SPI2` (`jarvis/apps/atspi_bridge.py`), `MPRIS` media control, PipeWire AEC (`jarvis/voice/aec.py`), and Wayland/X11 screen/input bridges.
+- **Native Linux integration** via `AT-SPI2` (`paradox/apps/atspi_bridge.py`), `MPRIS` media control, PipeWire AEC (`paradox/voice/aec.py`), and Wayland/X11 screen/input bridges.
 - **Sandboxed execution** with AST-validated Blender `bpy` scripts, home-scoped file tools, and confirmation-gated outbound actions.
 
 ---
@@ -50,25 +50,25 @@ A local-first, modular-monolith **Personal AI Operating System for Linux** built
 ## Key Features & Implementation Status
 
 ### Fully Implemented
-- **Holographic Web HUD & Desktop Applets**: FastAPI static UI (`jarvis/server/static/`), WebSocket live telemetry/state stream, floating QML orb (`jarvis/desktop/floating_orb.py`), system tray applet, and Circle-to-Search overlay (`jarvis/desktop/circle_overlay.py`).
-- **Multi-Provider AI Brain & Planner**: `ModelRouter` (`jarvis/ai/router.py`), adaptive personality & language modes (`English`, `Tamil`, `Tanglish` in `jarvis/ai/personality.py`), DAG planner & failure replanner (`jarvis/planner/engine.py`).
-- **167-Tool Ecosystem**: Registered across 23 modules in `jarvis/tools/` covering files, apps, deep UI inspection (`AT-SPI2`), web search/Playwright browser, PDF/PPTX/chart/web builders, reminders, routines, calendar (`icalendar`), clipboard, and MCP servers (`jarvis/mcp/client.py`).
-- **WhatsApp Web Bridge & 5-Min Monitor**: Persistent Playwright session (`jarvis/whatsapp/bridge.py`) for `WHATSAPP_STATUS`, `WHATSAPP_FIND`, `WHATSAPP_READ`, `WHATSAPP_DIGEST`, confirmation-gated `WHATSAPP_SEND`, and background polling (`WHATSAPP_MONITOR_START` / `STOP` in `jarvis/server/app.py`).
+- **Holographic Web HUD & Desktop Applets**: FastAPI static UI (`paradox/server/static/`), WebSocket live telemetry/state stream, floating QML orb (`paradox/desktop/floating_orb.py`), system tray applet, and Circle-to-Search overlay (`paradox/desktop/circle_overlay.py`).
+- **Multi-Provider AI Brain & Planner**: `ModelRouter` (`paradox/ai/router.py`), adaptive personality & language modes (`English`, `Tamil`, `Tanglish` in `paradox/ai/personality.py`), DAG planner & failure replanner (`paradox/planner/engine.py`).
+- **167-Tool Ecosystem**: Registered across 23 modules in `paradox/tools/` covering files, apps, deep UI inspection (`AT-SPI2`), web search/Playwright browser, PDF/PPTX/chart/web builders, reminders, routines, calendar (`icalendar`), clipboard, and MCP servers (`paradox/mcp/client.py`).
+- **WhatsApp Web Bridge & 5-Min Monitor**: Persistent Playwright session (`paradox/whatsapp/bridge.py`) for `WHATSAPP_STATUS`, `WHATSAPP_FIND`, `WHATSAPP_READ`, `WHATSAPP_DIGEST`, confirmation-gated `WHATSAPP_SEND`, and background polling (`WHATSAPP_MONITOR_START` / `STOP` in `paradox/server/app.py`).
 - **Blender 3D Studio & Asset Pipeline**:
-  - `BLENDER_SEARCH_ASSET` & `BLENDER_IMPORT_ASSET`: Searches 522+ free CC0 PolyHaven 3D models (`jarvis/blender/assets.py`) and renders them in Blender Cycles.
+  - `BLENDER_SEARCH_ASSET` & `BLENDER_IMPORT_ASSET`: Searches 522+ free CC0 PolyHaven 3D models (`paradox/blender/assets.py`) and renders them in Blender Cycles.
   - `BLENDER_GENERATE_3D`: Text-to-3D `.glb` pipeline supporting **Tripo3D API**, **Meshy v2 API**, and free ZeroGPU fallback (`FLUX.1-schnell` / `Z-Image-Turbo` / `FLUX.1-merged` -> `Hunyuan3D-2` / `TripoSG`).
-  - `BLENDER_CREATE` & `BLENDER_RENDER_PREVIEW`: AST-validated `bpy` modeling (`jarvis/blender/bridge.py`).
+  - `BLENDER_CREATE` & `BLENDER_RENDER_PREVIEW`: AST-validated `bpy` modeling (`paradox/blender/bridge.py`).
 
 ### Partially Implemented / Setup-Dependent (`PENDING_FEATURES.md`)
-- **Android ADB Bridge (`jarvis/tools/phone_tools.py`)**: Tool code (`PHONE_LIST`, `PHONE_SCREENSHOT`, `PHONE_OPEN_APP`) is implemented; requires installing `android-tools-adb` and enabling USB/Wireless debugging on the phone.
-- **Blender Live Window Bridge (`BLENDER_LIVE`)**: Code and add-on (`jarvis/blender/jarvis_blender_addon.py`) are implemented; requires running `BLENDER_INSTALL_ADDON` and enabling the add-on inside Blender GUI.
-- **External Google Calendar Feed**: Local `~/.jarvis/calendar.ics` works out of the box; remote feed sync requires setting `CALENDAR_ICS_URL` in `~/.jarvis/.env`.
+- **Android ADB Bridge (`paradox/tools/phone_tools.py`)**: Tool code (`PHONE_LIST`, `PHONE_SCREENSHOT`, `PHONE_OPEN_APP`) is implemented; requires installing `android-tools-adb` and enabling USB/Wireless debugging on the phone.
+- **Blender Live Window Bridge (`BLENDER_LIVE`)**: Code and add-on (`paradox/blender/paradox_blender_addon.py`) are implemented; requires running `BLENDER_INSTALL_ADDON` and enabling the add-on inside Blender GUI.
+- **External Google Calendar Feed**: Local `~/.paradox/calendar.ics` works out of the box; remote feed sync requires setting `CALENDAR_ICS_URL` in `~/.paradox/.env`.
 
 ---
 
 ## System Architecture
 
-JARVIS uses a **Modular Monolith + Client-Server** architecture centered on a single `FastAPI` + `uvicorn` process (`jarvis/server/app.py`) with async background tickers.
+PARADOX uses a **Modular Monolith + Client-Server** architecture centered on a single `FastAPI` + `uvicorn` process (`paradox/server/app.py`) with async background tickers.
 
 ### Overall System Architecture
 
@@ -76,25 +76,25 @@ JARVIS uses a **Modular Monolith + Client-Server** architecture centered on a si
 flowchart TD
     subgraph ClientLayer["Client & Desktop Interfaces"]
         HUD["Web HUD (HTML/CSS/JS + WebSocket)"]
-        Orb["Floating Orb / System Tray (jarvis/desktop/)"]
+        Orb["Floating Orb / System Tray (paradox/desktop/)"]
     end
 
-    subgraph ServerLayer["FastAPI Backend (jarvis/server/app.py)"]
+    subgraph ServerLayer["FastAPI Backend (paradox/server/app.py)"]
         HTTP["REST Endpoints (/api/*)"]
         WS["WebSocket Hub (/ws)"]
         Ticker["Background Ticker (Reminders, Routines, WhatsApp Monitor)"]
     end
 
     subgraph CoreLayer["Cognitive & Orchestration Core"]
-        Convo["Conversation Manager (jarvis/memory/context.py)"]
-        Router["ModelRouter (jarvis/ai/router.py)"]
-        Planner["DAG Planner (jarvis/planner/engine.py)"]
-        Registry["ToolRegistry - 167 Tools (jarvis/tools/)"]
+        Convo["Conversation Manager (paradox/memory/context.py)"]
+        Router["ModelRouter (paradox/ai/router.py)"]
+        Planner["DAG Planner (paradox/planner/engine.py)"]
+        Registry["ToolRegistry - 167 Tools (paradox/tools/)"]
     end
 
-    subgraph StorageLayer["Local OS Storage (~/.jarvis/)"]
+    subgraph StorageLayer["Local OS Storage (~/.paradox/)"]
         DB[("SQLite + FTS5 (memory.db)")]
-        Env["OS-Local Secrets (~/.jarvis/.env, chmod 600)"]
+        Env["OS-Local Secrets (~/.paradox/.env, chmod 600)"]
         WAProf["Playwright Profile (whatsapp_profile/)"]
     end
 
@@ -190,7 +190,7 @@ sequenceDiagram
             WA-->>Ticker: Recent chat previews
             opt New message preview detected
                 Ticker->>Hub: broadcast("system_alert", kind="whatsapp")
-                Ticker->>OS: notify-send "JARVIS WhatsApp"
+                Ticker->>OS: notify-send "PARADOX WhatsApp"
             end
         end
     end
@@ -204,37 +204,37 @@ Verified from `requirements.txt`, `pyproject.toml`, `Dockerfile`, and source imp
 
 | Category | Technology | Actual Purpose in Project |
 | :--- | :--- | :--- |
-| **Backend & API** | `FastAPI`, `uvicorn[standard]`, `Pydantic` | Async HTTP REST API, SSE streaming, WebSocket hub (`jarvis/server/app.py`) |
+| **Backend & API** | `FastAPI`, `uvicorn[standard]`, `Pydantic` | Async HTTP REST API, SSE streaming, WebSocket hub (`paradox/server/app.py`) |
 | **HTTP Clients** | `httpx`, `requests` | Async/sync calls to Gemini, NVIDIA, Groq, PolyHaven, Tripo3D, Meshy, HF Spaces |
-| **Database** | `sqlite3` (stdlib) + `FTS5` | Persistent memory, chat history, reminders, routines, macros, audit logs (`jarvis/memory/store.py`) |
-| **AI / LLM Providers** | Gemini REST/SSE, NVIDIA NIM, Groq, Custom OpenAI-compatible | Chat, tool calling, image/video analysis (`jarvis/ai/`) |
-| **Voice I/O** | `faster-whisper`, `edge-tts`, `PipeWire` | Local speech-to-text, text-to-speech, acoustic echo cancellation (`jarvis/voice/`) |
-| **Browser & WhatsApp** | `playwright`, `beautifulsoup4`, `ddgs` | Interactive/headless browser, WhatsApp Web bridge, web search (`jarvis/whatsapp/`, `jarvis/research/`) |
-| **Vision & Desktop** | `mss`, `opencv-python-headless`, `pillow`, `pytesseract`, `psutil`, `AT-SPI2` | Screen capture, camera, OCR, telemetry, Linux window/UI automation (`jarvis/vision/`, `jarvis/apps/`) |
-| **Document & Media** | `pypdf`, `python-docx`, `reportlab`, `python-pptx`, `youtube-transcript-api`, `icalendar` | PDF/DOCX/PPTX creation, YouTube study extraction, `.ics` calendar (`jarvis/research/`, `jarvis/tools/`) |
-| **3D Studio** | `Blender` (`/snap/bin/blender`), PolyHaven API, Tripo3D/Meshy/Hunyuan3D-2 | Cycles rendering, CC0 `.gltf` import, Text-to-3D `.glb` generation (`jarvis/blender/`) |
-| **CLI & Testing** | `cli-anything-hub`, `pytest` | Dynamic CLI app discovery (`jarvis/apps/cli_anything.py`), automated unit testing (`tests/`) |
+| **Database** | `sqlite3` (stdlib) + `FTS5` | Persistent memory, chat history, reminders, routines, macros, audit logs (`paradox/memory/store.py`) |
+| **AI / LLM Providers** | Gemini REST/SSE, NVIDIA NIM, Groq, Custom OpenAI-compatible | Chat, tool calling, image/video analysis (`paradox/ai/`) |
+| **Voice I/O** | `faster-whisper`, `edge-tts`, `PipeWire` | Local speech-to-text, text-to-speech, acoustic echo cancellation (`paradox/voice/`) |
+| **Browser & WhatsApp** | `playwright`, `beautifulsoup4`, `ddgs` | Interactive/headless browser, WhatsApp Web bridge, web search (`paradox/whatsapp/`, `paradox/research/`) |
+| **Vision & Desktop** | `mss`, `opencv-python-headless`, `pillow`, `pytesseract`, `psutil`, `AT-SPI2` | Screen capture, camera, OCR, telemetry, Linux window/UI automation (`paradox/vision/`, `paradox/apps/`) |
+| **Document & Media** | `pypdf`, `python-docx`, `reportlab`, `python-pptx`, `youtube-transcript-api`, `icalendar` | PDF/DOCX/PPTX creation, YouTube study extraction, `.ics` calendar (`paradox/research/`, `paradox/tools/`) |
+| **3D Studio** | `Blender` (`/snap/bin/blender`), PolyHaven API, Tripo3D/Meshy/Hunyuan3D-2 | Cycles rendering, CC0 `.gltf` import, Text-to-3D `.glb` generation (`paradox/blender/`) |
+| **CLI & Testing** | `cli-anything-hub`, `pytest` | Dynamic CLI app discovery (`paradox/apps/cli_anything.py`), automated unit testing (`tests/`) |
 
 ---
 
 ## Project Directory Structure
 
 ```text
-jarvis-hackathon/
+paradox-hackathon/
 ├── .env.example              # Safe environment variable template (no real keys)
 ├── .gitignore                # Excludes .venv, .env, *.db, caches, logs
 ├── CLOUD_DEPLOY.md           # Docker / Render / Railway deployment instructions
 ├── Dockerfile                # Python 3.12-slim container image
 ├── PENDING_FEATURES.md       # Optional system setups (ADB, Blender add-on, ICS URL)
 ├── README.md                 # Project documentation
-├── docker-compose.yml        # Container service + persistent /root/.jarvis volume
-├── launch_jarvis.sh          # Portable launcher (starts uvicorn + opens Chrome/browser)
+├── docker-compose.yml        # Container service + persistent /root/.paradox volume
+├── launch_paradox.sh          # Portable launcher (starts uvicorn + opens Chrome/browser)
 ├── pyproject.toml            # Project metadata & pytest configuration
 ├── requirements.txt          # Python dependencies
 ├── docs/
 │   ├── API_AND_SECURITY.md   # Env vars, personal data isolation, new API guide
 │   └── DEVELOPMENT_EVOLUTION.md # Day-by-day build timeline & evaluation metrics
-├── jarvis/
+├── paradox/
 │   ├── ai/                   # ModelRouter, Gemini/NVIDIA/Groq/Custom providers, personality
 │   ├── apps/                 # AT-SPI2 desktop bridge, MPRIS media, CLI-Anything bridge
 │   ├── blender/              # bpy studio wrapper, PolyHaven & AI 3D (.glb) pipeline, live add-on
@@ -260,17 +260,17 @@ jarvis-hackathon/
 
 ## Core Modules
 
-- **`jarvis/config.py`**: Resolves `DATA_DIR` (`~/.jarvis` or `JARVIS_DATA_DIR`), loads `.env` files, and persists `settings.json`.
-- **`jarvis/server/app.py`**: Initializes `MemoryStore`, `ModelRouter`, `ToolRegistry`, `WhatsAppBridge`, `ConversationManager`, and background loops (`_telemetry_ticker`, `_reminder_ticker`).
-- **`jarvis/ai/router.py`**: Routes streaming/non-streaming chat and vision requests with automatic provider fallback.
-- **`jarvis/tools/__init__.py`**: Registers all 167 tools and redacts sensitive token patterns in tool outputs.
-- **`jarvis/blender/assets.py`**: Implements `search_polyhaven_models`, `import_polyhaven_model`, and `generate_ai_3d_model`.
+- **`paradox/config.py`**: Resolves `DATA_DIR` (`~/.paradox` or `PARADOX_DATA_DIR`), loads `.env` files, and persists `settings.json`.
+- **`paradox/server/app.py`**: Initializes `MemoryStore`, `ModelRouter`, `ToolRegistry`, `WhatsAppBridge`, `ConversationManager`, and background loops (`_telemetry_ticker`, `_reminder_ticker`).
+- **`paradox/ai/router.py`**: Routes streaming/non-streaming chat and vision requests with automatic provider fallback.
+- **`paradox/tools/__init__.py`**: Registers all 167 tools and redacts sensitive token patterns in tool outputs.
+- **`paradox/blender/assets.py`**: Implements `search_polyhaven_models`, `import_polyhaven_model`, and `generate_ai_3d_model`.
 
 ---
 
 ## Database Architecture
 
-JARVIS uses a single local SQLite database (`~/.jarvis/memory.db`) managed by `MemoryStore` (`jarvis/memory/store.py`) with 9 tables plus an `FTS5` virtual table (`memories_fts`) synced via triggers:
+PARADOX uses a single local SQLite database (`~/.paradox/memory.db`) managed by `MemoryStore` (`paradox/memory/store.py`) with 9 tables plus an `FTS5` virtual table (`memories_fts`) synced via triggers:
 
 ```mermaid
 erDiagram
@@ -354,9 +354,9 @@ erDiagram
 
 ## API Documentation
 
-### Authentication Model (`jarvis/server/app.py`)
-- **Localhost default**: When `JARVIS_API_TOKEN` is unset, or when `JARVIS_AUTH_ALLOW_LOCALHOST=1` (default) and the client is `127.0.0.1` / `::1` / `localhost`, requests are allowed locally.
-- **Token auth**: When `JARVIS_API_TOKEN` is set, non-localhost requests must supply `Authorization: Bearer <token>`, `?token=<token>`, or a `jarvis_token` cookie (verified with `hmac.compare_digest`).
+### Authentication Model (`paradox/server/app.py`)
+- **Localhost default**: When `PARADOX_API_TOKEN` is unset, or when `PARADOX_AUTH_ALLOW_LOCALHOST=1` (default) and the client is `127.0.0.1` / `::1` / `localhost`, requests are allowed locally.
+- **Token auth**: When `PARADOX_API_TOKEN` is set, non-localhost requests must supply `Authorization: Bearer <token>`, `?token=<token>`, or a `paradox_token` cookie (verified with `hmac.compare_digest`).
 
 ### Key HTTP & WebSocket Endpoints
 
@@ -386,7 +386,7 @@ erDiagram
 | `POST` | `/api/tasks/confirm` | Approve or reject confirmation-gated tool calls | Local / Token |
 | `WS` | `/ws` | Real-time bidirectional events (state, alerts, TTS, telemetry) | Local / Token |
 
-Full route definitions are in [`jarvis/server/app.py`](jarvis/server/app.py).
+Full route definitions are in [`paradox/server/app.py`](paradox/server/app.py).
 
 ---
 
@@ -412,13 +412,13 @@ playwright install chromium
 Never commit `.env` files to Git. Store secrets strictly on your local machine:
 
 ```bash
-mkdir -p ~/.jarvis
-chmod 700 ~/.jarvis
-cp .env.example ~/.jarvis/.env
-chmod 600 ~/.jarvis/.env
+mkdir -p ~/.paradox
+chmod 700 ~/.paradox
+cp .env.example ~/.paradox/.env
+chmod 600 ~/.paradox/.env
 ```
 
-Edit `~/.jarvis/.env` and add your `GEMINI_API_KEY` (and any optional keys).
+Edit `~/.paradox/.env` and add your `GEMINI_API_KEY` (and any optional keys).
 
 ---
 
@@ -435,10 +435,10 @@ Edit `~/.jarvis/.env` and add your `GEMINI_API_KEY` (and any optional keys).
 | `CARTESIA_API_KEY` | Cartesia low-latency TTS | No |
 | `APEX_MIND_API_KEY`, `APEX_MIND_BASE_URL`, `APEX_MIND_MODEL` | Custom OpenAI-compatible model endpoint | No |
 | `EMAIL_ADDRESS`, `EMAIL_APP_PASSWORD`, `EMAIL_IMAP_HOST`, `EMAIL_SMTP_HOST` | IMAP/SMTP email integration | No |
-| `JARVIS_API_TOKEN` | Bearer token for non-localhost API/WS access | No |
-| `JARVIS_AUTH_ALLOW_LOCALHOST` | Allow passwordless localhost access (`1` default, `0` to enforce token) | No |
-| `JARVIS_DATA_DIR` | Override `~/.jarvis` storage directory | No |
-| `JARVIS_PORT` | HTTP/WebSocket port (default `8765`) | No |
+| `PARADOX_API_TOKEN` | Bearer token for non-localhost API/WS access | No |
+| `PARADOX_AUTH_ALLOW_LOCALHOST` | Allow passwordless localhost access (`1` default, `0` to enforce token) | No |
+| `PARADOX_DATA_DIR` | Override `~/.paradox` storage directory | No |
+| `PARADOX_PORT` | HTTP/WebSocket port (default `8765`) | No |
 
 ---
 
@@ -447,13 +447,13 @@ Edit `~/.jarvis/.env` and add your `GEMINI_API_KEY` (and any optional keys).
 Start both the backend server and desktop/browser UI with the included launcher:
 
 ```bash
-./launch_jarvis.sh
+./launch_paradox.sh
 ```
 
 Or run the FastAPI server directly and open `http://127.0.0.1:8765`:
 
 ```bash
-.venv/bin/uvicorn jarvis.server.app:app --host 127.0.0.1 --port 8765
+.venv/bin/uvicorn paradox.server.app:app --host 127.0.0.1 --port 8765
 ```
 
 ---
@@ -466,8 +466,8 @@ Verified container files (`Dockerfile`, `docker-compose.yml`, `CLOUD_DEPLOY.md`)
 docker compose up --build -d
 ```
 
-- Exposes port `8765` (`uvicorn jarvis.server.app:app --host 0.0.0.0 --port ${PORT:-8765}`).
-- Persists `/root/.jarvis` via the `jarvis_data` Docker volume.
+- Exposes port `8765` (`uvicorn paradox.server.app:app --host 0.0.0.0 --port ${PORT:-8765}`).
+- Persists `/root/.paradox` via the `paradox_data` Docker volume.
 - Note: Linux-specific desktop features (`AT-SPI2`, PipeWire AEC, local Blender GUI) require a host Linux desktop session rather than a headless container.
 
 ---
@@ -475,15 +475,15 @@ docker compose up --build -d
 ## Security and Reliability
 
 ### Existing Protections
-- **OS-Local Secrets**: `~/.jarvis/.env` (`chmod 600`) is outside the repository and gitignored.
-- **Secret Redaction**: `MemoryStore._validate_memory_entry` blocks saving API keys (`AIza...`, `nvapi-...`, `sk-...`, `ghp_...`) into long-term memory; `jarvis/tools/__init__.py` redacts secret tokens from tool outputs.
+- **OS-Local Secrets**: `~/.paradox/.env` (`chmod 600`) is outside the repository and gitignored.
+- **Secret Redaction**: `MemoryStore._validate_memory_entry` blocks saving API keys (`AIza...`, `nvapi-...`, `sk-...`, `ghp_...`) into long-term memory; `paradox/tools/__init__.py` redacts secret tokens from tool outputs.
 - **Path & Script Sandboxing**: `file_tools.py` restricts file operations to `$HOME` and blocks `.ssh`, `.gnupg`, `.pki`, `.aws`, `.env`, `shadow`, `passwd`; `validate_blender_script()` AST-blocks `os`, `subprocess`, `shutil`, `sys`, `eval`, `exec`, `open`.
 - **Confirmation Gates**: `WHATSAPP_SEND`, `EMAIL_SEND`, `ROUTINE_DELETE`, `BLENDER_INSTALL_ADDON`, and destructive/system actions require explicit user confirmation.
 - **Constant-Time Token Comparison**: Remote API auth uses `hmac.compare_digest`.
 
 ### Known Security & Reliability Gaps (Recommendations)
 - **No per-IP rate limiting** on FastAPI endpoints (recommended if exposed beyond localhost).
-- **Localhost bypass enabled by default** (`JARVIS_AUTH_ALLOW_LOCALHOST=1`): set to `0` with a strong `JARVIS_API_TOKEN` when deploying on shared hosts or networks.
+- **Localhost bypass enabled by default** (`PARADOX_AUTH_ALLOW_LOCALHOST=1`): set to `0` with a strong `PARADOX_API_TOKEN` when deploying on shared hosts or networks.
 - **Free ZeroGPU external quotas**: Without `TRIPO_API_KEY` or `MESHY_API_KEY`, `BLENDER_GENERATE_3D` relies on public HuggingFace ZeroGPU Spaces which enforce burst/daily limits.
 
 ---
@@ -513,7 +513,7 @@ Run the full automated unit test suite (32 test files covering config, memory, r
 ## Contribution Guidelines
 
 1. Fork the repository and create a feature branch.
-2. Keep all secrets in `~/.jarvis/.env` — never commit `.env`, `.db`, or personal session files.
+2. Keep all secrets in `~/.paradox/.env` — never commit `.env`, `.db`, or personal session files.
 3. Add unit tests under `tests/` for any new tools or providers and verify `.venv/bin/pytest -q` passes before opening a pull request.
 
 ---

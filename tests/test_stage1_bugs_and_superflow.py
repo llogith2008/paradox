@@ -6,22 +6,22 @@ import asyncio
 from pathlib import Path
 from unittest.mock import patch
 
-from jarvis.ai.base import ModelResponse
-from jarvis.ai.router import ModelRouter
-from jarvis.blender.bridge import send_live_blender_command
-from jarvis.config import JarvisSettings
-from jarvis.memory.context import ConversationManager, _match_fast_path_plan
-from jarvis.memory.store import MemoryStore
-from jarvis.planner.engine import TaskPlanner
-from jarvis.system.routines import check_system_alerts
-from jarvis.system.telemetry import get_cached_telemetry
-from jarvis.tools import build_default_registry
-from jarvis.tools.web_tools import fetch_webpage_text
+from paradox.ai.base import ModelResponse
+from paradox.ai.router import ModelRouter
+from paradox.blender.bridge import send_live_blender_command
+from paradox.config import ParadoxSettings
+from paradox.memory.context import ConversationManager, _match_fast_path_plan
+from paradox.memory.store import MemoryStore
+from paradox.planner.engine import TaskPlanner
+from paradox.system.routines import check_system_alerts
+from paradox.system.telemetry import get_cached_telemetry
+from paradox.tools import build_default_registry
+from paradox.tools.web_tools import fetch_webpage_text
 
 
 def test_stage1_bug_fixes_presentation_blender_routines_ssrf(tmp_path: Path) -> None:
     store = MemoryStore(db_path=tmp_path / "s1.db")
-    router = ModelRouter(JarvisSettings())
+    router = ModelRouter(ParadoxSettings())
     registry = build_default_registry(store, router=router, plugins_dir=tmp_path / "plugins")
 
     # 1. CREATE_PRESENTATION uses _generate_structured_doc + paragraphs/bullets
@@ -33,9 +33,9 @@ def test_stage1_bug_fixes_presentation_blender_routines_ssrf(tmp_path: Path) -> 
     }
     out_pptx = tmp_path / "deck.pptx"
     with (
-        patch("jarvis.tools.doc_tools._resolve_safe_path", return_value=out_pptx),
-        patch("jarvis.tools.doc_tools._generate_structured_doc", return_value=fake_doc),
-        patch("jarvis.tools.doc_tools.create_pptx_deck", return_value=out_pptx),
+        patch("paradox.tools.doc_tools._resolve_safe_path", return_value=out_pptx),
+        patch("paradox.tools.doc_tools._generate_structured_doc", return_value=fake_doc),
+        patch("paradox.tools.doc_tools.create_pptx_deck", return_value=out_pptx),
     ):
         pres = asyncio.run(registry.execute("CREATE_PRESENTATION", {"topic": "AI Overview", "slides": 3}))
     assert pres.ok is True
@@ -48,18 +48,18 @@ def test_stage1_bug_fixes_presentation_blender_routines_ssrf(tmp_path: Path) -> 
                 return ModelResponse(text="bpy.ops.mesh.primitive_cube_add(size=1)", provider="gemini", model="fake", latency_ms=5)
             return ModelResponse(text="import os\nos.system('id')", provider="gemini", model="fake", latency_ms=5)
 
-    with patch("jarvis.blender.bridge._send_live_sync", return_value={"ok": True, "objects": ["Cube"]}):
+    with patch("paradox.blender.bridge._send_live_sync", return_value={"ok": True, "objects": ["Cube"]}):
         live = asyncio.run(send_live_blender_command("add a cube", router=_FakeRepairRouter()))  # type: ignore[arg-type]
     assert live["ok"] is True
 
     # 3. ROUTINE_RUN_NOW works without TypeError & check_system_alerts reads nested battery dict
-    with patch("jarvis.tools.routine_tools.collect_telemetry", return_value={"os": "Linux", "hostname": "pc", "cpu_percent": 5.0, "ram_percent": 30.0, "disk_free_gb": 50.0, "online": True}):
+    with patch("paradox.tools.routine_tools.collect_telemetry", return_value={"os": "Linux", "hostname": "pc", "cpu_percent": 5.0, "ram_percent": 30.0, "disk_free_gb": 50.0, "online": True}):
         rn = asyncio.run(registry.execute("ROUTINE_RUN_NOW", {}))
     assert rn.ok is True
 
     with (
-        patch("jarvis.system.routines.collect_telemetry", return_value={"battery": {"percent": 10.0, "plugged": False}, "disk_free_gb": 50.0}),
-        patch("jarvis.system.routines.send_desktop_notification"),
+        patch("paradox.system.routines.collect_telemetry", return_value={"battery": {"percent": 10.0, "plugged": False}, "disk_free_gb": 50.0}),
+        patch("paradox.system.routines.send_desktop_notification"),
     ):
         alerts = check_system_alerts(cooldown_sec=0)
     assert any(a["kind"] == "low_battery" for a in alerts)
@@ -72,8 +72,8 @@ def test_stage1_bug_fixes_presentation_blender_routines_ssrf(tmp_path: Path) -> 
         headers = {"location": "http://127.0.0.1:8765/api/health"}
 
     with (
-        patch("jarvis.tools.web_tools._is_safe_public_url", side_effect=[(True, ""), (False, "Blocked private host")]),
-        patch("jarvis.tools.web_tools.requests.get", return_value=_RedirectResp()),
+        patch("paradox.tools.web_tools._is_safe_public_url", side_effect=[(True, ""), (False, "Blocked private host")]),
+        patch("paradox.tools.web_tools.requests.get", return_value=_RedirectResp()),
     ):
         blocked = asyncio.run(fetch_webpage_text("https://example.com/redir"))
     assert blocked["ok"] is False
@@ -82,7 +82,7 @@ def test_stage1_bug_fixes_presentation_blender_routines_ssrf(tmp_path: Path) -> 
 
 def test_stage1_code_block_stream_no_double_speak_and_shortlist(tmp_path: Path) -> None:
     store = MemoryStore(db_path=tmp_path / "stream.db")
-    settings = JarvisSettings()
+    settings = ParadoxSettings()
     router = ModelRouter(settings)
     registry = build_default_registry(store, router=router, plugins_dir=tmp_path / "plugins")
 
@@ -119,20 +119,20 @@ def test_stage1_fast_path_workspace_tile_youtube_play_and_cached_telemetry(tmp_p
     assert _match_fast_path_plan("open Chrome")["steps"][0]["tool"] == "OPEN_APP"
 
     # Cached telemetry avoids repeated probes within TTL
-    with patch("jarvis.system.telemetry.collect_telemetry", return_value={"os": "Linux", "online": True}) as mock_tel:
+    with patch("paradox.system.telemetry.collect_telemetry", return_value={"os": "Linux", "online": True}) as mock_tel:
         _ = get_cached_telemetry(max_age_sec=60.0)
         _ = get_cached_telemetry(max_age_sec=60.0)
     assert mock_tel.call_count <= 1
 
     # WORKSPACE_TILE + YOUTUBE_PLAY execution
-    from jarvis.vision.input_ctrl import LinuxInputController
+    from paradox.vision.input_ctrl import LinuxInputController
 
     ctrl = LinuxInputController()
     store = MemoryStore(db_path=tmp_path / "sf.db")
     registry = build_default_registry(store, input_ctrl=ctrl, plugins_dir=tmp_path / "plugins")
 
     with (
-        patch("jarvis.tools.deep_app_tools.focus_desktop_window", return_value={"ok": True, "app": "App"}),
+        patch("paradox.tools.deep_app_tools.focus_desktop_window", return_value={"ok": True, "app": "App"}),
         patch.object(ctrl, "press_key", return_value=(True, "")) as mock_key,
     ):
         tiled = asyncio.run(registry.execute("WORKSPACE_TILE", {"left_app": "WhatsApp", "right_app": "Chrome"}))
@@ -140,9 +140,9 @@ def test_stage1_fast_path_workspace_tile_youtube_play_and_cached_telemetry(tmp_p
     assert [c.args[0] for c in mock_key.call_args_list] == ["super+left", "super+right"]
 
     with (
-        patch("jarvis.tools.web_tools.is_online", return_value=True),
-        patch("jarvis.tools.web_tools.search_duckduckgo", return_value=[{"title": "Starboy", "url": "https://www.youtube.com/watch?v=34Na4j8AVgA"}]),
-        patch("jarvis.tools.web_tools._open_in_browser", return_value=(True, "Opened in browser.")) as mock_open,
+        patch("paradox.tools.web_tools.is_online", return_value=True),
+        patch("paradox.tools.web_tools.search_duckduckgo", return_value=[{"title": "Starboy", "url": "https://www.youtube.com/watch?v=34Na4j8AVgA"}]),
+        patch("paradox.tools.web_tools._open_in_browser", return_value=(True, "Opened in browser.")) as mock_open,
     ):
         yt = asyncio.run(registry.execute("YOUTUBE_PLAY", {"query": "starboy"}))
     assert yt.ok is True

@@ -7,20 +7,20 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
-import jarvis.tools  # noqa: F401
-from jarvis.memory.store import MemoryStore
-from jarvis.tools.base import ToolRegistry
-from jarvis.tools.clipboard_tools import register_clipboard_tools
-from jarvis.tools.email_tools import register_email_tools
-from jarvis.tools.system_tools import register_system_tools
-from jarvis.tools.vision_tools import register_vision_tools
-from jarvis.tools.workflow_tools import register_workflow_tools
+import paradox.tools  # noqa: F401
+from paradox.memory.store import MemoryStore
+from paradox.tools.base import ToolRegistry
+from paradox.tools.clipboard_tools import register_clipboard_tools
+from paradox.tools.email_tools import register_email_tools
+from paradox.tools.system_tools import register_system_tools
+from paradox.tools.vision_tools import register_vision_tools
+from paradox.tools.workflow_tools import register_workflow_tools
 
 
 def test_clipboard_history_classify_and_restore(tmp_path: Path, monkeypatch) -> None:
     hist_path = tmp_path / "clip.json"
     copied: list[str] = []
-    monkeypatch.setattr("jarvis.tools.clipboard_tools.write_clipboard_sync", lambda t: copied.append(t) or {"ok": True, "chars": len(t), "backend": "mock"})
+    monkeypatch.setattr("paradox.tools.clipboard_tools.write_clipboard_sync", lambda t: copied.append(t) or {"ok": True, "chars": len(t), "backend": "mock"})
 
     reg = ToolRegistry()
     register_clipboard_tools(reg, history_path=hist_path)
@@ -45,7 +45,7 @@ def test_parameterized_macro_and_workspace_focus(tmp_path: Path, monkeypatch) ->
     register_system_tools(reg, store)
 
     copied: list[str] = []
-    monkeypatch.setattr("jarvis.tools.clipboard_tools.write_clipboard_sync", lambda t: copied.append(t) or {"ok": True, "chars": len(t), "backend": "mock"})
+    monkeypatch.setattr("paradox.tools.clipboard_tools.write_clipboard_sync", lambda t: copied.append(t) or {"ok": True, "chars": len(t), "backend": "mock"})
 
     save = asyncio.run(
         reg.execute(
@@ -60,7 +60,7 @@ def test_parameterized_macro_and_workspace_focus(tmp_path: Path, monkeypatch) ->
     prof = asyncio.run(reg.execute("WORKSPACE_PROFILE", {"profile": "list"}))
     assert prof.ok is True and "coding" in prof.data["profiles"]
 
-    monkeypatch.setattr("jarvis.tools.system_tools.shutil.which", lambda _: None)
+    monkeypatch.setattr("paradox.tools.system_tools.shutil.which", lambda _: None)
     f_on = asyncio.run(reg.execute("FOCUS_MODE", {"action": "on", "minutes": 30}))
     assert f_on.ok is True and f_on.data["active"] is True
 
@@ -68,9 +68,9 @@ def test_parameterized_macro_and_workspace_focus(tmp_path: Path, monkeypatch) ->
 def test_email_digest_and_screen_recall(tmp_path: Path, monkeypatch) -> None:
     reg = ToolRegistry()
     register_email_tools(reg)
-    monkeypatch.setattr("jarvis.tools.email_tools.is_online", lambda: True)
+    monkeypatch.setattr("paradox.tools.email_tools.is_online", lambda: True)
     monkeypatch.setattr(
-        "jarvis.tools.email_tools._fetch_emails_sync",
+        "paradox.tools.email_tools._fetch_emails_sync",
         lambda limit=8, unread_only=True: {
             "ok": True,
             "emails": [
@@ -82,9 +82,9 @@ def test_email_digest_and_screen_recall(tmp_path: Path, monkeypatch) -> None:
     dig = asyncio.run(reg.execute("EMAIL_DIGEST", {"limit": 5}))
     assert dig.ok is True and len(dig.data["urgent"]) == 1 and len(dig.data["general"]) == 1
 
-    monkeypatch.setattr("jarvis.config.DATA_DIR", tmp_path)
+    monkeypatch.setattr("paradox.config.DATA_DIR", tmp_path)
     fake_screen = SimpleNamespace(capture_screen=lambda: SimpleNamespace(ok=True, png_bytes=b"png", error=""))
-    monkeypatch.setattr("jarvis.tools.vision_tools.extract_ocr_text", lambda b, n=1800: "VS Code: main.py TypeError")
+    monkeypatch.setattr("paradox.tools.vision_tools.extract_ocr_text", lambda b, n=1800: "VS Code: main.py TypeError")
     register_vision_tools(reg, router=SimpleNamespace(), screen_mgr=fake_screen, input_ctrl=SimpleNamespace(), camera_mgr=SimpleNamespace())
 
     cap = asyncio.run(reg.execute("SCREEN_RECALL", {"action": "capture"}))
@@ -94,10 +94,10 @@ def test_email_digest_and_screen_recall(tmp_path: Path, monkeypatch) -> None:
 
 
 def test_analyze_local_media_supports_jpeg(tmp_path: Path, monkeypatch) -> None:
-    from jarvis.research.visual_audit import analyze_local_media
+    from paradox.research.visual_audit import analyze_local_media
 
     img_p = tmp_path / "photo.jpeg"
     img_p.write_bytes(b"\xff\xd8\xff\xe0fakejpeg")
-    monkeypatch.setattr("jarvis.research.visual_audit._analyze_image_sync", lambda p, q="": {"ok": True, "format": "jpeg", "analysis": "A test photo"})
+    monkeypatch.setattr("paradox.research.visual_audit._analyze_image_sync", lambda p, q="": {"ok": True, "format": "jpeg", "analysis": "A test photo"})
     res = asyncio.run(analyze_local_media(img_p, "describe"))
     assert res["ok"] is True and res["format"] == "jpeg"

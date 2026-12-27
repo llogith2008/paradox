@@ -10,13 +10,13 @@ from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
-from jarvis.apps.atspi_bridge import click_app_element, type_into_app_element, window_action
-from jarvis.apps.mpris import _parse_dbus_names, control_media, list_media_players
-from jarvis.memory.store import MemoryStore
-from jarvis.server.app import create_app
-from jarvis.tools import build_default_registry
-from jarvis.tools.app_control import DesktopApp
-from jarvis.tools.deep_app_tools import _build_launch_argv
+from paradox.apps.atspi_bridge import click_app_element, type_into_app_element, window_action
+from paradox.apps.mpris import _parse_dbus_names, control_media, list_media_players
+from paradox.memory.store import MemoryStore
+from paradox.server.app import create_app
+from paradox.tools import build_default_registry
+from paradox.tools.app_control import DesktopApp
+from paradox.tools.deep_app_tools import _build_launch_argv
 
 
 def test_atspi_click_type_and_window_action_with_mock() -> None:
@@ -41,7 +41,7 @@ def test_atspi_click_type_and_window_action_with_mock() -> None:
     fake_input = _FakeInput()
 
     with patch(
-        "jarvis.apps.atspi_bridge._run_atspi_worker",
+        "paradox.apps.atspi_bridge._run_atspi_worker",
         return_value={
             "ok": True,
             "acted_via_atspi": True,
@@ -55,7 +55,7 @@ def test_atspi_click_type_and_window_action_with_mock() -> None:
 
     # Fallback click when AT-SPI action isn't exposed directly
     with patch(
-        "jarvis.apps.atspi_bridge._run_atspi_worker",
+        "paradox.apps.atspi_bridge._run_atspi_worker",
         return_value={
             "ok": True,
             "acted_via_atspi": False,
@@ -71,8 +71,8 @@ def test_atspi_click_type_and_window_action_with_mock() -> None:
     assert fake_input.keys == ["Return"]
 
     with (
-        patch("jarvis.apps.atspi_bridge.shutil.which", side_effect=lambda cmd: f"/usr/bin/{cmd}"),
-        patch("jarvis.apps.atspi_bridge.subprocess.run", return_value=subprocess.CompletedProcess([], 0, stdout="", stderr="")),
+        patch("paradox.apps.atspi_bridge.shutil.which", side_effect=lambda cmd: f"/usr/bin/{cmd}"),
+        patch("paradox.apps.atspi_bridge.subprocess.run", return_value=subprocess.CompletedProcess([], 0, stdout="", stderr="")),
     ):
         win_res = window_action("Chrome", "maximize")
     assert win_res["ok"] is True
@@ -101,8 +101,8 @@ def test_mpris2_media_control_and_target_launch() -> None:
         return subprocess.CompletedProcess(cmd, 0, stdout="()", stderr="")
 
     with (
-        patch("jarvis.apps.mpris._find_gdbus", return_value="/usr/bin/gdbus"),
-        patch("jarvis.apps.mpris.subprocess.run", side_effect=_fake_gdbus),
+        patch("paradox.apps.mpris._find_gdbus", return_value="/usr/bin/gdbus"),
+        patch("paradox.apps.mpris.subprocess.run", side_effect=_fake_gdbus),
     ):
         listed = asyncio.run(list_media_players())
         assert listed["ok"] is True
@@ -113,8 +113,8 @@ def test_mpris2_media_control_and_target_launch() -> None:
     assert toggled["ok"] is True
     assert toggled["action"] == "Pause"
 
-    argv = _build_launch_argv("/usr/bin/code --unity-launch %F", "/home/logith/Downloads/jarvis")
-    assert argv == ["/usr/bin/code", "--unity-launch", "/home/logith/Downloads/jarvis"]
+    argv = _build_launch_argv("/usr/bin/code --unity-launch %F", "/home/logith/Downloads/paradox")
+    assert argv == ["/usr/bin/code", "--unity-launch", "/home/logith/Downloads/paradox"]
 
 
 def test_deep_app_tools_macros_audit_and_plugins(tmp_path: Path) -> None:
@@ -123,7 +123,7 @@ def test_deep_app_tools_macros_audit_and_plugins(tmp_path: Path) -> None:
     plugins_dir.mkdir()
     (plugins_dir / "custom_ping.py").write_text(
         """
-from jarvis.tools.base import ToolResult, ToolSpec
+from paradox.tools.base import ToolResult, ToolSpec
 
 def register(registry, context):
     registry.register(ToolSpec(
@@ -160,8 +160,8 @@ def register(registry, context):
         path=tmp_path / "code.desktop",
     )
     with (
-        patch("jarvis.tools.deep_app_tools.AppDiscovery.find_best", return_value=[fake_app]),
-        patch("jarvis.tools.deep_app_tools.subprocess.Popen") as popen_mock,
+        patch("paradox.tools.deep_app_tools.AppDiscovery.find_best", return_value=[fake_app]),
+        patch("paradox.tools.deep_app_tools.subprocess.Popen") as popen_mock,
     ):
         opened = asyncio.run(registry.execute("APP_OPEN_TARGET", {"app_name": "vscode", "target": str(tmp_path)}))
     assert opened.ok is True
@@ -228,8 +228,8 @@ def test_server_phase6_endpoints(tmp_path: Path) -> None:
         }.issubset(names)
 
         with (
-            patch("jarvis.server.app.list_desktop_windows", return_value={"ok": True, "atspi_ok": True, "windows": [{"app": "Chrome", "title": "Docs", "active": True}]}),
-            patch("jarvis.server.app.list_media_players", return_value={"ok": True, "players": [{"player": "Spotify", "status": "Playing", "title": "Song"}]}),
+            patch("paradox.server.app.list_desktop_windows", return_value={"ok": True, "atspi_ok": True, "windows": [{"app": "Chrome", "title": "Docs", "active": True}]}),
+            patch("paradox.server.app.list_media_players", return_value={"ok": True, "players": [{"player": "Spotify", "status": "Playing", "title": "Song"}]}),
         ):
             w_res = client.get("/api/apps/windows")
         assert w_res.status_code == 200
@@ -254,17 +254,17 @@ def test_server_phase6_endpoints(tmp_path: Path) -> None:
 
 
 def test_app_type_into_tuple_unwrap_and_vision_fallback(tmp_path: Path) -> None:
-    from jarvis.ai.router import ModelRouter
-    from jarvis.config import JarvisSettings
-    from jarvis.vision.camera import CameraManager
-    from jarvis.vision.input_ctrl import LinuxInputController
-    from jarvis.vision.screen import ScreenCaptureManager
+    from paradox.ai.router import ModelRouter
+    from paradox.config import ParadoxSettings
+    from paradox.vision.camera import CameraManager
+    from paradox.vision.input_ctrl import LinuxInputController
+    from paradox.vision.screen import ScreenCaptureManager
 
     # 1. Tuple (False, err) from LinuxInputController must not be treated as truthy True
     ctrl = LinuxInputController()
     with (
         patch(
-            "jarvis.apps.atspi_bridge._run_atspi_worker",
+            "paradox.apps.atspi_bridge._run_atspi_worker",
             return_value={
                 "ok": True,
                 "acted_via_atspi": False,
@@ -279,7 +279,7 @@ def test_app_type_into_tuple_unwrap_and_vision_fallback(tmp_path: Path) -> None:
 
     # 2. When AT-SPI returns atspi_empty=True (Chrome on Wayland), APP_TYPE_INTO falls back to Vision
     store = MemoryStore(db_path=tmp_path / "vis_app.db")
-    router = ModelRouter(JarvisSettings())
+    router = ModelRouter(ParadoxSettings())
     screen_mgr = ScreenCaptureManager(output_dir=tmp_path / "shots")
     camera_mgr = CameraManager(output_dir=tmp_path / "cam")
     registry = build_default_registry(
@@ -300,11 +300,11 @@ def test_app_type_into_tuple_unwrap_and_vision_fallback(tmp_path: Path) -> None:
 
     with (
         patch(
-            "jarvis.apps.atspi_bridge._run_atspi_worker",
+            "paradox.apps.atspi_bridge._run_atspi_worker",
             return_value={"ok": False, "atspi_empty": True, "error": "Input element 'Search or type URL' not found in 'Google Chrome' (0 accessible UI elements exposed)."},
         ),
         patch(
-            "jarvis.vision.screen.VisionScreenAnalyzer.identify_ui_target",
+            "paradox.vision.screen.VisionScreenAnalyzer.identify_ui_target",
             return_value={"found": True, "x": 450, "y": 88, "confidence": 0.95},
         ),
         patch.object(ctrl, "click", return_value=(True, "")) as mock_click,
@@ -325,14 +325,14 @@ def test_app_type_into_tuple_unwrap_and_vision_fallback(tmp_path: Path) -> None:
 
 
 def test_switch_window_wayland_atspi_and_vision_fallback(tmp_path: Path) -> None:
-    from jarvis.ai.router import ModelRouter
-    from jarvis.config import JarvisSettings
-    from jarvis.vision.camera import CameraManager
-    from jarvis.vision.input_ctrl import LinuxInputController
-    from jarvis.vision.screen import ScreenCaptureManager
+    from paradox.ai.router import ModelRouter
+    from paradox.config import ParadoxSettings
+    from paradox.vision.camera import CameraManager
+    from paradox.vision.input_ctrl import LinuxInputController
+    from paradox.vision.screen import ScreenCaptureManager
 
     store = MemoryStore(db_path=tmp_path / "sw.db")
-    router = ModelRouter(JarvisSettings())
+    router = ModelRouter(ParadoxSettings())
     screen_mgr = ScreenCaptureManager(output_dir=tmp_path / "shots")
     ctrl = LinuxInputController()
     camera_mgr = CameraManager(output_dir=tmp_path / "cam")
@@ -346,9 +346,9 @@ def test_switch_window_wayland_atspi_and_vision_fallback(tmp_path: Path) -> None
 
     # 1. wmctrl returns nothing (Wayland-native Chrome), AT-SPI detects Chrome and focuses it
     with (
-        patch("jarvis.apps.atspi_bridge._list_wmctrl_windows", return_value=[]),
+        patch("paradox.apps.atspi_bridge._list_wmctrl_windows", return_value=[]),
         patch(
-            "jarvis.apps.atspi_bridge._run_atspi_worker",
+            "paradox.apps.atspi_bridge._run_atspi_worker",
             return_value={
                 "ok": True,
                 "matched": True,
@@ -366,9 +366,9 @@ def test_switch_window_wayland_atspi_and_vision_fallback(tmp_path: Path) -> None
 
     # 2. GNOME Wayland blocks grab_focus (focused=False), Vision clicks Chrome icon on dock/window
     with (
-        patch("jarvis.apps.atspi_bridge._list_wmctrl_windows", return_value=[]),
+        patch("paradox.apps.atspi_bridge._list_wmctrl_windows", return_value=[]),
         patch(
-            "jarvis.apps.atspi_bridge._run_atspi_worker",
+            "paradox.apps.atspi_bridge._run_atspi_worker",
             return_value={
                 "ok": True,
                 "matched": True,
@@ -380,7 +380,7 @@ def test_switch_window_wayland_atspi_and_vision_fallback(tmp_path: Path) -> None
             },
         ),
         patch(
-            "jarvis.vision.screen.VisionScreenAnalyzer.identify_ui_target",
+            "paradox.vision.screen.VisionScreenAnalyzer.identify_ui_target",
             return_value={"found": True, "x": 36, "y": 210, "confidence": 0.91},
         ),
         patch.object(ctrl, "click", return_value=(True, "")) as mock_click,

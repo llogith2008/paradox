@@ -8,15 +8,15 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 from PIL import Image, ImageDraw, ImageFont
 
-from jarvis.ai.base import AIProvider, ChatMessage, ModelResponse, ProviderError
-from jarvis.ai.router import ModelRouter
-from jarvis.config import JarvisSettings
-from jarvis.memory.store import MemoryStore
-from jarvis.server.app import create_app
-from jarvis.tools import build_default_registry
-from jarvis.vision.camera import CameraManager
-from jarvis.vision.input_ctrl import LinuxInputController
-from jarvis.vision.screen import ScreenCaptureManager, VisionScreenAnalyzer, extract_ocr_text
+from paradox.ai.base import AIProvider, ChatMessage, ModelResponse, ProviderError
+from paradox.ai.router import ModelRouter
+from paradox.config import ParadoxSettings
+from paradox.memory.store import MemoryStore
+from paradox.server.app import create_app
+from paradox.tools import build_default_registry
+from paradox.vision.camera import CameraManager
+from paradox.vision.input_ctrl import LinuxInputController
+from paradox.vision.screen import ScreenCaptureManager, VisionScreenAnalyzer, extract_ocr_text
 
 
 def _make_sample_png(label: str = "OPEN SETTINGS") -> bytes:
@@ -67,7 +67,7 @@ class _OkVision(AIProvider):
 
 
 def test_vision_router_fallback_and_ui_validation(tmp_path: Path) -> None:
-    settings = JarvisSettings()
+    settings = ParadoxSettings()
     router = ModelRouter(settings)
     router.providers["gemini"] = _FailVision()
     router.providers["nvidia"] = _OkVision()
@@ -96,7 +96,7 @@ def test_vision_router_fallback_and_ui_validation(tmp_path: Path) -> None:
 
 
 def test_ocr_and_input_safety() -> None:
-    png = _make_sample_png("JARVIS 2026")
+    png = _make_sample_png("PARADOX 2026")
     # Even at small default font size, extract_ocr_text returns a string safely without crashing
     res = extract_ocr_text(png)
     assert isinstance(res, str)
@@ -111,7 +111,7 @@ def test_ocr_and_input_safety() -> None:
 
 def test_camera_capture_confirmation_and_artifacts(tmp_path: Path) -> None:
     store = MemoryStore(db_path=tmp_path / "mem.db")
-    router = ModelRouter(JarvisSettings())
+    router = ModelRouter(ParadoxSettings())
     screen_mgr = ScreenCaptureManager(output_dir=tmp_path / "shots")
     input_ctrl = LinuxInputController()
     camera_mgr = CameraManager(output_dir=tmp_path / "cam")
@@ -155,7 +155,7 @@ def test_server_phase2b_vision_endpoints(tmp_path: Path) -> None:
         assert up.json()["width"] == 640
 
         # Execute SCREENSHOT tool via registry and fetch artifact via API
-        shot_res = asyncio.run(app.state.jarvis["registry"].execute("SCREENSHOT", {}))
+        shot_res = asyncio.run(app.state.paradox["registry"].execute("SCREENSHOT", {}))
         assert shot_res.ok is True
         art_url = shot_res.data["artifact_url"]
         assert art_url.startswith("/api/vision/artifact/screenshots/")

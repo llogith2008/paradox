@@ -7,10 +7,10 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
-import jarvis.tools  # noqa: F401
-from jarvis.tools.base import ToolRegistry
-from jarvis.tools.power_tools import register_power_tools
-from jarvis.tools.study_tools import register_study_tools
+import paradox.tools  # noqa: F401
+from paradox.tools.base import ToolRegistry
+from paradox.tools.power_tools import register_power_tools
+from paradox.tools.study_tools import register_study_tools
 
 
 def test_organize_files_preview_and_execute(tmp_path: Path, monkeypatch) -> None:
@@ -34,9 +34,9 @@ def test_organize_files_preview_and_execute(tmp_path: Path, monkeypatch) -> None
 
 def test_bookmarks_data_explore_doctor_and_backup(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
-    monkeypatch.setattr("jarvis.tools.power_tools.DATA_DIR", tmp_path / ".jarvis")
-    monkeypatch.setattr("jarvis.tools.power_tools.DB_PATH", tmp_path / ".jarvis" / "memory.db")
-    monkeypatch.setattr("jarvis.tools.power_tools.SETTINGS_PATH", tmp_path / ".jarvis" / "settings.json")
+    monkeypatch.setattr("paradox.tools.power_tools.DATA_DIR", tmp_path / ".paradox")
+    monkeypatch.setattr("paradox.tools.power_tools.DB_PATH", tmp_path / ".paradox" / "memory.db")
+    monkeypatch.setattr("paradox.tools.power_tools.SETTINGS_PATH", tmp_path / ".paradox" / "settings.json")
 
     reg = ToolRegistry()
     register_power_tools(reg)
@@ -56,14 +56,14 @@ def test_bookmarks_data_explore_doctor_and_backup(tmp_path: Path, monkeypatch) -
     doc = asyncio.run(reg.execute("PROJECT_DOCTOR", {"project_dir": str(tmp_path)}))
     assert doc.ok is True and doc.data["syntax_errors"] == []
 
-    (tmp_path / ".jarvis").mkdir(parents=True, exist_ok=True)
-    (tmp_path / ".jarvis" / "settings.json").write_text("{}", encoding="utf-8")
-    bak = asyncio.run(reg.execute("JARVIS_BACKUP", {"output_dir": str(tmp_path)}))
+    (tmp_path / ".paradox").mkdir(parents=True, exist_ok=True)
+    (tmp_path / ".paradox" / "settings.json").write_text("{}", encoding="utf-8")
+    bak = asyncio.run(reg.execute("PARADOX_BACKUP", {"output_dir": str(tmp_path)}))
     assert bak.ok is True and Path(bak.data["path"]).is_file()
 
 
 def test_study_tools_pomodoro_flashcards_and_chapters(tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.setattr("jarvis.tools.study_tools._POMODORO_PATH", tmp_path / "pomo.json")
+    monkeypatch.setattr("paradox.tools.study_tools._POMODORO_PATH", tmp_path / "pomo.json")
 
     class _FakeRouter:
         async def generate(self, **kwargs):
@@ -80,11 +80,11 @@ def test_study_tools_pomodoro_flashcards_and_chapters(tmp_path: Path, monkeypatc
 
 
 def test_edit_undo_and_app_shortcuts(tmp_path: Path, monkeypatch) -> None:
-    from jarvis.tools.dev_tools import register_dev_tools
+    from paradox.tools.dev_tools import register_dev_tools
 
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
-    monkeypatch.setattr("jarvis.tools.dev_tools.DATA_DIR", tmp_path / ".jarvis")
-    monkeypatch.setattr("jarvis.tools.power_tools.DATA_DIR", tmp_path / ".jarvis")
+    monkeypatch.setattr("paradox.tools.dev_tools.DATA_DIR", tmp_path / ".paradox")
+    monkeypatch.setattr("paradox.tools.power_tools.DATA_DIR", tmp_path / ".paradox")
 
     sample = tmp_path / "app.py"
     sample.write_text("val = 1\n", encoding="utf-8")
@@ -108,7 +108,7 @@ def test_qr_templates_watchdog_and_pdf_toolkit(tmp_path: Path, monkeypatch) -> N
     from PIL import Image
 
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
-    monkeypatch.setattr("jarvis.tools.power_tools.DATA_DIR", tmp_path / ".jarvis")
+    monkeypatch.setattr("paradox.tools.power_tools.DATA_DIR", tmp_path / ".paradox")
     (tmp_path / "Downloads").mkdir(parents=True, exist_ok=True)
 
     reg = ToolRegistry()
@@ -132,8 +132,8 @@ def test_qr_templates_watchdog_and_pdf_toolkit(tmp_path: Path, monkeypatch) -> N
 
 def test_habits_snippets_cleanup_and_calc(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
-    monkeypatch.setattr("jarvis.tools.power_tools.DATA_DIR", tmp_path / ".jarvis")
-    uploads = tmp_path / "Downloads" / "jarvis_uploads"
+    monkeypatch.setattr("paradox.tools.power_tools.DATA_DIR", tmp_path / ".paradox")
+    uploads = tmp_path / "Downloads" / "paradox_uploads"
     uploads.mkdir(parents=True, exist_ok=True)
     (uploads / "old.txt").write_text("old", encoding="utf-8")
 
@@ -160,11 +160,11 @@ def test_habits_snippets_cleanup_and_calc(tmp_path: Path, monkeypatch) -> None:
 
 
 def test_emergency_watch_and_phone_controls(tmp_path: Path, monkeypatch) -> None:
-    from jarvis.system.routines import check_emergency_watch_sync
-    from jarvis.tools.phone_tools import register_phone_tools
+    from paradox.system.routines import check_emergency_watch_sync
+    from paradox.tools.phone_tools import register_phone_tools
 
-    monkeypatch.setattr("jarvis.tools.power_tools.DATA_DIR", tmp_path / ".jarvis")
-    monkeypatch.setattr("jarvis.config.DATA_DIR", tmp_path / ".jarvis")
+    monkeypatch.setattr("paradox.tools.power_tools.DATA_DIR", tmp_path / ".paradox")
+    monkeypatch.setattr("paradox.config.DATA_DIR", tmp_path / ".paradox")
 
     reg = ToolRegistry()
     register_power_tools(reg)
@@ -174,11 +174,11 @@ def test_emergency_watch_and_phone_controls(tmp_path: Path, monkeypatch) -> None
     assert ew.ok is True and ew.data["config"]["enabled"] is True
 
     monkeypatch.setattr(
-        "jarvis.tools.email_tools._fetch_emails_sync",
+        "paradox.tools.email_tools._fetch_emails_sync",
         lambda limit=6, unread_only=True: {"ok": True, "emails": [{"from": "Mom", "subject": "Call me urgent", "snippet": "Please answer"}]},
     )
-    monkeypatch.setattr("jarvis.tools.phone_tools.poll_phone_notifications_sync", lambda limit=6: {"ok": True, "lines": []})
-    monkeypatch.setattr("jarvis.system.routines.send_desktop_notification", lambda t, m: None)
+    monkeypatch.setattr("paradox.tools.phone_tools.poll_phone_notifications_sync", lambda limit=6: {"ok": True, "lines": []})
+    monkeypatch.setattr("paradox.system.routines.send_desktop_notification", lambda t, m: None)
 
     alerts = check_emergency_watch_sync(min_interval_sec=0)
     assert len(alerts) == 1 and alerts[0]["kind"] == "emergency"

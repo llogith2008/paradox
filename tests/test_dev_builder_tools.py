@@ -7,9 +7,9 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
-from jarvis.knowledge.playbooks import select_knowledge_playbooks
-from jarvis.memory.store import MemoryStore
-from jarvis.tools import build_default_registry
+from paradox.knowledge.playbooks import select_knowledge_playbooks
+from paradox.memory.store import MemoryStore
+from paradox.tools import build_default_registry
 
 
 def test_edit_file_and_project_create(tmp_path: Path, monkeypatch) -> None:
@@ -64,8 +64,8 @@ def test_plugin_install_from_github_confirmation_and_hotload(tmp_path: Path, mon
         (dest / "demo.py").write_text("print('hello from demo')\n", encoding="utf-8")
         return SimpleNamespace(returncode=0, stdout="cloned", stderr="")
 
-    monkeypatch.setattr("jarvis.tools.dev_tools.shutil.which", lambda name: "/usr/bin/git" if name == "git" else None)
-    monkeypatch.setattr("jarvis.tools.dev_tools.subprocess.run", fake_run)
+    monkeypatch.setattr("paradox.tools.dev_tools.shutil.which", lambda name: "/usr/bin/git" if name == "git" else None)
+    monkeypatch.setattr("paradox.tools.dev_tools.subprocess.run", fake_run)
     installed = asyncio.run(
         reg.execute(
             "PLUGIN_INSTALL_FROM_GITHUB",

@@ -1,6 +1,6 @@
 """Teacher Distillation Script for 'apex-mind-7b'.
 
-Generates a ChatML JSONL training dataset using JARVIS's strongest configured
+Generates a ChatML JSONL training dataset using PARADOX's strongest configured
 cloud teacher model (e.g. openai/gpt-oss-120b or gemini-3-flash-preview) with
 zero heavy local GPU/RAM load.
 
@@ -19,9 +19,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from jarvis.ai.base import ChatMessage
-from jarvis.ai.router import ModelRouter
-from jarvis.config import load_settings
+from paradox.ai.base import ChatMessage
+from paradox.ai.router import ModelRouter
+from paradox.config import load_settings
 
 APEX_SYSTEM_PROMPT = (
     "You are Apex Mind, a high-precision AI software architect and personal assistant. "

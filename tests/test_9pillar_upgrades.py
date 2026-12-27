@@ -11,12 +11,12 @@ from unittest.mock import AsyncMock, patch
 
 from PIL import Image
 
-from jarvis.research.images import _relevance_score
-from jarvis.tools.base import ToolRegistry
-from jarvis.tools.doc_tools import register_doc_tools
-from jarvis.tools.web_tools import _unwrap_ddg_href
-from jarvis.vision.circle_search import crop_region_from_png
-from jarvis.vision.screen import ScreenCaptureManager
+from paradox.research.images import _relevance_score
+from paradox.tools.base import ToolRegistry
+from paradox.tools.doc_tools import register_doc_tools
+from paradox.tools.web_tools import _unwrap_ddg_href
+from paradox.vision.circle_search import crop_region_from_png
+from paradox.vision.screen import ScreenCaptureManager
 
 
 def test_ddg_redirect_unwrapping_and_image_relevance() -> None:
@@ -81,8 +81,8 @@ def test_create_presentation_and_youtube_to_pdf_tools(tmp_path: Path) -> None:
         register_doc_tools(reg, fake_router)
 
         with (
-            patch("jarvis.tools.doc_tools.is_online", return_value=False),
-            patch("jarvis.tools.doc_tools._resolve_safe_path", side_effect=lambda p: tmp_path / Path(p).name if str(p) != str(tmp_path) else tmp_path),
+            patch("paradox.tools.doc_tools.is_online", return_value=False),
+            patch("paradox.tools.doc_tools._resolve_safe_path", side_effect=lambda p: tmp_path / Path(p).name if str(p) != str(tmp_path) else tmp_path),
         ):
             pres_res = await reg.execute(
                 "CREATE_PRESENTATION",
@@ -96,15 +96,15 @@ def test_create_presentation_and_youtube_to_pdf_tools(tmp_path: Path) -> None:
         kf = tmp_path / "kf1.jpg"
         Image.new("RGB", (320, 180), (20, 80, 140)).save(kf, format="JPEG")
         with (
-            patch("jarvis.tools.doc_tools._resolve_safe_path", side_effect=lambda p: tmp_path / Path(p).name if str(p) != str(tmp_path) else tmp_path),
-            patch("jarvis.research.youtube.fetch_youtube_transcript", new=AsyncMock(return_value={
+            patch("paradox.tools.doc_tools._resolve_safe_path", side_effect=lambda p: tmp_path / Path(p).name if str(p) != str(tmp_path) else tmp_path),
+            patch("paradox.research.youtube.fetch_youtube_transcript", new=AsyncMock(return_value={
                 "ok": True,
                 "video_id": "dQw4w9WgXcQ",
                 "title": "Test Lecture",
                 "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
                 "transcript": "Neural networks learn representations through gradient descent.",
             })),
-            patch("jarvis.research.youtube.extract_youtube_keyframes", new=AsyncMock(return_value=[
+            patch("paradox.research.youtube.extract_youtube_keyframes", new=AsyncMock(return_value=[
                 {"path": str(kf), "filename": "kf1.jpg", "caption": "Keyframe #1", "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"}
             ])),
         ):

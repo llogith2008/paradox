@@ -3,8 +3,8 @@
 from pathlib import Path
 from fastapi.testclient import TestClient
 
-from jarvis.ai.base import ModelResponse
-from jarvis.server.app import create_app
+from paradox.ai.base import ModelResponse
+from paradox.server.app import create_app
 
 
 def test_server_endpoints_and_memory_chat(tmp_path: Path) -> None:
@@ -23,7 +23,7 @@ def test_server_endpoints_and_memory_chat(tmp_path: Path) -> None:
             latency_ms=110,
         )
 
-    app.state.jarvis["router"].generate = _fake_generate
+    app.state.paradox["router"].generate = _fake_generate
 
     with TestClient(app) as client:
         assert client.get("/").status_code == 200
@@ -55,7 +55,7 @@ def test_server_endpoints_and_memory_chat(tmp_path: Path) -> None:
         mem_id = good_mem.json()["memory"]["id"]
 
         # Chat turn
-        chat_res = client.post("/api/chat", json={"message": "Epdi irukka Jarvis?", "source": "text"})
+        chat_res = client.post("/api/chat", json={"message": "Epdi irukka Paradox?", "source": "text"})
         assert chat_res.status_code == 200
         payload = chat_res.json()
         assert payload["language"] == "tanglish"

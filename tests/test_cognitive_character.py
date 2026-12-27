@@ -5,17 +5,17 @@ from __future__ import annotations
 from pathlib import Path
 from types import SimpleNamespace
 
-import jarvis.tools  # noqa: F401
-from jarvis.ai.personality import build_system_prompt
-from jarvis.config import JarvisSettings
-from jarvis.memory.context import ConversationManager
-from jarvis.memory.store import MemoryStore
-from jarvis.system.routines import run_cognitive_heartbeat_sync
+import paradox.tools  # noqa: F401
+from paradox.ai.personality import build_system_prompt
+from paradox.config import ParadoxSettings
+from paradox.memory.context import ConversationManager
+from paradox.memory.store import MemoryStore
+from paradox.system.routines import run_cognitive_heartbeat_sync
 
 
 def test_open_loops_and_episodes_lifecycle(tmp_path: Path) -> None:
     store = MemoryStore(tmp_path / "mem.db")
-    cm = ConversationManager(store=store, router=SimpleNamespace(), settings=JarvisSettings())
+    cm = ConversationManager(store=store, router=SimpleNamespace(), settings=ParadoxSettings())
 
     cm._maybe_track_open_loops("I have a college coding exam tomorrow and I'm stuck on recursion")
     loops = store.list_open_loops(status="open")

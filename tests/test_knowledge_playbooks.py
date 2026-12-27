@@ -1,10 +1,10 @@
-"""Tests for JARVIS dynamic knowledge playbooks and Dual-Brain routing."""
+"""Tests for PARADOX dynamic knowledge playbooks and Dual-Brain routing."""
 
 from __future__ import annotations
 
-from jarvis.ai.router import ModelRouter
-from jarvis.config import JarvisSettings
-from jarvis.knowledge import needs_reasoning_model, select_knowledge_playbooks
+from paradox.ai.router import ModelRouter
+from paradox.config import ParadoxSettings
+from paradox.knowledge import needs_reasoning_model, select_knowledge_playbooks
 
 
 def test_select_knowledge_playbooks_and_dual_brain_routing() -> None:
@@ -24,7 +24,7 @@ def test_select_knowledge_playbooks_and_dual_brain_routing() -> None:
     assert needs_reasoning_model("in YouTube find today rasi palan") is True
     assert needs_reasoning_model("hi") is False
 
-    s = JarvisSettings()
+    s = ParadoxSettings()
     s.primary_provider = "groq"
     s.primary_model = "openai/gpt-oss-20b"
     router = ModelRouter(s)
@@ -35,9 +35,9 @@ def test_select_knowledge_playbooks_and_dual_brain_routing() -> None:
 
 
 def test_youtube_watch_playbook_and_recency_regex() -> None:
-    from jarvis.research.youtube import _RECENCY_YT_RE
-    from jarvis.tools.base import ToolRegistry
-    from jarvis.tools.web_tools import WebSessionState, register_web_tools
+    from paradox.research.youtube import _RECENCY_YT_RE
+    from paradox.tools.base import ToolRegistry
+    from paradox.tools.web_tools import WebSessionState, register_web_tools
 
     watch_kb = select_knowledge_playbooks("watch the video and tell content")
     assert "YOUTUBE_WATCH" in watch_kb
@@ -50,7 +50,7 @@ def test_youtube_watch_playbook_and_recency_regex() -> None:
 
 
 def test_pdf_designer_theme_and_section_visuals() -> None:
-    from jarvis.research.pdf_designer import render_magazine_html
+    from paradox.research.pdf_designer import render_magazine_html
 
     html_out = render_magazine_html(
         doc_kind="case study",
@@ -78,7 +78,7 @@ def test_pdf_designer_theme_and_section_visuals() -> None:
 
 
 def test_friend_knowledge_persona_and_episodic_context() -> None:
-    from jarvis.ai.personality import build_system_prompt
+    from paradox.ai.personality import build_system_prompt
 
     prompt = build_system_prompt(
         language_style="tamil",
@@ -96,7 +96,7 @@ def test_friend_knowledge_persona_and_episodic_context() -> None:
 def test_pptx_designer_dynamic_theme_and_clean_bullets(tmp_path) -> None:
     import asyncio
     from pptx import Presentation
-    from jarvis.research.pptx_designer import _clean_bullet_text, create_pptx_deck
+    from paradox.research.pptx_designer import _clean_bullet_text, create_pptx_deck
 
     assert _clean_bullet_text("Left: Stator coils") == "Stator coils"
     assert _clean_bullet_text("Right: Pulse rate") == "Pulse rate"

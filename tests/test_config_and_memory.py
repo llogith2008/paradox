@@ -3,13 +3,13 @@
 from pathlib import Path
 import pytest
 
-from jarvis.config import JarvisSettings, load_settings, save_settings
-from jarvis.memory.store import MemoryStore, SensitiveDataError
+from paradox.config import ParadoxSettings, load_settings, save_settings
+from paradox.memory.store import MemoryStore, SensitiveDataError
 
 
 def test_settings_roundtrip(tmp_path: Path) -> None:
     path = tmp_path / "settings.json"
-    s = JarvisSettings(primary_provider="nvidia", primary_model="nvidia/nemotron-3.5-bolt-e4b", temperature=0.4)
+    s = ParadoxSettings(primary_provider="nvidia", primary_model="nvidia/nemotron-3.5-bolt-e4b", temperature=0.4)
     s.voice.speech_rate = 1.2
     save_settings(s, path)
 

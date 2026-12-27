@@ -1,4 +1,4 @@
-"""Tests for JARVIS Multi-Stage Craft Knowledge Engine (10-slide/10-page enforcement)."""
+"""Tests for PARADOX Multi-Stage Craft Knowledge Engine (10-slide/10-page enforcement)."""
 
 from __future__ import annotations
 
@@ -10,9 +10,9 @@ from unittest.mock import AsyncMock, patch
 
 from pptx import Presentation
 
-from jarvis.research.craft_knowledge import craft_structured_document
-from jarvis.tools.base import ToolRegistry
-from jarvis.tools.doc_tools import register_doc_tools
+from paradox.research.craft_knowledge import craft_structured_document
+from paradox.tools.base import ToolRegistry
+from paradox.tools.doc_tools import register_doc_tools
 
 
 def test_craft_engine_enforces_10_slides_and_builds_multi_layout_pptx(tmp_path: Path) -> None:
@@ -75,7 +75,7 @@ def test_craft_engine_enforces_10_slides_and_builds_multi_layout_pptx(tmp_path: 
 
         fake_router = SimpleNamespace(generate=AsyncMock(side_effect=_fake_generate))
 
-        with patch("jarvis.research.craft_knowledge.is_online", return_value=False):
+        with patch("paradox.research.craft_knowledge.is_online", return_value=False):
             doc = await craft_structured_document(
                 router=fake_router,
                 doc_kind="10-slide presentation",
@@ -90,8 +90,8 @@ def test_craft_engine_enforces_10_slides_and_builds_multi_layout_pptx(tmp_path: 
         reg = ToolRegistry()
         register_doc_tools(reg, fake_router)
         with (
-            patch("jarvis.research.craft_knowledge.is_online", return_value=False),
-            patch("jarvis.tools.doc_tools._resolve_safe_path", side_effect=lambda p: tmp_path / Path(p).name if str(p) != str(tmp_path) else tmp_path),
+            patch("paradox.research.craft_knowledge.is_online", return_value=False),
+            patch("paradox.tools.doc_tools._resolve_safe_path", side_effect=lambda p: tmp_path / Path(p).name if str(p) != str(tmp_path) else tmp_path),
         ):
             res = await reg.execute(
                 "CREATE_PRESENTATION",

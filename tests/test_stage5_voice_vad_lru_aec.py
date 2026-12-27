@@ -6,9 +6,9 @@ import os
 from pathlib import Path
 from unittest.mock import patch
 
-from jarvis.voice.aec import configure_pipewire_aec
-from jarvis.voice.tts import TTSEngine
-from jarvis.voice.wake import AcousticWakeEngine
+from paradox.voice.aec import configure_pipewire_aec
+from paradox.voice.tts import TTSEngine
+from paradox.voice.wake import AcousticWakeEngine
 
 
 def test_stage5_tts_lru_cache_pruning(tmp_path: Path) -> None:
@@ -25,13 +25,13 @@ def test_stage5_tts_lru_cache_pruning(tmp_path: Path) -> None:
 
 
 def test_stage5_aec_apply_and_wake_engine(tmp_path: Path, monkeypatch) -> None:
-    conf = tmp_path / "99-jarvis-echo-cancel.conf"
-    monkeypatch.setattr("jarvis.voice.aec._PIPEWIRE_AEC_CONF", conf)
+    conf = tmp_path / "99-paradox-echo-cancel.conf"
+    monkeypatch.setattr("paradox.voice.aec._PIPEWIRE_AEC_CONF", conf)
     with (
-        patch("jarvis.voice.aec.shutil.which", side_effect=lambda c: f"/usr/bin/{c}" if c in {"systemctl", "wpctl"} else None),
-        patch("jarvis.voice.aec.subprocess.run") as mock_run,
+        patch("paradox.voice.aec.shutil.which", side_effect=lambda c: f"/usr/bin/{c}" if c in {"systemctl", "wpctl"} else None),
+        patch("paradox.voice.aec.subprocess.run") as mock_run,
     ):
-        mock_run.return_value = type("Proc", (), {"stdout": " * 54. jarvis_aec_source\n", "returncode": 0})()
+        mock_run.return_value = type("Proc", (), {"stdout": " * 54. paradox_aec_source\n", "returncode": 0})()
         res = configure_pipewire_aec(enable=True, apply_now=True)
     assert res["ok"] is True
     assert res["activated"] is True

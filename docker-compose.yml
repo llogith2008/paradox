@@ -1,7 +1,7 @@
 services:
-  jarvis:
+  paradox:
     build: .
-    container_name: jarvis-cloud
+    container_name: paradox-cloud
     restart: unless-stopped
     ports:
       - "${PORT:-8765}:8765"
@@ -10,7 +10,7 @@ services:
     environment:
       - PORT=8765
     volumes:
-      - jarvis_data:/root/.jarvis
+      - paradox_data:/root/.paradox
 
 volumes:
-  jarvis_data:
+  paradox_data:

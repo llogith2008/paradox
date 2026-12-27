@@ -5,9 +5,9 @@ from pathlib import Path
 
 from fastapi.testclient import TestClient
 
-from jarvis.memory.store import MemoryStore
-from jarvis.server.app import create_app
-from jarvis.tools import build_default_registry
+from paradox.memory.store import MemoryStore
+from paradox.server.app import create_app
+from paradox.tools import build_default_registry
 
 
 class _FakeWhatsAppBridge:
@@ -59,7 +59,7 @@ class _FakeWhatsAppBridge:
 
 
 def test_whatsapp_bridge_tools_and_confirmation_gate(tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.setattr("jarvis.tools.whatsapp_tools.is_online", lambda: True)
+    monkeypatch.setattr("paradox.tools.whatsapp_tools.is_online", lambda: True)
     store = MemoryStore(db_path=tmp_path / "mem.db")
     bridge = _FakeWhatsAppBridge(connected=True)
     registry = build_default_registry(store, wa_bridge=bridge)

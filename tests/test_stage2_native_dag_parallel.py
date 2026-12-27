@@ -6,13 +6,13 @@ import asyncio
 from pathlib import Path
 from unittest.mock import patch
 
-from jarvis.ai.base import AIProvider, ChatMessage, ModelResponse, ProviderError, ToolCall
-from jarvis.ai.router import ModelRouter
-from jarvis.config import JarvisSettings
-from jarvis.memory.store import MemoryStore
-from jarvis.planner.engine import TaskPlanner
-from jarvis.tools import build_default_registry
-from jarvis.tools.base import ToolResult, ToolSpec
+from paradox.ai.base import AIProvider, ChatMessage, ModelResponse, ProviderError, ToolCall
+from paradox.ai.router import ModelRouter
+from paradox.config import ParadoxSettings
+from paradox.memory.store import MemoryStore
+from paradox.planner.engine import TaskPlanner
+from paradox.tools import build_default_registry
+from paradox.tools.base import ToolResult, ToolSpec
 
 
 def test_stage2_tool_json_schema_and_native_tool_calls(tmp_path: Path) -> None:
@@ -27,7 +27,7 @@ def test_stage2_tool_json_schema_and_native_tool_calls(tmp_path: Path) -> None:
 
 
 def test_stage2_router_retry_with_backoff() -> None:
-    settings = JarvisSettings()
+    settings = ParadoxSettings()
     router = ModelRouter(settings)
     attempts = {"count": 0}
 

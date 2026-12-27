@@ -7,24 +7,24 @@ import asyncio
 from pathlib import Path
 from unittest.mock import patch
 
-from jarvis.memory.store import MemoryStore
-from jarvis.tools import build_default_registry
-from jarvis.vision.input_ctrl import _PORTAL_INPUT_WORKER, LinuxInputController
+from paradox.memory.store import MemoryStore
+from paradox.tools import build_default_registry
+from paradox.vision.input_ctrl import _PORTAL_INPUT_WORKER, LinuxInputController
 
 
 def test_stage6_fts5_memory_search(tmp_path: Path) -> None:
     store = MemoryStore(db_path=tmp_path / "fts.db")
-    store.upsert_memory("project", "jarvis_stack", "FastAPI Wayland GTK3 Mini-Dock")
+    store.upsert_memory("project", "paradox_stack", "FastAPI Wayland GTK3 Mini-Dock")
     store.upsert_memory("user_info", "language", "Tamil and English")
     hits = store.search_memories("Wayland Mini-Dock")
-    assert any(h["key"] == "jarvis_stack" for h in hits)
+    assert any(h["key"] == "paradox_stack" for h in hits)
 
 
 def test_stage6_dev_grep_repomap_and_bwrap_code_exec(tmp_path: Path, monkeypatch) -> None:
     proj = tmp_path / "proj"
     proj.mkdir()
     (proj / "app.py").write_text("class Engine:\n    def run(self):\n        return 42\n", encoding="utf-8")
-    monkeypatch.setattr("jarvis.tools.dev_tools.Path.home", lambda: tmp_path)
+    monkeypatch.setattr("paradox.tools.dev_tools.Path.home", lambda: tmp_path)
 
     store = MemoryStore(db_path=tmp_path / "dev.db")
     registry = build_default_registry(store, plugins_dir=tmp_path / "plugins")
@@ -49,7 +49,7 @@ def test_stage6_wayland_unicode_typing_scroll_and_phone_tools(tmp_path: Path) ->
     ctrl = LinuxInputController()
     with (
         patch.object(ctrl, "is_wayland", return_value=True),
-        patch("jarvis.tools.clipboard_tools.write_clipboard_sync", return_value={"ok": True}),
+        patch("paradox.tools.clipboard_tools.write_clipboard_sync", return_value={"ok": True}),
         patch.object(ctrl, "press_key", return_value=(True, "")) as mock_key,
     ):
         ok, err = ctrl.type_text("வணக்கம்")
@@ -68,8 +68,8 @@ def test_stage6_wayland_unicode_typing_scroll_and_phone_tools(tmp_path: Path) ->
         return type("P", (), {"returncode": 0, "stdout": "android.title=WhatsApp\nandroid.text=Hi\n", "stderr": ""})()
 
     with (
-        patch("jarvis.tools.phone_tools.shutil.which", return_value="/usr/bin/adb"),
-        patch("jarvis.tools.phone_tools.subprocess.run", side_effect=_fake_adb),
+        patch("paradox.tools.phone_tools.shutil.which", return_value="/usr/bin/adb"),
+        patch("paradox.tools.phone_tools.subprocess.run", side_effect=_fake_adb),
     ):
         notif = asyncio.run(registry.execute("PHONE_NOTIFICATIONS", {}))
     assert notif.ok is True

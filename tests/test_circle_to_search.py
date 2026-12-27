@@ -11,9 +11,9 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 from PIL import Image
 
-from jarvis.ai.base import ModelResponse
-from jarvis.server.app import create_app
-from jarvis.vision.circle_search import crop_region_from_png, run_circle_action
+from paradox.ai.base import ModelResponse
+from paradox.server.app import create_app
+from paradox.vision.circle_search import crop_region_from_png, run_circle_action
 
 
 def _sample_png(w: int = 400, h: int = 300) -> bytes:
@@ -40,34 +40,34 @@ def test_circle_crop_and_actions(tmp_path: Path) -> None:
 
     r_ocr = None
     with (
-        patch("jarvis.vision.circle_search.extract_ocr_text", return_value="Hello World"),
-        patch("jarvis.tools.clipboard_tools.write_clipboard_sync", return_value={"ok": True}),
+        patch("paradox.vision.circle_search.extract_ocr_text", return_value="Hello World"),
+        patch("paradox.tools.clipboard_tools.write_clipboard_sync", return_value={"ok": True}),
     ):
         r_ocr = asyncio.run(run_circle_action("ocr", crop_bytes=cropped["png_bytes"], router=_FakeRouter()))
     assert r_ocr["ok"] is True and r_ocr["copied"] is True and r_ocr["ocr_text"] == "Hello World"
 
-    with patch("jarvis.vision.circle_search.extract_ocr_text", return_value="Hello"):
+    with patch("paradox.vision.circle_search.extract_ocr_text", return_value="Hello"):
         r_tr = asyncio.run(run_circle_action("translate", crop_bytes=cropped["png_bytes"], router=_FakeRouter()))
     assert r_tr["ok"] is True and "Vanakkam" in r_tr["answer"]
 
     with (
-        patch("jarvis.vision.circle_search.extract_ocr_text", return_value="Python Wayland"),
-        patch("jarvis.tools.web_tools.search_duckduckgo", return_value=[{"title": "Wayland Docs", "url": "https://example.com"}]),
-        patch("jarvis.tools.web_tools._open_in_browser", return_value=(True, "Opened.")),
+        patch("paradox.vision.circle_search.extract_ocr_text", return_value="Python Wayland"),
+        patch("paradox.tools.web_tools.search_duckduckgo", return_value=[{"title": "Wayland Docs", "url": "https://example.com"}]),
+        patch("paradox.tools.web_tools._open_in_browser", return_value=(True, "Opened.")),
     ):
         r_srch = asyncio.run(run_circle_action("search", crop_bytes=cropped["png_bytes"], router=_FakeRouter()))
     assert r_srch["ok"] is True and r_srch["query"] == "Python Wayland"
 
     with (
-        patch("jarvis.vision.circle_search.extract_ocr_text", return_value=""),
-        patch("jarvis.blender.create_blender_model", return_value={"ok": True, "summary": "Created mug"}),
+        patch("paradox.vision.circle_search.extract_ocr_text", return_value=""),
+        patch("paradox.blender.create_blender_model", return_value={"ok": True, "summary": "Created mug"}),
     ):
         r_3d = asyncio.run(run_circle_action("3d", crop_bytes=cropped["png_bytes"], router=_FakeRouter(), blender_dir=tmp_path))
     assert r_3d["ok"] is True and r_3d["prompt"] == "a ceramic coffee mug"
 
 
 def test_circle_search_server_endpoints_and_overlay_compile(tmp_path: Path) -> None:
-    overlay_file = Path(__file__).resolve().parent.parent / "jarvis" / "desktop" / "circle_overlay.py"
+    overlay_file = Path(__file__).resolve().parent.parent / "paradox" / "desktop" / "circle_overlay.py"
     py_compile.compile(str(overlay_file), doraise=True)
 
     shot_path = tmp_path / "shot.png"
@@ -92,13 +92,13 @@ def test_circle_search_server_endpoints_and_overlay_compile(tmp_path: Path) -> N
         names = {t["name"] for t in client.get("/api/tools").json()["tools"]}
         assert "CIRCLE_SEARCH" in names
 
-        with patch("jarvis.server.app.launch_circle_overlay", return_value={"ok": True, "pid": 123}):
+        with patch("paradox.server.app.launch_circle_overlay", return_value={"ok": True, "pid": 123}):
             ov = client.post("/api/vision/circle-overlay").json()
         assert ov["ok"] is True
 
         with (
-            patch("jarvis.vision.circle_search.extract_ocr_text", return_value="Circle Test"),
-            patch("jarvis.tools.clipboard_tools.write_clipboard_sync", return_value={"ok": True}),
+            patch("paradox.vision.circle_search.extract_ocr_text", return_value="Circle Test"),
+            patch("paradox.tools.clipboard_tools.write_clipboard_sync", return_value={"ok": True}),
         ):
             res = client.post(
                 "/api/vision/circle-search",

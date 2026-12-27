@@ -5,11 +5,11 @@ from pathlib import Path
 
 from fastapi.testclient import TestClient
 
-from jarvis.ai.base import ModelResponse
-from jarvis.memory.store import MemoryStore
-from jarvis.planner.engine import TaskPlanner, parse_confirmation_intent, parse_plan_from_response
-from jarvis.server.app import create_app
-from jarvis.tools import AppDiscovery, build_default_registry
+from paradox.ai.base import ModelResponse
+from paradox.memory.store import MemoryStore
+from paradox.planner.engine import TaskPlanner, parse_confirmation_intent, parse_plan_from_response
+from paradox.server.app import create_app
+from paradox.tools import AppDiscovery, build_default_registry
 
 
 def test_app_discovery_from_desktop_entries(tmp_path: Path) -> None:
@@ -95,7 +95,7 @@ def test_store_app_usage_and_reminders(tmp_path: Path) -> None:
 
 
 def test_plan_parsing_and_confirmation_intent() -> None:
-    raw = '```jarvis-plan\n{"mode": "plan", "goal": "Check info", "steps": [{"tool": "SYSTEM_INFO", "args": {}}]}\n```'
+    raw = '```paradox-plan\n{"mode": "plan", "goal": "Check info", "steps": [{"tool": "SYSTEM_INFO", "args": {}}]}\n```'
     parsed = parse_plan_from_response(raw)
     assert parsed is not None
     assert parsed["goal"] == "Check info"
@@ -130,19 +130,19 @@ def test_server_phase2a_plan_and_confirmation_flow(tmp_path: Path, monkeypatch) 
             )
         if "Create a note" in last_user:
             return ModelResponse(
-                text='```jarvis-plan\n{"mode":"plan","goal":"Save note","steps":[{"tool":"CREATE_DOCUMENT","args":{"filename":"todo.md","folder":"~/Documents","content":"Step 1"},"reason":"Write note"}]}\n```',
+                text='```paradox-plan\n{"mode":"plan","goal":"Save note","steps":[{"tool":"CREATE_DOCUMENT","args":{"filename":"todo.md","folder":"~/Documents","content":"Step 1"},"reason":"Write note"}]}\n```',
                 provider="gemini",
                 model="gemini-3.1-flash-lite",
                 latency_ms=60,
             )
         return ModelResponse(
-            text='```jarvis-plan\n{"mode":"plan","goal":"Overwrite note","steps":[{"tool":"CREATE_DOCUMENT","args":{"filename":"todo.md","folder":"~/Documents","content":"Step 2"},"reason":"Overwrite note"}]}\n```',
+            text='```paradox-plan\n{"mode":"plan","goal":"Overwrite note","steps":[{"tool":"CREATE_DOCUMENT","args":{"filename":"todo.md","folder":"~/Documents","content":"Step 2"},"reason":"Overwrite note"}]}\n```',
             provider="gemini",
             model="gemini-3.1-flash-lite",
             latency_ms=60,
         )
 
-    app.state.jarvis["router"].generate = _fake_generate
+    app.state.paradox["router"].generate = _fake_generate
 
     with TestClient(app) as client:
         health = client.get("/api/health").json()
