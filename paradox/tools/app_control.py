@@ -15,6 +15,7 @@ from typing import Any
 import psutil
 
 from paradox.apps import focus_desktop_window, list_desktop_windows
+from paradox.system.telemetry import is_headless_env
 from paradox.tools.base import ToolRegistry, ToolResult, ToolSpec
 
 DESKTOP_DIRS = (
@@ -167,27 +168,30 @@ def _clean_exec_args(exec_cmd: str) -> list[str]:
 def _launch_desktop_app(app: DesktopApp) -> tuple[bool, str]:
     gtk_launch = shutil.which("gtk-launch")
     env = os.environ.copy()
-    if gtk_launch:
+    try:
+        if gtk_launch:
+            proc = subprocess.Popen(
+                [gtk_launch, app.desktop_id],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+                env=env,
+            )
+            return True, f"Launched {app.name} via gtk-launch (pid {proc.pid})"
+
+        cmd = _clean_exec_args(app.exec_cmd)
+        if not cmd:
+            return False, f"No executable command found in {app.desktop_id}"
         proc = subprocess.Popen(
-            [gtk_launch, app.desktop_id],
+            cmd,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             start_new_session=True,
             env=env,
         )
-        return True, f"Launched {app.name} via gtk-launch (pid {proc.pid})"
-
-    cmd = _clean_exec_args(app.exec_cmd)
-    if not cmd:
-        return False, f"No executable command found in {app.desktop_id}"
-    proc = subprocess.Popen(
-        cmd,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        start_new_session=True,
-        env=env,
-    )
-    return True, f"Launched {app.name} (pid {proc.pid})"
+        return True, f"Launched {app.name} (pid {proc.pid})"
+    except OSError as exc:
+        return False, f"Failed to launch {app.name}: {exc}"
 
 
 def register_app_tools(
@@ -217,11 +221,30 @@ def register_app_tools(
             for a in matches[:15]
         ]
         if not items:
+            if is_headless_env():
+                return ToolResult(
+                    ok=True,
+                    tool="DISCOVER_APPS",
+                    summary="No desktop apps found (headless environment without a GUI display or .desktop entries).",
+                    data={"apps": [], "headless": True},
+                )
             return ToolResult(ok=True, tool="DISCOVER_APPS", summary=f"No installed apps matched '{query}'.", data={"apps": []})
         names = ", ".join(i["name"] for i in items[:8])
         return ToolResult(ok=True, tool="DISCOVER_APPS", summary=f"Found {len(items)} app(s): {names}", data={"apps": items})
 
     def open_app(app_name: str) -> ToolResult:
+        if is_headless_env():
+            return ToolResult(
+                ok=False,
+                tool="OPEN_APP",
+                summary=(
+                    f"Cannot open GUI app '{app_name}': PARADOX is running in a headless container "
+                    "with no DISPLAY/WAYLAND_DISPLAY desktop session. Use headless tools instead "
+                    "(FIND_FILE, READ_TEXT_FILE, WEB_SEARCH, READ_WEBPAGE, BROWSE_PAGE, CODE_EXEC)."
+                ),
+                error="Headless environment (no GUI display).",
+                data={"headless": True, "app_name": app_name},
+            )
         matches = discovery.find_best(app_name, usage_counts=_usage_map())
         if not matches:
             return ToolResult(
@@ -332,6 +355,13 @@ def register_app_tools(
         )
 
     def open_system_settings(section: str = "system") -> ToolResult:
+        if is_headless_env():
+            return ToolResult(
+                ok=False,
+                tool="OPEN_SYSTEM_SETTINGS",
+                summary="Cannot open Linux GNOME Settings in a headless container (no GUI display).",
+                error="Headless environment (no GUI display).",
+            )
         ctrl = shutil.which("gnome-control-center")
         if not ctrl:
             return ToolResult(ok=False, tool="OPEN_SYSTEM_SETTINGS", summary="gnome-control-center not found.", error="Settings app unavailable.")

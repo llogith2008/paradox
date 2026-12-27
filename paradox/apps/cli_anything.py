@@ -8,6 +8,7 @@ import os
 import re
 import shlex
 import shutil
+import site
 import subprocess
 import sys
 from pathlib import Path
@@ -17,23 +18,27 @@ _SAFE_NAME_RE = re.compile(r"^[a-zA-Z0-9_-]{1,60}$")
 _PROTECTED_PATH_RE = re.compile(r"(\.paradox|memory\.db|settings\.json|/etc/|/usr/|/var/)", re.IGNORECASE)
 
 
+def _candidate_bin_dirs() -> list[Path]:
+    dirs: list[Path] = [Path(sys.executable).parent, Path.home() / ".local" / "bin"]
+    for p in os.environ.get("PATH", "").split(os.pathsep):
+        if p:
+            dirs.append(Path(p))
+    return dirs
+
+
 def find_cli_hub() -> str | None:
-    """Locate the cli-hub binary inside the active venv or PATH."""
-    venv_bin = Path(sys.executable).parent / "cli-hub"
-    if venv_bin.is_file():
-        return str(venv_bin)
+    """Locate the cli-hub binary inside the active venv, ~/.local/bin, or PATH."""
+    for d in (Path(sys.executable).parent, Path.home() / ".local" / "bin"):
+        cand = d / "cli-hub"
+        if cand.is_file():
+            return str(cand)
     return shutil.which("cli-hub")
 
 
 def list_installed_cli_anything() -> list[dict[str, str]]:
-    """Discover installed cli-anything-* entrypoints inside venv or PATH."""
+    """Discover installed cli-anything-* entrypoints inside venv, ~/.local/bin, or PATH."""
     found: dict[str, dict[str, str]] = {}
-    search_dirs: list[Path] = [Path(sys.executable).parent]
-    for p in os.environ.get("PATH", "").split(os.pathsep):
-        if p:
-            search_dirs.append(Path(p))
-
-    for d in search_dirs:
+    for d in _candidate_bin_dirs():
         if not d.is_dir():
             continue
         for exe in sorted(d.glob("cli-anything-*")):
@@ -54,9 +59,10 @@ def _resolve_cli_binary(name: str) -> tuple[str | None, str]:
         return None, f"Invalid CLI name: '{name}'."
 
     target_bin = f"cli-anything-{clean}"
-    venv_candidate = Path(sys.executable).parent / target_bin
-    if venv_candidate.is_file() and os.access(venv_candidate, os.X_OK):
-        return str(venv_candidate), clean
+    for d in (Path(sys.executable).parent, Path.home() / ".local" / "bin"):
+        cand = d / target_bin
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return str(cand), clean
     in_path = shutil.which(target_bin)
     if in_path:
         return in_path, clean
@@ -77,15 +83,30 @@ def _run_hub_cmd_sync(args: list[str], timeout: int = 30) -> dict[str, Any]:
     hub = find_cli_hub()
     if not hub:
         return {"ok": False, "error": "cli-hub is not installed in the active environment."}
+    env = os.environ.copy()
+    local_bin = str(Path.home() / ".local" / "bin")
+    if local_bin not in env.get("PATH", "").split(os.pathsep):
+        env["PATH"] = f"{local_bin}{os.pathsep}{env.get('PATH', '')}"
+    if args and args[0] == "install":
+        try:
+            sys_sites = site.getsitepackages()
+            sys_writable = any(os.access(p, os.W_OK) for p in sys_sites)
+        except Exception:
+            sys_writable = False
+        if not sys_writable:
+            env["PIP_USER"] = "1"
     res = subprocess.run(
         [hub, *args],
         capture_output=True,
         text=True,
         check=False,
         timeout=timeout,
+        env=env,
     )
     if res.returncode != 0:
         err = (res.stderr or res.stdout or f"cli-hub exited with code {res.returncode}").strip()
+        if args and args[0] == "install" and "not found in registry" in err.lower():
+            err += " (Note: cli-hub only installs CLI-Anything wrappers, not Linux GUI desktop apps like Chromium or Files. Use CLI_HUB_SEARCH to browse available packages.)"
         return {"ok": False, "error": err}
     return {"ok": True, "stdout": res.stdout, "parsed": _parse_json_or_text(res.stdout)}
 

@@ -164,7 +164,7 @@ class ParadoxSettings:
     primary_model: str = os.environ.get("PARADOX_DEFAULT_MODEL", "gemini-3.1-flash-lite")
     fallback_provider: str = os.environ.get("PARADOX_FALLBACK_PROVIDER", "nvidia")
     fallback_model: str = os.environ.get(
-        "PARADOX_FALLBACK_MODEL", "nvidia/nemotron-3.5-lightning-30b-a3b"
+        "PARADOX_FALLBACK_MODEL", "nvidia/nemotron-3.5-super-vl-120b-a12b"
     )
     vision_provider: str = os.environ.get("PARADOX_VISION_PROVIDER", "gemini")
     vision_model: str = os.environ.get("PARADOX_VISION_MODEL", "gemini-3.1-flash-lite")
@@ -190,6 +190,12 @@ def ensure_data_dirs() -> None:
     BLENDER_DIR.mkdir(parents=True, exist_ok=True)
     WHATSAPP_PROFILE_DIR.mkdir(parents=True, exist_ok=True)
     PLUGINS_DIR.mkdir(parents=True, exist_ok=True)
+    home = Path.home()
+    for d in (home / "Documents", home / "Downloads", home / ".local" / "bin"):
+        try:
+            d.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
 
 
 def get_api_keys() -> dict[str, str]:

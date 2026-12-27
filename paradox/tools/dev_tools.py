@@ -35,10 +35,11 @@ def _resolve_safe_home_path(raw_path: str) -> Path:
 
 def _resolve_project_dir(project_dir: str) -> Path:
     raw = (project_dir or "").strip()
-    target = Path(os.path.expanduser(raw)).resolve() if raw else _DEFAULT_PROJECT
+    default_root = _DEFAULT_PROJECT.resolve()
+    target = Path(os.path.expanduser(raw)).resolve() if raw else default_root
     home = Path.home().resolve()
-    if target != home and home not in target.parents:
-        raise ValueError("Project directory must be inside your home directory.")
+    if target != default_root and target != home and home not in target.parents:
+        raise ValueError("Project directory must be inside your home directory (or the PARADOX project root).")
     if target == DATA_DIR.resolve() or DATA_DIR.resolve() in target.parents:
         raise ValueError("Access to ~/.paradox saved data directory is excluded by safety policy.")
     if not target.is_dir():

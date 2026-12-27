@@ -89,9 +89,9 @@ class NvidiaProvider(AIProvider):
         if len(chat_messages) <= (1 if system_prompt.strip() else 0):
             raise ProviderError(self.name, "Cannot send an empty conversation")
 
-        # Reasoning models need extra token budget so content is emitted after thinking.
+        # Reasoning/hybrid models emit thinking tokens before content; keep enough budget.
         is_reasoning = any(
-            tag in model for tag in ("lightning", "kimi", "glm", "ultra", "reason")
+            tag in model for tag in ("lightning", "kimi", "glm", "ultra", "reason", "super-vl", "qwen4")
         )
         payload: dict[str, Any] = {
             "model": model,
@@ -192,12 +192,14 @@ class NvidiaProvider(AIProvider):
             role = "assistant" if msg.role == "assistant" else "user"
             chat_messages.append({"role": role, "content": msg.content})
 
-        is_reasoning = any(tag in model for tag in ("lightning", "kimi", "glm", "ultra", "reason"))
+        is_reasoning = any(
+            tag in model for tag in ("lightning", "kimi", "glm", "ultra", "reason", "super-vl", "qwen4")
+        )
         payload: dict[str, Any] = {
             "model": model,
             "messages": chat_messages,
             "temperature": temperature,
-            "max_tokens": 1600 if is_reasoning else 900,
+            "max_tokens": 3200 if is_reasoning else 900,
             "stream": True,
         }
         emitted = False

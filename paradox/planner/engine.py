@@ -279,6 +279,8 @@ def planner_instructions() -> str:
         '{"mode": "plan", "goal": "short summary", "steps": [{"tool": "TOOL_NAME", "args": {"arg": "val"}, "reason": "why"}]}\n'
         "```\n"
         "- Break complex build, debug, or multi-part requests into 3-5 ordered steps (e.g. inspect -> build/edit -> test/verify -> open/report) rather than guessing in one step; after each observation round, verify or fix before finishing.\n"
+        "- Never call CLI_HUB_INSTALL to install Linux GUI desktop apps (Chromium, Chrome, Firefox, Files, VS Code, etc.) — CLI_HUB_INSTALL only installs HKUDS/CLI-Anything Python wrappers listed by CLI_HUB_SEARCH.\n"
+        "- If system telemetry shows 'Mode: Headless (no GUI desktop)', do NOT emit GUI/desktop tools (OPEN_APP, APP_OPEN_TARGET, OPEN_SYSTEM_SETTINGS, OPEN_FILE, TYPE_TEXT, CLICK_SCREEN, SCREENSHOT); use headless tools instead (FIND_FILE, READ_TEXT_FILE, CREATE_DOCUMENT, CODE_EXEC with arg 'code', SYSTEM_INFO, WEB_SEARCH, READ_WEBPAGE, BROWSE_PAGE), and explain honestly when a desktop GUI action is unavailable in this container.\n"
         "- For browsers (Google Chrome) or search boxes visible on screen, prefer CLICK_SCREEN (on the visible search box) + TYPE_TEXT (+ PRESS_KEY 'enter' to submit), or PRESS_KEY 'ctrl+l' + TYPE_TEXT + PRESS_KEY 'enter' for the Chrome address bar; never pass placeholder strings like 'PASTE_FROM_CLIPBOARD' (read clipboard with CLIPBOARD_READ first if needed).\n"
         "- Do NOT fabricate tool results; emit the plan and the runtime will execute and verify every step."
     )

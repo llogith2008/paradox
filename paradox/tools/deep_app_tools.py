@@ -20,6 +20,7 @@ from paradox.apps import (
     window_action,
 )
 from paradox.apps.atspi_bridge import _unwrap_input_result
+from paradox.system.telemetry import is_headless_env
 from paradox.tools.app_control import AppDiscovery
 from paradox.tools.base import ToolRegistry, ToolResult, ToolSpec
 
@@ -208,6 +209,17 @@ def register_deep_app_tools(
         )
 
     def app_open_target(app_name: str, target: str = "") -> ToolResult:
+        if is_headless_env():
+            return ToolResult(
+                ok=False,
+                tool="APP_OPEN_TARGET",
+                summary=(
+                    f"Cannot launch GUI app '{app_name}' in a headless container (no DISPLAY/WAYLAND_DISPLAY). "
+                    "Use FIND_FILE/READ_TEXT_FILE for files or READ_WEBPAGE/BROWSE_PAGE for URLs."
+                ),
+                error="Headless environment (no GUI display).",
+                data={"headless": True, "app_name": app_name, "target": target},
+            )
         usage = {r["app_name"]: r["launch_count"] for r in store.get_frequent_apps(limit=50)} if store else {}
         matches = discovery.find_best(app_name, usage)
         if not matches:
@@ -224,12 +236,15 @@ def register_deep_app_tools(
         argv = _build_launch_argv(chosen.exec_cmd, clean_target)
         if not argv:
             return ToolResult(ok=False, tool="APP_OPEN_TARGET", summary=f"Invalid launch command for {chosen.name}.", error="Empty Exec.")
-        subprocess.Popen(
-            argv,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        )
+        try:
+            subprocess.Popen(
+                argv,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except OSError as exc:
+            return ToolResult(ok=False, tool="APP_OPEN_TARGET", summary=f"Failed to launch {chosen.name}: {exc}", error=str(exc))
         if store and hasattr(store, "record_app_launch"):
             store.record_app_launch(chosen.name)
         return ToolResult(

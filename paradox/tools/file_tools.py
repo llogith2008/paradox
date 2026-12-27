@@ -8,6 +8,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+from paradox.system.telemetry import is_headless_env
 from paradox.tools.base import ToolRegistry, ToolResult, ToolSpec
 
 _BLOCKED_PARTS = {".ssh", ".gnupg", ".pki", ".aws"}
@@ -91,6 +92,13 @@ def register_file_tools(registry: ToolRegistry) -> None:
 
         if not target.exists():
             return ToolResult(ok=False, tool="OPEN_FILE", summary=f"Path not found: {target}", error="Path does not exist.")
+        if is_headless_env():
+            return ToolResult(
+                ok=False,
+                tool="OPEN_FILE",
+                summary="Cannot open files in a GUI app inside a headless container (no DISPLAY). Use READ_TEXT_FILE or READ_PDF instead.",
+                error="Headless environment (no GUI display).",
+            )
         opener = shutil.which("xdg-open")
         if not opener:
             return ToolResult(ok=False, tool="OPEN_FILE", summary="xdg-open is unavailable.", error="Missing xdg-open.")
