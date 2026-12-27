@@ -1,0 +1,1230 @@
+"""FastAPI application serving the JARVIS Phase 1 API, WebSocket, and HUD UI."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import hmac
+import json
+import logging
+import os
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, File, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from jarvis.ai.base import ProviderError
+from jarvis.ai.router import ModelRouter
+from jarvis.apps import (
+    control_media,
+    inspect_app_ui,
+    list_desktop_windows,
+    list_installed_cli_anything,
+    list_media_players,
+    search_cli_hub,
+)
+from jarvis.apps.cli_anything import find_cli_hub
+from jarvis.config import (
+    BLENDER_DIR,
+    CALENDAR_ICS_PATH,
+    CAMERA_DIR,
+    DB_PATH,
+    ENV_PATH,
+    PHONE_DIR,
+    PLUGINS_DIR,
+    SCREENSHOTS_DIR,
+    SETTINGS_PATH,
+    WHATSAPP_PROFILE_DIR,
+    JarvisSettings,
+    get_api_keys,
+    get_api_token,
+    load_settings,
+    mask_secret,
+    save_settings,
+    update_env_vars,
+)
+from jarvis.mcp import MCPClientManager
+from jarvis.mcp.client import MCP_CONFIG_PATH
+from jarvis.desktop import get_lan_companion_info, launch_circle_overlay, launch_tray_dock
+from jarvis.memory.context import ConversationManager
+from jarvis.memory.store import MemoryStore, SensitiveDataError
+from jarvis.planner.engine import TaskPlanner
+from jarvis.system.reminders import pop_due_reminders
+from jarvis.system.routines import check_emergency_watch_sync, check_system_alerts, pop_due_routines, run_cognitive_heartbeat_sync
+from jarvis.system.telemetry import collect_telemetry, format_telemetry_summary, get_cached_telemetry, is_online
+from jarvis.tools import AppDiscovery, WebSessionState, build_default_registry
+from jarvis.tools.calendar_tools import get_all_events, get_upcoming_calendar_alerts_sync
+from jarvis.tools.email_tools import _get_email_config, _verify_email_connection_sync
+from jarvis.tools.file_tools import _resolve_safe_path
+from jarvis.tools.self_tools import infer_mail_hosts, normalize_app_password
+from jarvis.vision import CameraManager, LinuxInputController, ScreenCaptureManager
+from jarvis.voice.manager import VoiceStateManager, is_stop_phrase
+from jarvis.voice.stt import OfflineSTTEngine
+from jarvis.voice.tts import TTSEngine
+from jarvis.whatsapp import WhatsAppBridge
+
+logger = logging.getLogger(__name__)
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+
+class ChatRequest(BaseModel):
+    message: str = Field(..., min_length=1, max_length=6000)
+    source: str = Field(default="text")
+
+
+class ModelSelectRequest(BaseModel):
+    provider: str
+    model: str
+    target: str = Field(default="primary")  # "primary" | "fallback"
+
+
+class SettingsUpdateRequest(BaseModel):
+    temperature: float | None = Field(default=None, ge=0.0, le=1.5)
+    response_verbosity: str | None = None
+    personality: str | None = None
+    ui_theme: str | None = None
+    voice: dict[str, Any] | None = None
+
+
+class TTSRequest(BaseModel):
+    text: str = Field(..., min_length=1, max_length=4000)
+    language: str = Field(default="english")
+    voice_override: str | None = None
+    rate_override: float | None = Field(default=None, ge=0.6, le=1.8)
+
+
+class MemoryCreateRequest(BaseModel):
+    category: str = Field(default="user_info", min_length=1, max_length=60)
+    key: str = Field(..., min_length=1, max_length=120)
+    value: str = Field(..., min_length=1, max_length=1000)
+
+
+class MemoryUpdateRequest(BaseModel):
+    value: str = Field(..., min_length=1, max_length=1000)
+    key: str | None = None
+    category: str | None = None
+
+
+class TaskConfirmRequest(BaseModel):
+    approved: bool
+
+
+class ReminderCreateRequest(BaseModel):
+    title: str = Field(..., min_length=1, max_length=250)
+    due_at: str = Field(default="today", min_length=1, max_length=120)
+
+
+class FrameUploadRequest(BaseModel):
+    image_base64: str = Field(..., min_length=16)
+    question: str | None = None
+
+
+class CircleSearchRequest(BaseModel):
+    x: int = Field(..., ge=0)
+    y: int = Field(..., ge=0)
+    width: int = Field(..., ge=8)
+    height: int = Field(..., ge=8)
+    action: str = Field(default="ask", max_length=32)
+    prompt: str = Field(default="", max_length=500)
+    screenshot_path: str = Field(default="", max_length=500)
+
+
+class EmailConfigRequest(BaseModel):
+    email_address: str = Field(..., min_length=3, max_length=254)
+    app_password: str = Field(default="", max_length=200)
+    imap_host: str = Field(default="", max_length=120)
+    smtp_host: str = Field(default="", max_length=120)
+    verify_connection: bool = True
+
+
+class MacroCreateRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=80)
+    steps: list[dict[str, Any]] = Field(..., min_length=1, max_length=12)
+    description: str = Field(default="", max_length=240)
+
+
+class MediaControlRequest(BaseModel):
+    action: str = Field(default="status", max_length=30)
+    player: str = Field(default="", max_length=120)
+
+
+class ConnectionHub:
+    """Broadcasts live state and telemetry updates to connected HUD clients."""
+
+    def __init__(self) -> None:
+        self._sockets: set[WebSocket] = set()
+
+    async def connect(self, ws: WebSocket) -> None:
+        await ws.accept()
+        self._sockets.add(ws)
+
+    def disconnect(self, ws: WebSocket) -> None:
+        self._sockets.discard(ws)
+
+    async def broadcast(self, event: str, payload: dict[str, Any]) -> None:
+        if not self._sockets:
+            return
+        dead: list[WebSocket] = []
+        message = {"event": event, "data": payload}
+        for ws in list(self._sockets):
+            try:
+                await ws.send_json(message)
+            except Exception:
+                dead.append(ws)
+        for ws in dead:
+            self._sockets.discard(ws)
+
+
+def create_app(
+    *,
+    db_path: Path = DB_PATH,
+    settings_path: Path = SETTINGS_PATH,
+    env_path: Path = ENV_PATH,
+    plugins_dir: Path = PLUGINS_DIR,
+    blender_dir: Path = BLENDER_DIR,
+    calendar_ics_path: Path = CALENDAR_ICS_PATH,
+    screenshots_dir: Path = SCREENSHOTS_DIR,
+    camera_dir: Path = CAMERA_DIR,
+    phone_dir: Path = PHONE_DIR,
+    whatsapp_profile_dir: Path = WHATSAPP_PROFILE_DIR,
+    mcp_config_path: Path = MCP_CONFIG_PATH,
+    wa_bridge: WhatsAppBridge | None = None,
+    enable_telemetry_loop: bool = True,
+) -> FastAPI:
+    """Create and configure the JARVIS FastAPI application."""
+    settings: JarvisSettings = load_settings(settings_path)
+    store = MemoryStore(db_path=db_path)
+    router = ModelRouter(settings=settings)
+    screen_mgr = ScreenCaptureManager(output_dir=screenshots_dir)
+    input_ctrl = LinuxInputController()
+    camera_mgr = CameraManager(output_dir=camera_dir)
+    web_state = WebSessionState()
+    wa_bridge = wa_bridge if wa_bridge is not None else WhatsAppBridge(profile_dir=whatsapp_profile_dir)
+    hub = ConnectionHub()
+    offline_stt = OfflineSTTEngine()
+
+    def _on_camera_state(active: bool) -> None:
+        try:
+            loop = asyncio.get_running_loop()
+            loop.create_task(hub.broadcast("camera_indicator", {"active": active}))
+        except RuntimeError:
+            pass
+
+    registry = build_default_registry(
+        store,
+        router=router,
+        settings=settings,
+        settings_path=settings_path,
+        env_path=env_path,
+        plugins_dir=plugins_dir,
+        blender_dir=blender_dir,
+        calendar_ics_path=calendar_ics_path,
+        screenshots_dir=screenshots_dir,
+        offline_stt=offline_stt,
+        on_settings_updated=lambda payload: hub.broadcast("settings_updated", payload),
+        screen_mgr=screen_mgr,
+        input_ctrl=input_ctrl,
+        camera_mgr=camera_mgr,
+        on_camera_state=_on_camera_state,
+        web_state=web_state,
+        wa_bridge=wa_bridge,
+    )
+    planner = TaskPlanner(registry=registry, router=router)
+    convo = ConversationManager(
+        store=store,
+        router=router,
+        settings=settings,
+        planner=planner,
+        web_state=web_state,
+    )
+    tts = TTSEngine()
+    voice_state = VoiceStateManager()
+    mcp_mgr = MCPClientManager(config_path=mcp_config_path)
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        telemetry_task: asyncio.Task[None] | None = None
+        reminder_task: asyncio.Task[None] | None = None
+        try:
+            await mcp_mgr.connect_all(registry)
+        except Exception:
+            pass
+        if enable_telemetry_loop:
+            async def _telemetry_ticker() -> None:
+                while True:
+                    try:
+                        tel = await asyncio.to_thread(collect_telemetry)
+                        await hub.broadcast("telemetry", tel)
+                    except asyncio.CancelledError:
+                        break
+                    except Exception:
+                        pass
+                    await asyncio.sleep(3.0)
+
+            _wa_last_check = 0.0
+            _wa_seen_chats: dict[str, str] = {}
+
+            async def _reminder_ticker() -> None:
+                nonlocal _wa_last_check, _wa_seen_chats
+                while True:
+                    try:
+                        due = await asyncio.to_thread(pop_due_reminders, store)
+                        for rem in due:
+                            await hub.broadcast("reminder_due", rem)
+                        due_routines = await asyncio.to_thread(pop_due_routines, store)
+                        for rt in due_routines:
+                            await hub.broadcast("routine_alert", rt)
+                            if rt.get("task_prompt"):
+                                try:
+                                    tel_rt = await asyncio.to_thread(get_cached_telemetry)
+                                    await convo.process_turn(
+                                        str(rt["task_prompt"]),
+                                        source="routine",
+                                        system_summary=format_telemetry_summary(tel_rt),
+                                        on_event=hub.broadcast,
+                                    )
+                                except Exception:
+                                    pass
+                        cal_alerts = await asyncio.to_thread(get_upcoming_calendar_alerts_sync, calendar_ics_path)
+                        for ev in cal_alerts:
+                            await hub.broadcast("system_alert", {"kind": "calendar", "title": "Upcoming Event", "message": f"Starting soon: {ev['title']}"})
+                        sys_alerts = await asyncio.to_thread(check_system_alerts)
+                        for sa in sys_alerts:
+                            await hub.broadcast("system_alert", sa)
+                        em_alerts = await asyncio.to_thread(check_emergency_watch_sync)
+                        for ea in em_alerts:
+                            await hub.broadcast("system_alert", ea)
+                        hb = await asyncio.to_thread(run_cognitive_heartbeat_sync, store)
+                        if hb is not None:
+                            await hub.broadcast("cognitive_heartbeat", hb)
+
+                        # Periodic WhatsApp background monitor
+                        _pref_map = {m["key"]: m["value"] for m in store.list_memories(category="preferences")}
+                        if _pref_map.get("wa_monitor_enabled") == "true":
+                            try:
+                                interval_min = max(1, int(_pref_map.get("wa_monitor_interval_min") or "5"))
+                            except ValueError:
+                                interval_min = 5
+                            now_ts = time.time()
+                            if (now_ts - _wa_last_check) >= interval_min * 60:
+                                _wa_last_check = now_ts
+                                try:
+                                    st = await wa_bridge.get_status(connect_if_needed=False)
+                                    if st.get("connected"):
+                                        res = await wa_bridge.read_chat(contact="", limit=8)
+                                        chats = (res or {}).get("chats") or []
+                                        if not _wa_seen_chats:
+                                            for ch in chats:
+                                                cname = str(ch.get("name") or ch.get("contact") or "")
+                                                cprev = str(ch.get("last_message") or ch.get("preview") or "")
+                                                if cname:
+                                                    _wa_seen_chats[cname] = cprev
+                                        else:
+                                            for ch in chats:
+                                                cname = str(ch.get("name") or ch.get("contact") or "")
+                                                cprev = str(ch.get("last_message") or ch.get("preview") or "")
+                                                if cname and cprev and _wa_seen_chats.get(cname) != cprev:
+                                                    _wa_seen_chats[cname] = cprev
+                                                    await hub.broadcast(
+                                                        "system_alert",
+                                                        {"kind": "whatsapp", "title": f"WhatsApp: {cname}", "message": cprev[:180]},
+                                                    )
+                                                    subprocess.Popen(
+                                                        ["notify-send", f"JARVIS WhatsApp: {cname}", cprev[:180]],
+                                                        stdout=subprocess.DEVNULL,
+                                                        stderr=subprocess.DEVNULL,
+                                                    )
+                                except Exception:
+                                    pass
+                    except asyncio.CancelledError:
+                        break
+                    except Exception:
+                        pass
+                    await asyncio.sleep(10.0)
+
+            telemetry_task = asyncio.create_task(_telemetry_ticker())
+            reminder_task = asyncio.create_task(_reminder_ticker())
+        try:
+            yield
+        finally:
+            if telemetry_task is not None:
+                telemetry_task.cancel()
+            if reminder_task is not None:
+                reminder_task.cancel()
+            await mcp_mgr.close_all()
+            input_ctrl.close()
+            await wa_bridge.close()
+            await router.aclose()
+
+    app = FastAPI(title="JARVIS Linux Assistant", version="0.8.0", lifespan=lifespan)
+
+    def _is_authorized_request(headers: Any, query_params: Any, cookies: Any, client_host: str | None) -> tuple[bool, bool]:
+        """Return (ok, set_cookie_from_query)."""
+        token = get_api_token()
+        if not token:
+            return True, False
+        allow_local = os.environ.get("JARVIS_AUTH_ALLOW_LOCALHOST", "1").strip() != "0"
+        if allow_local and client_host in {"127.0.0.1", "::1", "localhost", "testclient"}:
+            return True, False
+        auth_hdr = str(headers.get("authorization") or "")
+        if auth_hdr.lower().startswith("bearer "):
+            cand = auth_hdr[7:].strip()
+            if hmac.compare_digest(cand, token):
+                return True, False
+        q_tok = str(query_params.get("token") or "").strip()
+        if q_tok and hmac.compare_digest(q_tok, token):
+            return True, True
+        c_tok = str(cookies.get("jarvis_token") or "").strip()
+        if c_tok and hmac.compare_digest(c_tok, token):
+            return True, False
+        return False, False
+
+    @app.middleware("http")
+    async def auth_middleware(request: Request, call_next):
+        if request.url.path == "/api/health" or request.url.path.startswith("/static/"):
+            return await call_next(request)
+        client_host = request.client.host if request.client else None
+        ok, from_query = _is_authorized_request(request.headers, request.query_params, request.cookies, client_host)
+        if not ok:
+            return JSONResponse(status_code=401, content={"detail": "Unauthorized: valid JARVIS_API_TOKEN required."})
+        resp = await call_next(request)
+        if from_query:
+            resp.set_cookie("jarvis_token", get_api_token(), httponly=True, samesite="lax")
+        return resp
+    app.state.jarvis = {
+        "settings": settings,
+        "settings_path": settings_path,
+        "store": store,
+        "router": router,
+        "registry": registry,
+        "planner": planner,
+        "convo": convo,
+        "tts": tts,
+        "offline_stt": offline_stt,
+        "voice_state": voice_state,
+        "hub": hub,
+        "screen_mgr": screen_mgr,
+        "input_ctrl": input_ctrl,
+        "camera_mgr": camera_mgr,
+        "web_state": web_state,
+        "wa_bridge": wa_bridge,
+    }
+
+    if STATIC_DIR.exists():
+        app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+    @app.get("/", include_in_schema=False)
+    async def index() -> FileResponse:
+        return FileResponse(
+            STATIC_DIR / "index.html",
+            headers={"Cache-Control": "no-store, must-revalidate"},
+        )
+
+    @app.get("/api/health")
+    async def health() -> dict[str, Any]:
+        tel = await asyncio.to_thread(collect_telemetry)
+        return {
+            "status": "online",
+            "phase": "8.0",
+            "tools_count": len(registry.list_tools()),
+            "state": voice_state.state,
+            "screen_share": screen_mgr.has_fresh_hud_frame(),
+            "camera_active": camera_mgr.is_active,
+            "primary_provider": settings.primary_provider,
+            "primary_model": settings.primary_model,
+            "fallback_provider": settings.fallback_provider,
+            "fallback_model": settings.fallback_model,
+            "online": tel["online"],
+        }
+
+    @app.get("/api/telemetry")
+    async def telemetry() -> dict[str, Any]:
+        return await asyncio.to_thread(collect_telemetry)
+
+    @app.get("/api/models")
+    async def list_models(live: bool = False) -> dict[str, Any]:
+        providers = await router.check_providers() if live else {
+            name: {"configured": prov.is_configured(), "healthy": None, "detail": "Not probed"}
+            for name, prov in router.providers.items()
+        }
+        models = router.catalog()
+        if live:
+            models = sorted(
+                models,
+                key=lambda m: (
+                    not bool((providers.get(m["provider"]) or {}).get("healthy")),
+                    not bool((providers.get(m["provider"]) or {}).get("configured")),
+                ),
+            )
+        return {
+            "primary": {"provider": settings.primary_provider, "model": settings.primary_model},
+            "fallback": {"provider": settings.fallback_provider, "model": settings.fallback_model},
+            "providers": providers,
+            "models": models,
+        }
+
+    @app.post("/api/models/select")
+    async def select_model(req: ModelSelectRequest) -> dict[str, Any]:
+        try:
+            if req.target == "fallback":
+                router.select_fallback(req.provider, req.model)
+            else:
+                router.select_primary(req.provider, req.model)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        save_settings(settings, settings_path)
+        await hub.broadcast("settings_updated", {"primary_provider": settings.primary_provider, "primary_model": settings.primary_model})
+        return {
+            "ok": True,
+            "primary": {"provider": settings.primary_provider, "model": settings.primary_model},
+            "fallback": {"provider": settings.fallback_provider, "model": settings.fallback_model},
+        }
+
+    @app.get("/api/settings")
+    async def get_settings_endpoint() -> dict[str, Any]:
+        from dataclasses import asdict
+        return asdict(settings)
+
+    @app.put("/api/settings")
+    async def update_settings_endpoint(req: SettingsUpdateRequest) -> dict[str, Any]:
+        from dataclasses import asdict
+        if req.temperature is not None:
+            settings.temperature = req.temperature
+        if req.response_verbosity in {"concise", "adaptive", "detailed"}:
+            settings.response_verbosity = req.response_verbosity
+        if req.personality in {"friend", "professional", "coach", "creative", "nerd", "concise"}:
+            settings.personality = req.personality
+        if req.ui_theme in {"dark", "midnight", "emerald", "amber", "crimson", "cyberpunk", "frost", "slate"}:
+            settings.ui_theme = req.ui_theme
+        if req.voice:
+            for k, v in req.voice.items():
+                if hasattr(settings.voice, k):
+                    setattr(settings.voice, k, v)
+        save_settings(settings, settings_path)
+        payload = asdict(settings)
+        await hub.broadcast("settings_updated", payload)
+        return payload
+
+    @app.get("/api/config/integrations")
+    async def get_integrations_config() -> dict[str, Any]:
+        email_cfg = _get_email_config()
+        keys = get_api_keys()
+        return {
+            "email": {
+                "address": email_cfg["address"],
+                "imap_host": email_cfg["imap_host"],
+                "smtp_host": email_cfg["smtp_host"],
+                "password_configured": bool(email_cfg["password"]),
+                "password_masked": mask_secret(email_cfg["password"]),
+            },
+            "providers": {
+                "gemini_configured": bool(keys["gemini"]),
+                "gemini_masked": mask_secret(keys["gemini"]),
+                "nvidia_configured": bool(keys["nvidia"]),
+                "nvidia_masked": mask_secret(keys["nvidia"]),
+            },
+            "whisper_model": offline_stt.model_size,
+        }
+
+    @app.post("/api/config/email")
+    async def save_email_config(req: EmailConfigRequest) -> dict[str, Any]:
+        import re as _re
+
+        addr = req.email_address.strip()
+        if not _re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", addr):
+            raise HTTPException(status_code=400, detail=f"Invalid email address: '{addr}'")
+
+        inferred_imap, inferred_smtp = infer_mail_hosts(addr)
+        imap_host = req.imap_host.strip() or inferred_imap
+        smtp_host = req.smtp_host.strip() or inferred_smtp
+        updates: dict[str, str] = {
+            "EMAIL_ADDRESS": addr,
+            "EMAIL_IMAP_HOST": imap_host,
+            "EMAIL_SMTP_HOST": smtp_host,
+        }
+        clean_pw = normalize_app_password(req.app_password, smtp_host) if req.app_password.strip() else ""
+        if clean_pw:
+            updates["EMAIL_APP_PASSWORD"] = clean_pw
+
+        updated_keys = await asyncio.to_thread(update_env_vars, updates, env_path)
+        try:
+            store.upsert_memory("user_info", "email", addr)
+        except SensitiveDataError:
+            pass
+
+        email_cfg = _get_email_config()
+        verified: dict[str, Any] | None = None
+        if email_cfg["password"] and req.verify_connection and is_online():
+            verified = await asyncio.to_thread(_verify_email_connection_sync)
+
+        await hub.broadcast("settings_updated", {"email_updated": True, "address": addr})
+        return {
+            "ok": True,
+            "updated_keys": updated_keys,
+            "email": {
+                "address": email_cfg["address"],
+                "imap_host": email_cfg["imap_host"],
+                "smtp_host": email_cfg["smtp_host"],
+                "password_configured": bool(email_cfg["password"]),
+                "password_masked": mask_secret(email_cfg["password"]),
+            },
+            "verified": verified,
+        }
+
+    @app.post("/api/config/email/verify")
+    async def verify_email_config() -> dict[str, Any]:
+        if not is_online():
+            return {"ok": False, "error": "System appears offline."}
+        return await asyncio.to_thread(_verify_email_connection_sync)
+
+    @app.get("/api/voices")
+    async def list_voices() -> dict[str, Any]:
+        return {"voices": tts.catalog()}
+
+    @app.post("/api/chat")
+    async def chat(req: ChatRequest) -> dict[str, Any]:
+        if is_stop_phrase(req.message):
+            tts.stop_offline()
+            voice_state.set_state("idle")
+            await hub.broadcast("state", {"state": "idle"})
+            return {
+                "stopped": True,
+                "assistant_message": {
+                    "role": "assistant",
+                    "content": "Standing by.",
+                    "language": "english",
+                },
+                "language": "english",
+            }
+
+        voice_state.set_state("thinking")
+        await hub.broadcast("state", {"state": "thinking"})
+        try:
+            tel = await asyncio.to_thread(get_cached_telemetry)
+            result = await convo.process_turn(
+                req.message,
+                source=req.source,
+                system_summary=format_telemetry_summary(tel),
+                on_event=hub.broadcast,
+            )
+            voice_state.set_state("idle")
+            await hub.broadcast("state", {"state": "idle"})
+            return result
+        except ProviderError as exc:
+            voice_state.set_state("idle")
+            await hub.broadcast("state", {"state": "idle"})
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        except ValueError as exc:
+            voice_state.set_state("idle")
+            await hub.broadcast("state", {"state": "idle"})
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/chat/upload")
+    async def upload_chat_file(file: UploadFile = File(...)) -> dict[str, Any]:
+        import re as _re
+        import time as _time
+
+        raw_name = Path(file.filename or "upload.txt").name
+        safe_name = _re.sub(r"[^a-zA-Z0-9._-]+", "_", raw_name).strip("._") or "upload.bin"
+        uploads_dir = Path.home() / "Downloads" / "jarvis_uploads"
+        uploads_dir.mkdir(parents=True, exist_ok=True)
+        dest = uploads_dir / f"{int(_time.time())}_{safe_name}"
+        content = await file.read()
+        if len(content) > 15 * 1024 * 1024:
+            raise HTTPException(status_code=400, detail="File too large (max 15 MB).")
+        dest.write_bytes(content)
+        is_image = dest.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp"}
+        is_text = dest.suffix.lower() in {".txt", ".md", ".py", ".js", ".ts", ".html", ".css", ".json", ".csv", ".log"}
+        preview = content.decode("utf-8", errors="replace")[:1800] if is_text else ""
+        from urllib.parse import quote as _url_quote
+        return {
+            "ok": True,
+            "filename": safe_name,
+            "path": str(dest),
+            "bytes": len(content),
+            "is_image": is_image,
+            "is_text": is_text,
+            "preview_url": f"/api/docs/view?path={_url_quote(str(dest))}",
+            "preview": preview,
+        }
+
+    @app.post("/api/chat/stream")
+    async def chat_stream(req: ChatRequest) -> StreamingResponse:
+        async def _ndjson_gen():
+            if is_stop_phrase(req.message):
+                tts.stop_offline()
+                voice_state.set_state("idle")
+                await hub.broadcast("state", {"state": "idle"})
+                yield json.dumps({"type": "stopped", "content": "Standing by."}) + "\n"
+                return
+
+            voice_state.set_state("thinking")
+            asyncio.create_task(hub.broadcast("state", {"state": "thinking"}))
+            try:
+                tel = await asyncio.to_thread(get_cached_telemetry)
+                out_q: asyncio.Queue[tuple[str, Any] | None] = asyncio.Queue()
+                pending_tts: list[asyncio.Task[None]] = []
+
+                async def _synth_and_push(sentence: str, lang_code: str) -> None:
+                    try:
+                        mp3 = await tts.synthesize_mp3(
+                            sentence,
+                            language=lang_code,
+                            voice_settings=settings.voice,
+                        )
+                        audio_b64 = base64.b64encode(mp3).decode("ascii") if mp3 else None
+                    except Exception:
+                        audio_b64 = None
+                    await out_q.put(("tts", (sentence, lang_code, audio_b64)))
+
+                async def _produce() -> None:
+                    try:
+                        async for evt in convo.process_turn_stream(
+                            req.message,
+                            source=req.source,
+                            system_summary=format_telemetry_summary(tel),
+                            on_event=hub.broadcast,
+                        ):
+                            if evt["type"] == "sentence" and settings.voice.enabled:
+                                s_lang = evt.get("language", "english")
+                                pending_tts.append(asyncio.create_task(_synth_and_push(evt["sentence"], s_lang)))
+                            elif evt["type"] == "done":
+                                if pending_tts:
+                                    await asyncio.gather(*pending_tts, return_exceptions=True)
+                                    pending_tts.clear()
+                                await out_q.put(("evt", evt))
+                            elif evt["type"] != "sentence":
+                                await out_q.put(("evt", evt))
+                        if pending_tts:
+                            await asyncio.gather(*pending_tts, return_exceptions=True)
+                    except Exception as exc:
+                        await out_q.put(("err", exc))
+                    finally:
+                        await out_q.put(None)
+
+                prod_task = asyncio.create_task(_produce())
+                while True:
+                    item = await out_q.get()
+                    if item is None:
+                        break
+                    kind, payload = item
+                    if kind == "err":
+                        raise payload
+                    if kind == "tts":
+                        sent_text, s_lang, audio_b64 = payload
+                        yield json.dumps(
+                            {
+                                "type": "tts_chunk",
+                                "text": sent_text,
+                                "language": s_lang,
+                                "audio_base64": audio_b64,
+                            }
+                        ) + "\n"
+                    else:
+                        yield json.dumps(payload, default=str) + "\n"
+                await prod_task
+            except ProviderError as exc:
+                yield json.dumps({"type": "error", "detail": str(exc)}) + "\n"
+            except Exception as exc:
+                yield json.dumps({"type": "error", "detail": str(exc)}) + "\n"
+            finally:
+                voice_state.set_state("idle")
+                await hub.broadcast("state", {"state": "idle"})
+
+        return StreamingResponse(_ndjson_gen(), media_type="application/x-ndjson")
+
+    @app.post("/api/voice/stt")
+    async def offline_stt_endpoint(audio: UploadFile = File(...)) -> dict[str, Any]:
+        raw = await audio.read()
+        ext = Path(audio.filename or "rec.webm").suffix or ".webm"
+        res = await asyncio.to_thread(
+            offline_stt.transcribe_bytes,
+            raw,
+            stt_lang=settings.voice.stt_lang,
+            suffix=ext,
+        )
+        if not res.get("ok"):
+            raise HTTPException(status_code=400, detail=str(res.get("error") or "Transcription failed"))
+        return res
+
+    @app.post("/api/voice/tts")
+    async def synthesize_tts(req: TTSRequest) -> Response:
+        try:
+            audio = await tts.synthesize_mp3(
+                req.text,
+                language=req.language,
+                voice_settings=settings.voice,
+                voice_override=req.voice_override,
+                rate_override=req.rate_override,
+            )
+            if not audio:
+                raise HTTPException(status_code=400, detail="Nothing to speak.")
+            return Response(content=audio, media_type="audio/mpeg")
+        except HTTPException:
+            raise
+        except Exception as exc:
+            logger.warning("Cloud TTS failed, client may use offline fallback: %s", exc)
+            raise HTTPException(status_code=503, detail=f"Neural TTS unavailable: {exc}") from exc
+
+    @app.post("/api/voice/tts/offline")
+    async def offline_tts(req: TTSRequest) -> dict[str, Any]:
+        ok = await asyncio.to_thread(
+            tts.speak_offline_linux, req.text, settings.voice.speech_rate
+        )
+        return {"ok": ok}
+
+    @app.get("/api/weather")
+    async def weather_endpoint(location: str = "") -> dict[str, Any]:
+        res = await registry.execute("GET_WEATHER", {"location": location})
+        return {"ok": res.ok, "summary": res.summary, **(res.data or {})}
+
+    @app.get("/api/shortcuts")
+    async def shortcuts_list_endpoint() -> dict[str, Any]:
+        res = await registry.execute("APP_SHORTCUTS", {"action": "list"})
+        return {"ok": res.ok, **(res.data or {})}
+
+    @app.post("/api/shortcuts/open")
+    async def shortcuts_open_endpoint(req: Request) -> dict[str, Any]:
+        body = await req.json()
+        res = await registry.execute("APP_SHORTCUTS", {"action": "open", "name": str(body.get("name") or "")})
+        return {"ok": res.ok, "summary": res.summary}
+
+    @app.get("/api/lan-qr")
+    async def lan_qr_endpoint() -> dict[str, Any]:
+        from jarvis.desktop.tray import get_lan_companion_info
+        from reportlab.graphics import renderSVG
+        from reportlab.graphics.barcode.qr import QrCodeWidget
+        from reportlab.graphics.shapes import Drawing
+
+        info = get_lan_companion_info(8765)
+        url = info["lan_url"]
+        qr = QrCodeWidget(url)
+        b = qr.getBounds()
+        d = Drawing(180, 180, transform=[180.0 / (b[2] - b[0]), 0, 0, 180.0 / (b[3] - b[1]), 0, 0])
+        d.add(qr)
+        svg_str = renderSVG.drawToString(d)
+        return {**info, "qr_svg": svg_str}
+
+    @app.get("/api/templates")
+    async def templates_list_endpoint() -> dict[str, Any]:
+        res = await registry.execute("PROMPT_TEMPLATES", {"action": "list"})
+        return {"ok": res.ok, **(res.data or {})}
+
+    @app.post("/api/system/media")
+    async def system_media_endpoint(req: Request) -> dict[str, Any]:
+        body = await req.json()
+        res = await registry.execute("SYSTEM_MEDIA_CTRL", {"action": str(body.get("action") or "volume"), "value": int(body.get("value") or 50)})
+        return {"ok": res.ok, "summary": res.summary}
+
+    @app.post("/api/window/tile")
+    async def window_tile_endpoint(req: Request) -> dict[str, Any]:
+        body = await req.json()
+        res = await registry.execute("WINDOW_TILE_PRESET", {"preset": str(body.get("preset") or "split")})
+        return {"ok": res.ok, "summary": res.summary}
+
+    @app.post("/api/voice/quick")
+    async def quick_voice_endpoint(req: Request) -> dict[str, Any]:
+        body = await req.json()
+        if "speech_rate" in body and body["speech_rate"] is not None:
+            settings.voice.speech_rate = max(0.75, min(1.5, float(body["speech_rate"])))
+        if "enabled" in body and body["enabled"] is not None:
+            settings.voice.enabled = bool(body["enabled"])
+        save_settings(settings, settings_path)
+        return {"ok": True, "speech_rate": settings.voice.speech_rate, "enabled": settings.voice.enabled}
+
+    @app.post("/api/voice/stop")
+    async def stop_voice() -> dict[str, Any]:
+        tts.stop_offline()
+        voice_state.set_state("idle")
+        await hub.broadcast("stop_all", {"state": "idle"})
+        return {"ok": True, "state": "idle"}
+
+    @app.get("/api/history")
+    async def get_history(limit: int = 40) -> dict[str, Any]:
+        return {"messages": store.get_recent_messages(limit=max(1, min(limit, 200)))}
+
+    @app.delete("/api/history")
+    async def clear_history() -> dict[str, Any]:
+        deleted = convo.clear_conversation()
+        await hub.broadcast("history_cleared", {"deleted": deleted})
+        return {"ok": True, "deleted": deleted}
+
+    @app.get("/api/memories")
+    async def get_memories(category: str | None = None) -> dict[str, Any]:
+        return {"memories": store.list_memories(category=category)}
+
+    @app.post("/api/memories")
+    async def create_memory(req: MemoryCreateRequest) -> dict[str, Any]:
+        try:
+            item = store.upsert_memory(req.category, req.key, req.value)
+            return {"memory": item}
+        except SensitiveDataError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.put("/api/memories/{memory_id}")
+    async def update_memory(memory_id: int, req: MemoryUpdateRequest) -> dict[str, Any]:
+        try:
+            item = store.update_memory_by_id(memory_id, req.value, key=req.key, category=req.category)
+        except SensitiveDataError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if item is None:
+            raise HTTPException(status_code=404, detail="Memory not found")
+        return {"memory": item}
+
+    @app.delete("/api/memories/{memory_id}")
+    async def delete_memory(memory_id: int) -> dict[str, Any]:
+        deleted = store.delete_memory(memory_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="Memory not found")
+        return {"ok": True}
+
+    @app.get("/api/tools")
+    async def list_tools() -> dict[str, Any]:
+        return {"tools": registry.list_tools()}
+
+    @app.get("/api/apps")
+    async def list_apps(q: str = "") -> dict[str, Any]:
+        discovery = AppDiscovery()
+        usage = {r["app_name"]: r["launch_count"] for r in store.get_frequent_apps(limit=50)}
+        apps = await asyncio.to_thread(discovery.find_best, q, usage)
+        return {
+            "apps": [
+                {"name": a.name, "desktop_id": a.desktop_id, "generic_name": a.generic_name}
+                for a in apps
+            ],
+            "frequent": store.get_frequent_apps(limit=8),
+        }
+
+    @app.get("/api/apps/windows")
+    async def list_live_windows() -> dict[str, Any]:
+        win_res = await list_desktop_windows()
+        media_res = await list_media_players()
+        return {
+            "windows": win_res.get("windows") or [],
+            "atspi_ok": bool(win_res.get("atspi_ok")),
+            "media_players": media_res.get("players") or [],
+        }
+
+    @app.get("/api/apps/inspect")
+    async def inspect_live_app(app_name: str = "", max_nodes: int = 50) -> dict[str, Any]:
+        return await inspect_app_ui(app_query=app_name, max_nodes=max_nodes)
+
+    @app.get("/api/cli-hub/status")
+    async def cli_hub_status() -> dict[str, Any]:
+        installed = await asyncio.to_thread(list_installed_cli_anything)
+        return {"hub_ready": find_cli_hub() is not None, "installed": installed}
+
+    @app.get("/api/cli-hub/search")
+    async def cli_hub_search_endpoint(q: str = "", mode: str = "search") -> dict[str, Any]:
+        return await search_cli_hub(query=q, mode=mode)
+
+    @app.post("/api/media/control")
+    async def control_media_endpoint(req: MediaControlRequest) -> dict[str, Any]:
+        res = await control_media(action=req.action, player_query=req.player)
+        if not res.get("ok"):
+            raise HTTPException(status_code=400, detail=str(res.get("error") or "Media control failed"))
+        return res
+
+    @app.get("/api/macros")
+    async def list_macros_endpoint() -> dict[str, Any]:
+        return {"macros": store.list_macros()}
+
+    @app.post("/api/macros")
+    async def create_macro_endpoint(req: MacroCreateRequest) -> dict[str, Any]:
+        try:
+            saved = store.save_macro(req.name, req.steps, description=req.description)
+            return {"macro": saved}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/macros/{name}/run")
+    async def run_macro_endpoint(name: str) -> dict[str, Any]:
+        res = await registry.execute("MACRO_RUN", {"name": name}, confirmed=False)
+        if res.requires_confirmation:
+            return {"ok": False, "requires_confirmation": True, "confirmation_prompt": res.confirmation_prompt, "data": res.data}
+        if not res.ok:
+            raise HTTPException(status_code=400, detail=res.summary)
+        return {"ok": True, "summary": res.summary, "data": res.data}
+
+    @app.delete("/api/macros/{name}")
+    async def delete_macro_endpoint(name: str) -> dict[str, Any]:
+        if not store.delete_macro(name):
+            raise HTTPException(status_code=404, detail="Macro not found")
+        return {"ok": True}
+
+    @app.get("/api/audit")
+    async def list_audit_endpoint(limit: int = 30) -> dict[str, Any]:
+        return {"entries": store.list_audit_entries(limit=limit)}
+
+    @app.get("/api/routines")
+    async def list_routines_endpoint() -> dict[str, Any]:
+        return {"routines": store.list_routines()}
+
+    @app.delete("/api/routines/{name}")
+    async def delete_routine_endpoint(name: str) -> dict[str, Any]:
+        if not store.delete_routine(name):
+            raise HTTPException(status_code=404, detail="Routine not found")
+        return {"ok": True}
+
+    @app.get("/api/calendar")
+    async def list_calendar_endpoint(days: int = 7) -> dict[str, Any]:
+        return {"events": await get_all_events(calendar_ics_path, days=days)}
+
+    @app.post("/api/hotkey/trigger")
+    async def trigger_hotkey_endpoint() -> dict[str, Any]:
+        await hub.broadcast("hotkey_trigger", {"action": "toggle_listen"})
+        return {"ok": True}
+
+    @app.post("/api/dock/hide")
+    async def hide_dock_endpoint() -> dict[str, Any]:
+        await hub.broadcast("dock_visibility", {"visible": False})
+        return {"ok": True, "visible": False}
+
+    @app.post("/api/dock/show")
+    async def show_dock_endpoint() -> dict[str, Any]:
+        launch_res = await asyncio.to_thread(launch_tray_dock, 8765)
+        await hub.broadcast("dock_visibility", {"visible": True})
+        return {"ok": True, "visible": True, "launch": launch_res}
+
+    @app.post("/api/tray/launch")
+    async def launch_tray_endpoint() -> dict[str, Any]:
+        res = await asyncio.to_thread(launch_tray_dock, 8765)
+        await hub.broadcast("dock_visibility", {"visible": True})
+        return res
+
+    @app.post("/api/vision/circle-overlay")
+    async def launch_circle_overlay_endpoint() -> dict[str, Any]:
+        return await asyncio.to_thread(launch_circle_overlay, 8765)
+
+    @app.post("/api/vision/circle-search")
+    async def circle_search_endpoint(req: CircleSearchRequest) -> dict[str, Any]:
+        from jarvis.vision.circle_search import crop_region_from_png, run_circle_action
+
+        png_bytes = b""
+        if req.screenshot_path:
+            p = Path(req.screenshot_path)
+            if p.is_file():
+                png_bytes = p.read_bytes()
+        if not png_bytes:
+            shot = await asyncio.to_thread(screen_mgr.capture_screen)
+            if not shot.ok:
+                raise HTTPException(status_code=500, detail=shot.error or "Screen capture failed.")
+            png_bytes = shot.png_bytes
+
+        cropped = await asyncio.to_thread(
+            crop_region_from_png,
+            png_bytes,
+            req.x,
+            req.y,
+            req.width,
+            req.height,
+            output_dir=screenshots_dir,
+        )
+        if not cropped.get("ok"):
+            raise HTTPException(status_code=400, detail=cropped.get("error") or "Invalid crop box.")
+
+        res = await run_circle_action(
+            req.action,
+            crop_bytes=cropped["png_bytes"],
+            router=router,
+            web_state=web_state,
+            prompt=req.prompt,
+            blender_dir=blender_dir,
+        )
+        res["artifact_url"] = cropped["artifact_url"]
+        res["box"] = cropped["box"]
+        await hub.broadcast("circle_result", {k: v for k, v in res.items() if k != "png_bytes"})
+        return {k: v for k, v in res.items() if k != "png_bytes"}
+
+    @app.get("/api/system/lan-info")
+    async def lan_info_endpoint() -> dict[str, Any]:
+        return await asyncio.to_thread(get_lan_companion_info, 8765)
+
+    @app.get("/api/backup/export")
+    async def backup_export_endpoint() -> dict[str, Any]:
+        from dataclasses import asdict
+        return {
+            "version": "1.0",
+            "settings": asdict(settings),
+            "memories": store.list_memories(),
+            "macros": store.list_macros(),
+            "routines": store.list_routines(),
+        }
+
+    @app.post("/api/backup/restore")
+    async def backup_restore_endpoint(payload: dict[str, Any]) -> dict[str, Any]:
+        restored_mem = 0
+        for m in payload.get("memories") or []:
+            try:
+                store.upsert_memory(m["category"], m["key"], m["value"])
+                restored_mem += 1
+            except Exception:
+                continue
+        restored_mac = 0
+        for mc in payload.get("macros") or []:
+            try:
+                store.save_macro(mc["name"], mc["steps"], description=mc.get("description", ""))
+                restored_mac += 1
+            except Exception:
+                continue
+        restored_rt = 0
+        for rt in payload.get("routines") or []:
+            try:
+                store.save_routine(rt["name"], rt["time_hhmm"], rt["task_prompt"], days=rt.get("days", "daily"), enabled=rt.get("enabled", True))
+                restored_rt += 1
+            except Exception:
+                continue
+        return {"ok": True, "memories": restored_mem, "macros": restored_mac, "routines": restored_rt}
+
+    @app.get("/api/reminders")
+    async def get_reminders(status: str | None = None) -> dict[str, Any]:
+        return {"reminders": store.list_reminders(status=status)}
+
+    @app.post("/api/reminders")
+    async def create_reminder(req: ReminderCreateRequest) -> dict[str, Any]:
+        item = store.add_reminder(req.title, req.due_at)
+        return {"reminder": item}
+
+    @app.delete("/api/reminders/{reminder_id}")
+    async def delete_reminder_endpoint(reminder_id: int) -> dict[str, Any]:
+        if not store.delete_reminder(reminder_id):
+            raise HTTPException(status_code=404, detail="Reminder not found")
+        return {"ok": True}
+
+    @app.post("/api/tasks/confirm")
+    async def confirm_task(req: TaskConfirmRequest) -> dict[str, Any]:
+        if planner.pending_task is None:
+            raise HTTPException(status_code=404, detail="No pending task awaiting confirmation")
+        tel = await asyncio.to_thread(get_cached_telemetry)
+        res = await convo.resolve_pending_task(
+            approved=req.approved,
+            system_summary=format_telemetry_summary(tel),
+            on_event=hub.broadcast,
+        )
+        return res
+
+    @app.post("/api/vision/screen-frame")
+    async def upload_screen_frame(req: FrameUploadRequest) -> dict[str, Any]:
+        raw = req.image_base64.split(",", 1)[-1]
+        try:
+            img_bytes = base64.b64decode(raw, validate=True)
+            info = screen_mgr.update_hud_frame(img_bytes)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid screen frame: {exc}") from exc
+        await hub.broadcast("screen_indicator", {"active": True})
+        return {"ok": True, **info}
+
+    @app.post("/api/vision/screen-share/stop")
+    async def stop_screen_share() -> dict[str, Any]:
+        screen_mgr.clear_hud_frame()
+        await hub.broadcast("screen_indicator", {"active": False})
+        return {"ok": True}
+
+    @app.post("/api/vision/authorize-input")
+    async def authorize_input() -> dict[str, Any]:
+        if not input_ctrl.is_wayland():
+            return {"ok": True, "mode": "x11", "detail": "X11 xdotool input ready."}
+        ok, detail = await asyncio.to_thread(input_ctrl.ensure_wayland_portal)
+        return {"ok": ok, "mode": "wayland_portal", "detail": detail}
+
+    @app.get("/api/vision/artifact/{kind}/{filename}")
+    async def get_vision_artifact(kind: str, filename: str) -> FileResponse:
+        if kind not in {"screenshots", "camera", "phone", "blender"}:
+            raise HTTPException(status_code=400, detail="Invalid artifact category.")
+        safe_name = Path(filename).name
+        if safe_name != filename or not safe_name:
+            raise HTTPException(status_code=400, detail="Invalid filename.")
+        base_dir = (
+            screenshots_dir if kind == "screenshots"
+            else camera_dir if kind == "camera"
+            else blender_dir if kind == "blender"
+            else phone_dir
+        )
+        target = (base_dir / safe_name).resolve()
+        if base_dir.resolve() not in target.parents or not target.is_file():
+            raise HTTPException(status_code=404, detail="Artifact not found.")
+        return FileResponse(target)
+
+    @app.get("/api/docs/view")
+    async def view_generated_document(path: str) -> FileResponse:
+        try:
+            target = _resolve_safe_path(path)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if target.suffix.lower() not in {".pdf", ".docx", ".pptx", ".md", ".txt"} or not target.is_file():
+            raise HTTPException(status_code=404, detail="Document not found or unsupported type.")
+        return FileResponse(target)
+
+    @app.get("/api/whatsapp/status")
+    async def whatsapp_status_endpoint(connect: bool = False) -> dict[str, Any]:
+        return await wa_bridge.get_status(connect_if_needed=connect)
+
+    @app.post("/api/whatsapp/connect")
+    async def whatsapp_connect_endpoint() -> dict[str, Any]:
+        st = await wa_bridge.connect()
+        await hub.broadcast("whatsapp_status", st)
+        return st
+
+    @app.post("/api/whatsapp/disconnect")
+    async def whatsapp_disconnect_endpoint() -> dict[str, Any]:
+        await wa_bridge.close()
+        st = {"state": "disconnected", "connected": False, "qr_data_url": None}
+        await hub.broadcast("whatsapp_status", st)
+        return st
+
+    @app.get("/api/whatsapp/contacts")
+    async def whatsapp_contacts_endpoint(q: str = "") -> dict[str, Any]:
+        res = await wa_bridge.search_contacts(q, limit=12)
+        if res.get("ok"):
+            return res
+        saved = [
+            {"name": m["key"], "preview": m["value"]}
+            for m in store.list_memories(category="whatsapp_contacts")
+            if not q or q.lower() in m["key"].lower() or q.lower() in m["value"].lower()
+        ]
+        return {"ok": True, "source": "memory_fallback", "contacts": saved, "bridge_error": res.get("error")}
+
+    @app.get("/api/mcp/servers")
+    async def mcp_servers_endpoint() -> dict[str, Any]:
+        return mcp_mgr.status()
+
+    @app.post("/api/mcp/servers/{name}/refresh")
+    async def mcp_refresh_endpoint(name: str) -> dict[str, Any]:
+        return await mcp_mgr.connect_server(name, registry)
+
+    @app.websocket("/ws")
+    async def websocket_endpoint(ws: WebSocket) -> None:
+        client_host = ws.client.host if ws.client else None
+        ok, _ = _is_authorized_request(ws.headers, ws.query_params, ws.cookies, client_host)
+        if not ok:
+            await ws.close(code=4401)
+            return
+        await hub.connect(ws)
+        try:
+            tel = await asyncio.to_thread(collect_telemetry)
+            await ws.send_json({"event": "telemetry", "data": tel})
+            await ws.send_json({"event": "state", "data": {"state": voice_state.state}})
+            if planner.last_task is not None:
+                await ws.send_json({"event": "task_update", "data": planner.last_task.to_dict()})
+            while True:
+                msg = await ws.receive_json()
+                if msg.get("type") == "state" and msg.get("state") in {"idle", "listening", "thinking", "speaking"}:
+                    voice_state.set_state(msg["state"])
+                    await hub.broadcast("state", {"state": voice_state.state})
+        except WebSocketDisconnect:
+            hub.disconnect(ws)
+        except Exception:
+            hub.disconnect(ws)
+
+    return app
+
+
+app = create_app()

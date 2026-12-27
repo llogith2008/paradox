@@ -1,0 +1,16 @@
+services:
+  jarvis:
+    build: .
+    container_name: jarvis-cloud
+    restart: unless-stopped
+    ports:
+      - "${PORT:-8765}:8765"
+    env_file:
+      - .env
+    environment:
+      - PORT=8765
+    volumes:
+      - jarvis_data:/root/.jarvis
+
+volumes:
+  jarvis_data:
