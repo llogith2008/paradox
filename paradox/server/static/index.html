@@ -3,608 +3,555 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>P.A.R.A.D.O.X // Linux Neural Command Center</title>
-  <link rel="stylesheet" href="/static/styles.css?v=34" />
+  <title>Paradox — Desktop Assistant</title>
+  <link rel="stylesheet" href="/static/styles.css?v=40" />
 </head>
 <body data-state="idle">
-  <div class="ambient-caustic c1"></div>
-  <div class="ambient-caustic c2"></div>
-  <div class="hud-grid-bg"></div>
-  <div class="hud-scanline"></div>
-
-  <!-- TOP HUD BAR -->
-  <header class="hud-topbar">
-    <div class="brand-cluster">
-      <div class="brand-dot"></div>
-      <div>
-        <div class="brand-title">P.A.R.A.D.O.X <span class="phase-tag">PHASE 8 · LINUX</span></div>
-        <div class="brand-sub" id="hostLabel">NEURAL INTERFACE STANDBY</div>
-      </div>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true"></span>
+      <span class="brand-name">Paradox</span>
+      <span class="brand-host" id="hostLabel">Local workspace</span>
     </div>
 
-    <div class="topbar-center">
+    <div class="topbar-status">
       <div class="net-pill" id="netPill">
         <span class="dot"></span>
-        <span id="netText">CHECKING LINK</span>
+        <span id="netText">Checking</span>
       </div>
-      <div class="clock-readout" id="weatherBadge" title="Live Weather">--°C</div>
-      <div class="clock-readout" id="clockReadout">00:00:00</div>
+      <div class="meta-readout" id="weatherBadge" title="Local weather">--°C</div>
+      <div class="meta-readout tabular" id="clockReadout">00:00:00</div>
     </div>
 
-    <nav class="topbar-actions">
-      <button class="hud-btn" id="btnHeaderMiniDock" title="Open Floating Mini-Dock (Ctrl+Y)">
-        <span>MINI DOCK</span>
-      </button>
-      <button class="hud-btn" id="btnCmdPalette" title="Command Palette (Ctrl+K)">
-        <span>⌘K</span>
-      </button>
-      <div class="hub-menu-wrap">
-        <button class="hud-btn" id="btnHubMenu" title="All PARADOX Apps &amp; Settings">
-          <span>MENU ▾</span>
-        </button>
-        <div class="hub-dropdown hidden" id="hubDropdown">
-          <button class="hub-drop-item" id="btnScreenShare">🖥 Share Screen</button>
-          <button class="hub-drop-item" id="btnOpenWhatsApp">💬 WhatsApp</button>
-          <button class="hub-drop-item" id="btnOpenIntegrations">✉ Email &amp; Setup</button>
-          <button class="hub-drop-item" id="btnOpenTools">🛠 Tools &amp; Macros</button>
-          <button class="hub-drop-item" id="btnOpenModels">🧠 AI Models</button>
-          <button class="hub-drop-item" id="btnOpenVoice">🎙 Voice Settings</button>
-          <button class="hub-drop-item" id="btnOpenMemory">💾 Memory</button>
-          <button class="hub-drop-item" id="btnPhonePair">📱 Phone Pair (QR)</button>
-          <button class="hub-drop-item" id="btnShortcuts">⌨ Shortcuts (?)</button>
+    <nav class="topbar-actions" aria-label="Workspace actions">
+      <button class="btn" id="btnOpenAgents" title="Multi-agent runs and live steering">Agents</button>
+      <button class="btn" id="btnScreenShare" title="Share screen with frame-delta streaming">Share screen</button>
+      <button class="btn" id="btnCmdPalette" title="Command palette (Ctrl+K)">Search <kbd>Ctrl+K</kbd></button>
+      <div class="menu-wrap">
+        <button class="btn" id="btnHubMenu" aria-haspopup="menu" aria-expanded="false">More</button>
+        <div class="dropdown hidden" id="hubDropdown" role="menu">
+          <button class="drop-item" id="btnHeaderMiniDock" role="menuitem">Floating mini-dock</button>
+          <button class="drop-item" id="btnOpenWhatsApp" role="menuitem">WhatsApp</button>
+          <button class="drop-item" id="btnOpenIntegrations" role="menuitem">Email &amp; keys</button>
+          <button class="drop-item" id="btnOpenTools" role="menuitem">Tools, readiness &amp; evals</button>
+          <button class="drop-item" id="btnOpenModels" role="menuitem">Models &amp; providers</button>
+          <button class="drop-item" id="btnOpenVoice" role="menuitem">Voice &amp; audio</button>
+          <button class="drop-item" id="btnOpenMemory" role="menuitem">Memory</button>
+          <button class="drop-item" id="btnPhonePair" role="menuitem">Pair phone (QR)</button>
+          <button class="drop-item" id="btnShortcuts" role="menuitem">Keyboard shortcuts</button>
         </div>
       </div>
-      <button class="hud-btn hud-btn-danger" id="btnEmergencyStop" title="Stop Speaking / Listening">
-        <span>STOP</span>
-      </button>
+      <button class="btn btn-danger" id="btnEmergencyStop" title="Stop speaking or listening">Stop</button>
     </nav>
   </header>
 
-  <!-- MAIN 3-COLUMN HUD -->
-  <main class="hud-main">
-    <!-- LEFT PANEL: TELEMETRY & CORE STATUS -->
-    <section class="hud-panel panel-left">
-      <div class="panel-header collapsible-head" data-collapse="telemetryGroup">
-        <span>SYSTEM TELEMETRY ▾</span>
-        <span class="badge" id="osBadge">LINUX</span>
-      </div>
+  <main class="workspace">
+    <!-- Left Sidebar -->
+    <aside class="sidebar" aria-label="System status and controls">
+      <section class="side-section">
+        <button type="button" class="section-head collapsible-head" data-collapse="telemetryGroup">
+          <span>System</span>
+          <span class="tag" id="osBadge">Linux</span>
+        </button>
+        <div id="telemetryGroup">
+          <div class="status-grid" role="status" aria-live="polite">
+            <div class="status-item" id="indListening"><span class="led"></span>Listening</div>
+            <div class="status-item" id="indThinking"><span class="led"></span>Thinking</div>
+            <div class="status-item" id="indSpeaking"><span class="led"></span>Speaking</div>
+            <div class="status-item" id="indScreen"><span class="led"></span>Screen</div>
+            <div class="status-item" id="indCamera"><span class="led"></span>Camera</div>
+          </div>
 
-      <div id="telemetryGroup">
-
-      <div class="status-matrix">
-        <div class="status-chip" id="indListening"><span class="led"></span>LISTENING</div>
-        <div class="status-chip" id="indThinking"><span class="led"></span>THINKING</div>
-        <div class="status-chip" id="indSpeaking"><span class="led"></span>SPEAKING</div>
-        <div class="status-chip" id="indScreen"><span class="led"></span>SCREEN</div>
-        <div class="status-chip" id="indCamera"><span class="led"></span>CAMERA</div>
-      </div>
-
-      <div class="telemetry-list">
-        <div class="metric">
-          <div class="metric-row"><span>CPU LOAD</span><span id="valCpu">--%</span></div>
-          <div class="bar"><div class="fill" id="barCpu"></div></div>
-        </div>
-        <div class="metric">
-          <div class="metric-row"><span>MEMORY</span><span id="valRam">-- GB</span></div>
-          <div class="bar"><div class="fill" id="barRam"></div></div>
-        </div>
-        <div class="metric">
-          <div class="metric-row"><span>DISK FREE</span><span id="valDisk">-- GB</span></div>
-          <div class="bar"><div class="fill" id="barDisk"></div></div>
-        </div>
-        <div class="metric" id="batteryMetric">
-          <div class="metric-row"><span>POWER CELL</span><span id="valBatt">--%</span></div>
-          <div class="bar"><div class="fill" id="barBatt"></div></div>
-        </div>
-      </div>
-      </div>
-
-      <div class="panel-header sub-header">
-        <span>NEURAL ENGINE</span>
-        <button class="mini-link" id="btnQuickSwitchModel">SWITCH</button>
-      </div>
-
-      <div class="brain-card">
-        <div class="brain-row">
-          <span class="label">PRIMARY</span>
-          <span class="val" id="activeModelLabel">gemini-3.1-flash-lite</span>
-        </div>
-        <div class="brain-row">
-          <span class="label">PROVIDER</span>
-          <span class="val" id="activeProviderLabel">GEMINI</span>
-        </div>
-        <div class="brain-row">
-          <span class="label">LATENCY</span>
-          <span class="val" id="lastLatencyLabel">-- ms</span>
-        </div>
-        <div class="brain-row">
-          <span class="label">PERSONA</span>
-          <select id="selectPersonality" class="hud-inline-select">
-            <option value="friend">Friend</option>
-            <option value="professional">Professional</option>
-            <option value="coach">Coach</option>
-            <option value="creative">Creative</option>
-            <option value="nerd">Nerd</option>
-            <option value="concise">Concise</option>
-          </select>
-        </div>
-        <div class="brain-row">
-          <span class="label">THEME</span>
-          <div class="theme-swatches" id="themeSwatches">
-            <button type="button" class="theme-swatch" data-theme="dark" title="Cyan Arc" style="background:#00d4ff"></button>
-            <button type="button" class="theme-swatch" data-theme="midnight" title="Midnight" style="background:#8b7bff"></button>
-            <button type="button" class="theme-swatch" data-theme="emerald" title="Emerald" style="background:#2ee59d"></button>
-            <button type="button" class="theme-swatch" data-theme="amber" title="Amber Gold" style="background:#ffb84d"></button>
-            <button type="button" class="theme-swatch" data-theme="crimson" title="Crimson Stark" style="background:#ff3b5c"></button>
-            <button type="button" class="theme-swatch" data-theme="cyberpunk" title="Cyberpunk Neon" style="background:#ff2e93"></button>
-            <button type="button" class="theme-swatch" data-theme="frost" title="Arctic Light" style="background:#e2f0ff"></button>
-            <button type="button" class="theme-swatch" data-theme="slate" title="Developer Slate" style="background:#38bdf8"></button>
+          <div class="metrics">
+            <div class="metric">
+              <div class="metric-row"><span>CPU</span><span class="tabular" id="valCpu">--%</span></div>
+              <div class="bar"><div class="fill" id="barCpu"></div></div>
+            </div>
+            <div class="metric">
+              <div class="metric-row"><span>Memory</span><span class="tabular" id="valRam">-- GB</span></div>
+              <div class="bar"><div class="fill" id="barRam"></div></div>
+            </div>
+            <div class="metric">
+              <div class="metric-row"><span>Disk free</span><span class="tabular" id="valDisk">-- GB</span></div>
+              <div class="bar"><div class="fill" id="barDisk"></div></div>
+            </div>
+            <div class="metric" id="batteryMetric">
+              <div class="metric-row"><span>Battery</span><span class="tabular" id="valBatt">--%</span></div>
+              <div class="bar"><div class="fill" id="barBatt"></div></div>
+            </div>
           </div>
         </div>
-      </div>
+      </section>
 
-      <div class="panel-header sub-header collapsible-head" data-collapse="voiceGroup">
-        <span>VOICE CONTROLS ▾</span>
-      </div>
-
-      <div class="quick-toggles" id="voiceGroup">
-        <label class="toggle-row">
-          <span>Continuous Listening</span>
-          <input type="checkbox" id="toggleContinuous" checked />
-        </label>
-        <label class="toggle-row">
-          <span>Wake Word ("Paradox")</span>
-          <input type="checkbox" id="toggleWakeWord" />
-        </label>
-        <label class="toggle-row">
-          <span>Voice Reply (TTS)</span>
-          <input type="checkbox" id="toggleVoiceReply" checked />
-        </label>
-        <label class="toggle-row">
-          <span>Sound Chimes</span>
-          <input type="checkbox" id="toggleChimes" checked />
-        </label>
-        <div class="stt-lang-row">
-          <span>Mic Language</span>
-          <select id="sttLangSelect">
-            <option value="en-IN">Auto / Tanglish (en-IN)</option>
-            <option value="en-US">English (en-US)</option>
-            <option value="ta-IN">Tamil (ta-IN)</option>
-          </select>
+      <section class="side-section">
+        <div class="section-head">
+          <span>Model</span>
+          <button type="button" class="link-btn" id="btnQuickSwitchModel">Switch</button>
         </div>
-      </div>
-
-      <div class="panel-header sub-header">
-        <span>POMODORO FOCUS</span>
-        <span id="pomoReadout" class="badge">25:00</span>
-      </div>
-      <div class="pomo-controls">
-        <button type="button" class="mini-link" id="btnPomoStart">START</button>
-        <button type="button" class="mini-link" id="btnPomoReset">RESET</button>
-      </div>
-    </section>
-
-    <!-- CENTER STAGE: VIDEO-1 HOLOGRAPHIC REACTOR CORE -->
-    <section class="hud-core-stage">
-      <div class="core-wrapper" id="coreWrapper">
-        <canvas id="coreCanvas" width="520" height="520"></canvas>
-        <div class="core-center-overlay">
-          <div class="core-title">P.A.R.A.D.O.X</div>
-          <div class="core-state-text" id="coreStateText">SYSTEM STANDBY</div>
-        </div>
-      </div>
-
-      <div class="live-caption-bar" id="liveCaptionBar">
-        <span class="caption-prefix">AUDIO BUS //</span>
-        <span id="liveCaptionText">Click MIC and speak normally — continuous listening active, no keyword required.</span>
-      </div>
-
-      <!-- PHASE 2A TASK PROGRESS & CONFIRMATION CARD -->
-      <div class="task-panel hidden" id="taskPanel">
-        <div class="task-panel-head">
-          <span id="taskGoalText">ACTIVE TASK</span>
-          <span class="badge" id="taskStatusBadge">RUNNING</span>
-        </div>
-        <div class="task-steps" id="taskStepsList"></div>
-        <div class="task-confirm-box hidden" id="taskConfirmBox">
-          <div class="confirm-msg" id="taskConfirmText">Confirmation required</div>
-          <div class="confirm-actions">
-            <button class="send-btn" id="btnTaskApprove">APPROVE</button>
-            <button class="hud-btn hud-btn-danger" id="btnTaskReject">CANCEL</button>
+        <div class="kv-card">
+          <div class="kv-row"><span class="kv-k">Primary</span><span class="kv-v mono" id="activeModelLabel">gemini-3.1-flash-lite</span></div>
+          <div class="kv-row"><span class="kv-k">Provider</span><span class="kv-v" id="activeProviderLabel">gemini</span></div>
+          <div class="kv-row"><span class="kv-k">Latency</span><span class="kv-v tabular" id="lastLatencyLabel">-- ms</span></div>
+          <div class="kv-row">
+            <label class="kv-k" for="selectPersonality">Tone</label>
+            <select id="selectPersonality" class="inline-select">
+              <option value="friend">Friend</option>
+              <option value="professional">Professional</option>
+              <option value="coach">Coach</option>
+              <option value="creative">Creative</option>
+              <option value="nerd">Technical</option>
+              <option value="concise">Concise</option>
+            </select>
+          </div>
+          <div class="kv-row">
+            <span class="kv-k">Theme</span>
+            <div class="theme-swatches" id="themeSwatches">
+              <button type="button" class="theme-swatch" data-theme="dark" title="Graphite Blue" style="background:#3b82f6"></button>
+              <button type="button" class="theme-swatch" data-theme="midnight" title="Midnight Violet" style="background:#8b7bff"></button>
+              <button type="button" class="theme-swatch" data-theme="emerald" title="Forest Green" style="background:#10b981"></button>
+              <button type="button" class="theme-swatch" data-theme="amber" title="Warm Amber" style="background:#f59e0b"></button>
+              <button type="button" class="theme-swatch" data-theme="crimson" title="Crimson" style="background:#ef4444"></button>
+              <button type="button" class="theme-swatch" data-theme="frost" title="Light" style="background:#e5e7eb"></button>
+              <button type="button" class="theme-swatch" data-theme="slate" title="Slate Cyan" style="background:#38bdf8"></button>
+            </div>
           </div>
         </div>
-      </div>
+      </section>
 
-      <div class="error-banner hidden" id="errorBanner">
-        <span id="errorText"></span>
-        <button id="btnDismissError" title="Dismiss">×</button>
-      </div>
-    </section>
+      <section class="side-section">
+        <div class="section-head">
+          <span>Stream efficiency</span>
+          <span class="tag tabular" id="deltaSkipBadge">0% skipped</span>
+        </div>
+        <div class="kv-card">
+          <div class="kv-row"><span class="kv-k">Frames seen</span><span class="kv-v tabular" id="deltaFramesVal">0</span></div>
+          <div class="kv-row"><span class="kv-k">ROI updates</span><span class="kv-v tabular" id="deltaRoiVal">0</span></div>
+          <div class="kv-row"><span class="kv-k">Bandwidth saved</span><span class="kv-v tabular" id="deltaSavedVal">0%</span></div>
+        </div>
+      </section>
 
-    <!-- RIGHT PANEL: CONVERSATION TRANSCRIPT & INPUT -->
-    <section class="hud-panel panel-right">
-      <div class="panel-header">
-        <span>NEURAL TRANSCRIPT</span>
-        <div class="transcript-tools">
-          <input type="search" id="chatSearchInput" class="chat-search-input" placeholder="Filter..." autocomplete="off" />
-          <div class="hub-menu-wrap">
-            <button class="mini-link" id="btnChatMore" title="View &amp; Chat Options">⋯</button>
-            <div class="hub-dropdown hidden" id="chatMoreDropdown">
-              <button class="hub-drop-item" id="btnFontSize">🔤 Font Size (S/M/L)</button>
-              <button class="hub-drop-item" id="btnDensity">≡ Compact Mode</button>
-              <button class="hub-drop-item" id="btnStarFilter">★ Starred Only</button>
-              <button class="hub-drop-item" id="btnZenMode">⛶ Full-Width Zen</button>
-              <button class="hub-drop-item" id="btnExportChat">⬇ Export (.md)</button>
-              <button class="hub-drop-item" id="btnClearHistory">🗑 Clear Chat</button>
+      <section class="side-section">
+        <button type="button" class="section-head collapsible-head" data-collapse="voiceGroup">
+          <span>Voice</span>
+        </button>
+        <div class="toggle-list" id="voiceGroup">
+          <label class="toggle-row"><span>Continuous listening</span><input type="checkbox" id="toggleContinuous" checked /></label>
+          <label class="toggle-row"><span>Wake word ("Paradox")</span><input type="checkbox" id="toggleWakeWord" /></label>
+          <label class="toggle-row"><span>Spoken replies</span><input type="checkbox" id="toggleVoiceReply" checked /></label>
+          <label class="toggle-row"><span>Audio cues</span><input type="checkbox" id="toggleChimes" checked /></label>
+          <div class="select-row">
+            <label for="sttLangSelect">Mic language</label>
+            <select id="sttLangSelect" class="inline-select">
+              <option value="en-IN">Auto / Tanglish</option>
+              <option value="en-US">English (US)</option>
+              <option value="ta-IN">Tamil</option>
+            </select>
+          </div>
+        </div>
+      </section>
+
+      <section class="side-section">
+        <div class="section-head">
+          <span>Focus timer</span>
+          <span class="tag tabular" id="pomoReadout">25:00</span>
+        </div>
+        <div class="inline-actions">
+          <button type="button" class="link-btn" id="btnPomoStart">Start</button>
+          <button type="button" class="link-btn" id="btnPomoReset">Reset</button>
+        </div>
+      </section>
+    </aside>
+
+    <!-- Primary Conversation & Live Execution Surface -->
+    <section class="main-pane" aria-label="Conversation">
+      <div class="activity-strip" id="coreWrapper">
+        <canvas id="coreCanvas" width="96" height="96" aria-hidden="true"></canvas>
+        <div class="activity-copy">
+          <div class="activity-title" id="coreStateText">Ready</div>
+          <div class="activity-caption" id="liveCaptionText">Click the mic to talk or type a message below.</div>
+        </div>
+        <div class="activity-tools">
+          <input type="search" id="chatSearchInput" class="search-input" placeholder="Filter messages" autocomplete="off" />
+          <div class="menu-wrap">
+            <button type="button" class="btn btn-quiet" id="btnChatMore" title="View options">Options</button>
+            <div class="dropdown hidden" id="chatMoreDropdown">
+              <button class="drop-item" id="btnFontSize">Font size (S/M/L)</button>
+              <button class="drop-item" id="btnDensity">Compact spacing</button>
+              <button class="drop-item" id="btnStarFilter">Starred only</button>
+              <button class="drop-item" id="btnZenMode">Wide reading mode</button>
+              <button class="drop-item" id="btnExportChat">Export Markdown</button>
+              <button class="drop-item" id="btnClearHistory">Clear conversation</button>
             </div>
           </div>
         </div>
       </div>
 
-      <div class="session-tabs" id="sessionTabs">
-        <button type="button" class="session-tab active" data-session="general">General</button>
-        <button type="button" class="session-tab" data-session="coding">Coding</button>
-        <button type="button" class="session-tab" data-session="college">College</button>
+      <div class="session-tabs" id="sessionTabs" role="tablist">
+        <button type="button" class="session-tab active" data-session="general" role="tab">General</button>
+        <button type="button" class="session-tab" data-session="coding" role="tab">Coding</button>
+        <button type="button" class="session-tab" data-session="college" role="tab">College</button>
+      </div>
+
+      <div class="task-panel hidden" id="taskPanel">
+        <div class="task-panel-head">
+          <span id="taskGoalText">Active task</span>
+          <span class="tag" id="taskStatusBadge">Running</span>
+        </div>
+        <div class="task-steps" id="taskStepsList"></div>
+        <div class="task-confirm-box hidden" id="taskConfirmBox">
+          <div class="confirm-msg" id="taskConfirmText">Approval required</div>
+          <div class="confirm-actions">
+            <button class="btn btn-primary" id="btnTaskApprove">Approve</button>
+            <button class="btn btn-danger" id="btnTaskReject">Cancel</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="error-banner hidden" id="errorBanner" role="alert">
+        <span id="errorText"></span>
+        <button type="button" class="btn-icon" id="btnDismissError" aria-label="Dismiss error">×</button>
       </div>
 
       <div class="live-preview-pane hidden" id="livePreviewPane">
         <div class="preview-head">
-          <span id="previewTitle">Live Preview</span>
-          <button type="button" class="mini-link" id="btnClosePreview">CLOSE</button>
+          <span id="previewTitle">Preview</span>
+          <button type="button" class="link-btn" id="btnClosePreview">Close</button>
         </div>
-        <iframe id="previewFrame" title="PARADOX Live Preview"></iframe>
+        <iframe id="previewFrame" title="Document preview"></iframe>
       </div>
 
       <div class="chat-feed" id="chatFeed">
         <div class="empty-chat" id="emptyChat">
-          <p>PARADOX Neural Core initialized.</p>
-          <p class="muted">Supports English, Tamil (தமிழ்), and Tanglish naturally.</p>
+          <h2>How can we move things forward?</h2>
+          <p class="muted">Type or speak in English, Tamil, or Tanglish. Paradox can run tools, inspect files, search the web, and coordinate parallel agents.</p>
           <div class="starter-chips">
-            <button class="chip" data-prompt="Hey Paradox, epdi irukka?">Epdi irukka?</button>
-            <button class="chip" data-prompt="What is currently visible on my screen?">Analyze Screen</button>
-            <button class="chip" data-prompt="Check my Linux system info and top running apps.">System Info</button>
-            <button class="chip" data-prompt="Open Chrome">Open Chrome</button>
+            <button type="button" class="chip" data-prompt="Hey Paradox, epdi irukka?">Check in (Tanglish)</button>
+            <button type="button" class="chip" data-prompt="Check my Linux system info and top running apps.">System status</button>
+            <button type="button" class="chip" data-prompt="What is currently visible on my screen?">Analyze screen</button>
+            <button type="button" class="chip" data-prompt="Run a parallel workflow to review system readiness and security.">Run parallel check</button>
           </div>
         </div>
       </div>
-      <button type="button" class="scroll-bottom-btn hidden" id="btnScrollBottom" title="Jump to latest">↓ Latest</button>
+      <button type="button" class="scroll-bottom-btn hidden" id="btnScrollBottom">Latest</button>
 
       <div class="artifacts-strip hidden" id="artifactsStrip"></div>
 
       <div class="actions-drawer hidden" id="actionsDrawer">
         <div class="quick-actions-bar" id="quickActionsBar">
-          <button type="button" class="chip" data-prompt="Turn on focus mode for 45 minutes">Focus Mode</button>
-          <button type="button" class="chip" data-prompt="Activate coding workspace profile">Coding Mode</button>
-          <button type="button" class="chip" data-prompt="Activate study workspace profile">Study Mode</button>
+          <button type="button" class="chip" data-prompt="Turn on focus mode for 45 minutes">Focus 45m</button>
+          <button type="button" class="chip" data-prompt="Activate coding workspace profile">Coding profile</button>
+          <button type="button" class="chip" data-prompt="Activate study workspace profile">Study profile</button>
           <button type="button" class="chip" data-prompt="Show my recent clipboard history">Clipboard</button>
-          <button type="button" class="chip" data-prompt="Search my screen recall history">Screen Recall</button>
-          <button type="button" class="chip" data-prompt="Give me my unread email digest">Inbox Digest</button>
-          <button type="button" class="chip tile-btn" data-tile="split">Split View</button>
+          <button type="button" class="chip" data-prompt="Search my screen recall history">Screen recall</button>
+          <button type="button" class="chip" data-prompt="Give me my unread email digest">Inbox digest</button>
+          <button type="button" class="chip tile-btn" data-tile="split">Split view</button>
           <button type="button" class="chip tile-btn" data-tile="maximize">Maximize</button>
         </div>
         <div class="quick-actions-bar" id="shortcutsBar"></div>
         <div class="quick-actions-bar" id="templatesBar"></div>
         <div class="quick-actions-bar" id="mediaBar">
-          <span class="muted" style="font-size:11px">VOL</span>
-          <input type="range" id="sysVolSlider" min="0" max="100" value="60" style="width:90px" />
+          <span class="muted small">Volume</span>
+          <input type="range" id="sysVolSlider" min="0" max="100" value="60" style="width:100px" />
           <button type="button" class="chip" id="btnSysMute">Mute</button>
         </div>
       </div>
 
       <div class="pending-attachments hidden" id="pendingAttachments"></div>
 
-      <form class="command-bar" id="chatForm">
+      <form class="composer" id="chatForm">
         <input type="file" id="chatFileInput" class="hidden" multiple />
-        <button type="button" class="icon-btn" id="btnToggleActions" title="Quick Actions, Shortcuts &amp; Volume">⚡</button>
-        <button type="button" class="icon-btn" id="btnAttachFile" title="Attach File / Image">📎</button>
-        <button type="button" class="icon-btn mic-btn" id="btnMic" title="Toggle Microphone">
-          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2">
+        <button type="button" class="icon-btn" id="btnToggleActions" title="Quick actions and volume" aria-label="Quick actions">+</button>
+        <button type="button" class="icon-btn" id="btnAttachFile" title="Attach file or image" aria-label="Attach file">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
+        </button>
+        <button type="button" class="icon-btn mic-btn" id="btnMic" title="Toggle microphone" aria-label="Microphone">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
             <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/>
             <path d="M19 10v2a7 7 0 0 1-14 0v-2"/>
             <line x1="12" y1="19" x2="12" y2="23"/>
             <line x1="8" y1="23" x2="16" y2="23"/>
           </svg>
         </button>
-        <div class="mic-meter" id="micMeter" title="Voice Activity"><span></span><span></span><span></span><span></span></div>
+        <div class="mic-meter" id="micMeter" aria-hidden="true"><span></span><span></span><span></span><span></span></div>
         <textarea
           id="chatInput"
           rows="1"
-          placeholder="Message PARADOX in English, Tamil, or Tanglish... (Shift+Enter for newline)"
+          placeholder="Message Paradox... (Shift+Enter for new line)"
           autocomplete="off"
         ></textarea>
-        <button type="button" class="icon-btn stop-inline-btn" id="btnStopInline" title="Stop Speaking">
-          <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor">
-            <rect x="6" y="6" width="12" height="12" rx="2"/>
-          </svg>
+        <button type="button" class="icon-btn stop-inline-btn" id="btnStopInline" title="Stop speaking" aria-label="Stop speaking">
+          <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>
         </button>
-        <button type="submit" class="send-btn" id="btnSend">SEND</button>
+        <button type="submit" class="btn btn-primary" id="btnSend">Send</button>
       </form>
     </section>
   </main>
 
-  <!-- MODAL: MODEL CONFIGURATION -->
-  <div class="modal-backdrop hidden" id="modalModels">
-    <div class="hud-modal">
+  <!-- Modal: Multi-Agent Orchestrator -->
+  <div class="modal-backdrop hidden" id="modalAgents">
+    <div class="modal">
       <div class="modal-head">
-        <h3>AI MODEL &amp; PROVIDER MATRIX</h3>
-        <button class="close-btn" data-close="modalModels">×</button>
+        <h3>Multi-agent orchestrator</h3>
+        <button class="close-btn" data-close="modalAgents" aria-label="Close">×</button>
       </div>
       <div class="modal-body">
-        <div class="provider-health-row" id="providerHealthRow">
-          <span>Testing provider connections...</span>
-          <button class="hud-btn" id="btnProbeProviders">CHECK AVAILABILITY</button>
+        <div class="info-row">
+          <span id="agentLiveSummary">No active orchestration runs.</span>
+          <button type="button" class="btn" id="btnRefreshAgents">Refresh</button>
         </div>
 
+        <form id="agentLaunchForm" class="card-form">
+          <label class="field">
+            <span>Goal</span>
+            <input type="text" id="agentGoalInput" placeholder="e.g. Audit architecture and list top performance bottlenecks" required />
+          </label>
+          <div class="inline-actions">
+            <label class="toggle-row"><span>Adversarial verifier</span><input type="checkbox" id="agentVerifyToggle" checked /></label>
+            <button type="submit" class="btn btn-primary" id="btnLaunchAgentRun">Run 3-agent DAG</button>
+          </div>
+        </form>
+
+        <div class="list-stack" id="agentRunsList"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Models -->
+  <div class="modal-backdrop hidden" id="modalModels">
+    <div class="modal">
+      <div class="modal-head">
+        <h3>Models &amp; providers</h3>
+        <button class="close-btn" data-close="modalModels" aria-label="Close">×</button>
+      </div>
+      <div class="modal-body">
+        <div class="info-row" id="providerHealthRow">
+          <span>Not probed yet.</span>
+          <button class="btn" id="btnProbeProviders">Check availability</button>
+        </div>
         <div class="settings-grid">
           <label class="field">
-            <span>Response Style</span>
+            <span>Response style</span>
             <select id="selectVerbosity">
-              <option value="adaptive">Adaptive (Short for simple, detailed when asked)</option>
+              <option value="adaptive">Adaptive</option>
               <option value="concise">Concise</option>
               <option value="detailed">Detailed</option>
             </select>
           </label>
           <label class="field">
-            <span>Temperature (<span id="tempVal">0.65</span>)</span>
+            <span>Temperature (<span class="tabular" id="tempVal">0.65</span>)</span>
             <input type="range" id="rangeTemperature" min="0" max="1.2" step="0.05" value="0.65" />
           </label>
         </div>
-
-        <div class="model-list" id="modelList"></div>
+        <div class="list-stack" id="modelList"></div>
       </div>
     </div>
   </div>
 
-  <!-- MODAL: VOICE CONFIGURATION -->
+  <!-- Modal: Voice -->
   <div class="modal-backdrop hidden" id="modalVoice">
-    <div class="hud-modal">
+    <div class="modal">
       <div class="modal-head">
-        <h3>VOICE &amp; AUDIO CONFIGURATION</h3>
-        <button class="close-btn" data-close="modalVoice">×</button>
+        <h3>Voice &amp; audio</h3>
+        <button class="close-btn" data-close="modalVoice" aria-label="Close">×</button>
       </div>
       <div class="modal-body">
         <div class="settings-grid">
+          <label class="field"><span>English voice</span><select id="selectVoiceEn"></select></label>
+          <label class="field"><span>Tanglish voice</span><select id="selectVoiceTanglish"></select></label>
+          <label class="field"><span>Tamil voice</span><select id="selectVoiceTa"></select></label>
           <label class="field">
-            <span>English Voice</span>
-            <select id="selectVoiceEn"></select>
-          </label>
-          <label class="field">
-            <span>Tanglish / Indian English Voice</span>
-            <select id="selectVoiceTanglish"></select>
-          </label>
-          <label class="field">
-            <span>Tamil Voice</span>
-            <select id="selectVoiceTa"></select>
-          </label>
-          <label class="field">
-            <span>Speech Speed (<span id="rateVal">1.05x</span>)</span>
+            <span>Speech speed (<span class="tabular" id="rateVal">1.05x</span>)</span>
             <input type="range" id="rangeSpeechRate" min="0.75" max="1.50" step="0.05" value="1.05" />
           </label>
-          <label class="field">
-            <span>Wake Word</span>
-            <input type="text" id="inputWakeWord" value="paradox" />
-          </label>
-          <label class="toggle-row field-toggle">
-            <span>Auto-return to listening after speaking</span>
-            <input type="checkbox" id="toggleAutoReturn" checked />
-          </label>
-          <label class="toggle-row field-toggle">
-            <span>Allow voice barge-in while speaking (headphones only)</span>
-            <input type="checkbox" id="toggleBargeIn" />
-          </label>
+          <label class="field"><span>Wake word</span><input type="text" id="inputWakeWord" value="paradox" /></label>
+          <label class="toggle-row field-toggle"><span>Listen again after speaking</span><input type="checkbox" id="toggleAutoReturn" checked /></label>
+          <label class="toggle-row field-toggle"><span>Allow barge-in (headphones)</span><input type="checkbox" id="toggleBargeIn" /></label>
         </div>
         <div class="modal-footer-actions">
-          <button class="hud-btn" id="btnTestVoice">TEST VOICE</button>
-          <button class="send-btn" id="btnSaveVoice">SAVE VOICE SETTINGS</button>
+          <button class="btn" id="btnTestVoice">Test voice</button>
+          <button class="btn btn-primary" id="btnSaveVoice">Save changes</button>
         </div>
       </div>
     </div>
   </div>
 
-  <!-- MODAL: MEMORY MANAGER -->
+  <!-- Modal: Memory -->
   <div class="modal-backdrop hidden" id="modalMemory">
-    <div class="hud-modal">
+    <div class="modal">
       <div class="modal-head">
-        <h3>LONG-TERM MEMORY VAULT</h3>
-        <button class="close-btn" data-close="modalMemory">×</button>
+        <h3>Memory</h3>
+        <button class="close-btn" data-close="modalMemory" aria-label="Close">×</button>
       </div>
       <div class="modal-body">
         <form class="memory-add-form" id="memoryAddForm">
           <select id="memCategory">
-            <option value="user_info">User Info</option>
-            <option value="whatsapp_contacts">WhatsApp Contact</option>
+            <option value="user_info">User info</option>
+            <option value="whatsapp_contacts">WhatsApp contact</option>
             <option value="preferences">Preference</option>
             <option value="project">Project</option>
             <option value="notes">Note</option>
           </select>
-          <input type="text" id="memKey" placeholder="Key (e.g., name, editor)" required />
-          <input type="text" id="memValue" placeholder="Value (e.g., Logith, VS Code)" required />
-          <button type="submit" class="send-btn">STORE</button>
+          <input type="text" id="memKey" placeholder="Key" required />
+          <input type="text" id="memValue" placeholder="Value" required />
+          <button type="submit" class="btn btn-primary">Save</button>
         </form>
-        <p class="muted small-note">Sensitive secrets (passwords, API keys, OTPs) are blocked automatically.</p>
-        <div class="provider-health-row" style="margin-bottom: 10px;">
-          <span id="lanCompanionText">Backup &amp; Mobile LAN</span>
-          <div class="model-actions">
-            <button class="hud-btn" id="btnExportBackup">EXPORT BACKUP</button>
-            <button class="hud-btn" id="btnRestoreBackup">IMPORT BACKUP</button>
+        <p class="muted small">Passwords, API keys, and OTPs are rejected automatically.</p>
+        <div class="info-row">
+          <span id="lanCompanionText">Backup &amp; LAN</span>
+          <div class="btn-group">
+            <button class="btn" id="btnExportBackup">Export</button>
+            <button class="btn" id="btnRestoreBackup">Import</button>
             <input type="file" id="inputBackupFile" accept=".json" class="hidden" />
           </div>
         </div>
-        <div class="memory-list" id="memoryList"></div>
+        <div class="list-stack" id="memoryList"></div>
       </div>
     </div>
   </div>
 
-  <!-- MODAL: TOOLS, LIVE APPS, MACROS, VISION & AUDIT -->
+  <!-- Modal: Tools, Readiness & Evals -->
   <div class="modal-backdrop hidden" id="modalTools">
-    <div class="hud-modal">
+    <div class="modal">
       <div class="modal-head">
-        <h3>PHASE 8 TOOLS, LIVE APPS, MACROS &amp; AUDIT</h3>
-        <button class="close-btn" data-close="modalTools">×</button>
+        <h3>Tools, readiness &amp; evals</h3>
+        <button class="close-btn" data-close="modalTools" aria-label="Close">×</button>
       </div>
       <div class="modal-body">
-        <div class="provider-health-row">
-          <span id="inputAuthStatus">Wayland Input / Screen Vision &amp; AT-SPI2 App Control</span>
-          <div class="model-actions">
-            <button class="hud-btn" id="btnLaunchDock">MINI DOCK</button>
-            <button class="hud-btn" id="btnAuthorizeInput">AUTHORIZE INPUT</button>
-            <button class="hud-btn" id="btnQuickScreenshot">TEST SCREENSHOT</button>
+        <div class="info-row">
+          <span id="inputAuthStatus">Desktop input and screenshot access</span>
+          <div class="btn-group">
+            <button class="btn" id="btnLaunchDock">Mini-dock</button>
+            <button class="btn" id="btnAuthorizeInput">Authorize input</button>
+            <button class="btn" id="btnQuickScreenshot">Test screenshot</button>
           </div>
         </div>
-        <div class="panel-header sub-header">
-          <span>LIVE DESKTOP WINDOWS &amp; MEDIA</span>
-          <button class="mini-link" id="btnRefreshToolsModal">REFRESH</button>
-        </div>
-        <div class="model-list" id="liveWindowsList"></div>
 
-        <div class="panel-header sub-header">
-          <span>WORKFLOW MACROS</span>
-        </div>
-        <div class="model-list" id="macrosList"></div>
+        <div class="section-head sub"><span>System readiness</span><button type="button" class="link-btn" id="btnRunEvals">Run evals</button></div>
+        <div class="list-stack" id="readinessList"></div>
+        <div class="eval-summary hidden" id="evalSummaryBox"></div>
 
-        <div class="panel-header sub-header">
-          <span>DAILY ROUTINES</span>
-        </div>
-        <div class="model-list" id="routinesList"></div>
+        <div class="section-head sub"><span>Active windows &amp; media</span><button type="button" class="link-btn" id="btnRefreshToolsModal">Refresh</button></div>
+        <div class="list-stack" id="liveWindowsList"></div>
 
-        <div class="panel-header sub-header">
-          <span>CLI-ANYTHING APP BRIDGES</span>
-          <span class="badge" id="cliHubBadge">CHECKING</span>
-        </div>
-        <div class="model-list" id="cliHubList"></div>
+        <div class="section-head sub"><span>Workflow macros</span></div>
+        <div class="list-stack" id="macrosList"></div>
 
-        <div class="panel-header sub-header">
-          <span>REGISTERED TOOLS</span>
-          <span class="badge" id="toolsCountBadge">0 TOOLS</span>
-        </div>
-        <div class="model-list" id="toolsCatalogList"></div>
+        <div class="section-head sub"><span>Daily routines</span></div>
+        <div class="list-stack" id="routinesList"></div>
 
-        <div class="panel-header sub-header">
-          <span>REMINDERS</span>
-        </div>
-        <div class="model-list" id="remindersList"></div>
+        <div class="section-head sub"><span>CLI-Anything bridges</span><span class="tag" id="cliHubBadge">Checking</span></div>
+        <div class="list-stack" id="cliHubList"></div>
 
-        <div class="panel-header sub-header">
-          <span>TOOL AUDIT LOG</span>
-        </div>
-        <div class="model-list" id="auditLogList"></div>
+        <div class="section-head sub"><span>Registered tools</span><span class="tag tabular" id="toolsCountBadge">0 tools</span></div>
+        <div class="list-stack" id="toolsCatalogList"></div>
+
+        <div class="section-head sub"><span>Reminders</span></div>
+        <div class="list-stack" id="remindersList"></div>
+
+        <div class="section-head sub"><span>Recent tool audit</span></div>
+        <div class="list-stack" id="auditLogList"></div>
       </div>
     </div>
   </div>
 
-  <!-- MODAL: WHATSAPP WEB BRIDGE -->
+  <!-- Modal: WhatsApp -->
   <div class="modal-backdrop hidden" id="modalWhatsApp">
-    <div class="hud-modal">
+    <div class="modal">
       <div class="modal-head">
-        <h3>WHATSAPP WEB BRIDGE</h3>
-        <button class="close-btn" data-close="modalWhatsApp">×</button>
+        <h3>WhatsApp Web</h3>
+        <button class="close-btn" data-close="modalWhatsApp" aria-label="Close">×</button>
       </div>
       <div class="modal-body">
-        <div class="provider-health-row">
-          <span id="waStatusText">Status: Checking...</span>
-          <div class="model-actions">
-            <button class="send-btn" id="btnWaConnect">CONNECT / LINK QR</button>
-            <button class="hud-btn hud-btn-danger" id="btnWaDisconnect">DISCONNECT</button>
+        <div class="info-row">
+          <span id="waStatusText">Checking status</span>
+          <div class="btn-group">
+            <button class="btn btn-primary" id="btnWaConnect">Connect / Link QR</button>
+            <button class="btn btn-danger" id="btnWaDisconnect">Disconnect</button>
           </div>
         </div>
         <div class="wa-qr-box hidden" id="waQrBox">
-          <p class="muted">Scan this QR code with WhatsApp on your phone (Linked Devices → Link a Device):</p>
-          <img id="waQrImg" alt="WhatsApp Link QR" />
+          <p class="muted small">Scan with WhatsApp on your phone (Linked devices).</p>
+          <img id="waQrImg" alt="WhatsApp link QR code" />
         </div>
         <div class="memory-add-form" id="waSearchForm">
-          <input type="text" id="waSearchInput" placeholder="Search WhatsApp contacts or chats..." style="grid-column: span 3;" />
-          <button type="button" class="hud-btn" id="btnWaSearch">SEARCH</button>
+          <input type="text" id="waSearchInput" placeholder="Search contacts or chats" style="grid-column: span 3;" />
+          <button type="button" class="btn" id="btnWaSearch">Search</button>
         </div>
-        <div class="model-list" id="waContactsList"></div>
+        <div class="list-stack" id="waContactsList"></div>
       </div>
     </div>
   </div>
 
-  <!-- MODAL: EMAIL & SELF-CONFIG -->
+  <!-- Modal: Email & keys -->
   <div class="modal-backdrop hidden" id="modalIntegrations">
-    <div class="hud-modal">
+    <div class="modal">
       <div class="modal-head">
-        <h3>EMAIL &amp; SELF-CONFIGURATION</h3>
-        <button class="close-btn" data-close="modalIntegrations">×</button>
+        <h3>Email &amp; provider keys</h3>
+        <button class="close-btn" data-close="modalIntegrations" aria-label="Close">×</button>
       </div>
       <div class="modal-body">
-        <div class="provider-health-row">
-          <span id="emailConfigStatus">Email status: Checking...</span>
-          <button class="hud-btn" id="btnVerifyEmail">VERIFY IMAP</button>
+        <div class="info-row">
+          <span id="emailConfigStatus">Checking configuration</span>
+          <button class="btn" id="btnVerifyEmail">Verify IMAP</button>
         </div>
         <form id="emailConfigForm">
           <div class="settings-grid">
-            <label class="field">
-              <span>Your Email Address</span>
-              <input type="email" id="inputEmailAddr" placeholder="name@gmail.com" required />
-            </label>
-            <label class="field">
-              <span>App Password (kept private in ~/.paradox/.env)</span>
-              <input type="password" id="inputEmailPass" placeholder="Leave blank to keep existing" autocomplete="new-password" />
-            </label>
-            <label class="field">
-              <span>IMAP Host (auto-detected)</span>
-              <input type="text" id="inputImapHost" placeholder="imap.gmail.com" />
-            </label>
-            <label class="field">
-              <span>SMTP Host (auto-detected)</span>
-              <input type="text" id="inputSmtpHost" placeholder="smtp.gmail.com" />
-            </label>
+            <label class="field"><span>Email address</span><input type="email" id="inputEmailAddr" placeholder="name@gmail.com" required /></label>
+            <label class="field"><span>App password (stored in ~/.paradox/.env)</span><input type="password" id="inputEmailPass" placeholder="Leave blank to keep existing" autocomplete="new-password" /></label>
+            <label class="field"><span>IMAP host</span><input type="text" id="inputImapHost" placeholder="imap.gmail.com" /></label>
+            <label class="field"><span>SMTP host</span><input type="text" id="inputSmtpHost" placeholder="smtp.gmail.com" /></label>
           </div>
-          <p class="muted small-note" id="providerKeysSummary">Gemini &amp; NVIDIA keys active.</p>
+          <p class="muted small" id="providerKeysSummary">Checking keys...</p>
           <div class="modal-footer-actions">
-            <button type="submit" class="send-btn" id="btnSaveEmail">SAVE &amp; TEST EMAIL</button>
+            <button type="submit" class="btn btn-primary" id="btnSaveEmail">Save &amp; test</button>
           </div>
         </form>
       </div>
     </div>
   </div>
 
-  <!-- COMMAND PALETTE (Ctrl+K) -->
+  <!-- Command Palette -->
   <div class="modal-backdrop hidden" id="modalCmdPalette">
-    <div class="hud-modal cmd-palette-modal">
-      <input type="text" id="cmdPaletteInput" class="cmd-palette-input" placeholder="Type a command, mode, or action... (Esc to close)" autocomplete="off" />
+    <div class="modal cmd-palette-modal">
+      <input type="text" id="cmdPaletteInput" class="cmd-palette-input" placeholder="Search commands or actions (Esc to close)" autocomplete="off" />
       <div class="cmd-palette-list" id="cmdPaletteList"></div>
     </div>
   </div>
 
-  <!-- KEYBOARD SHORTCUTS MODAL (?) -->
+  <!-- Shortcuts -->
   <div class="modal-backdrop hidden" id="modalShortcuts">
-    <div class="hud-modal cmd-palette-modal">
+    <div class="modal cmd-palette-modal">
       <div class="modal-head">
-        <h3>KEYBOARD SHORTCUTS</h3>
-        <button class="close-btn" data-close="modalShortcuts">×</button>
+        <h3>Keyboard shortcuts</h3>
+        <button class="close-btn" data-close="modalShortcuts" aria-label="Close">×</button>
       </div>
       <div class="modal-body">
-        <div class="shortcut-row"><span>Command Palette</span><kbd>Ctrl + K</kbd></div>
-        <div class="shortcut-row"><span>Open Floating Mini-Dock</span><kbd>Ctrl + Y</kbd></div>
-        <div class="shortcut-row"><span>Hide Floating Mini-Dock</span><kbd>Ctrl + T</kbd></div>
-        <div class="shortcut-row"><span>New Line in Chat Box</span><kbd>Shift + Enter</kbd></div>
-        <div class="shortcut-row"><span>Recall Previous Prompts</span><kbd>↑ / ↓</kbd></div>
+        <div class="shortcut-row"><span>Command palette</span><kbd>Ctrl+K</kbd></div>
+        <div class="shortcut-row"><span>Open mini-dock</span><kbd>Ctrl+Y</kbd></div>
+        <div class="shortcut-row"><span>Hide mini-dock</span><kbd>Ctrl+T</kbd></div>
+        <div class="shortcut-row"><span>New line</span><kbd>Shift+Enter</kbd></div>
+        <div class="shortcut-row"><span>Prompt history</span><kbd>Up / Down</kbd></div>
       </div>
     </div>
   </div>
 
-  <!-- PHONE QR PAIRING MODAL -->
+  <!-- Phone QR -->
   <div class="modal-backdrop hidden" id="modalPhonePair">
-    <div class="hud-modal cmd-palette-modal">
+    <div class="modal cmd-palette-modal">
       <div class="modal-head">
-        <h3>PHONE QR PAIRING</h3>
-        <button class="close-btn" data-close="modalPhonePair">×</button>
+        <h3>Pair phone (QR)</h3>
+        <button class="close-btn" data-close="modalPhonePair" aria-label="Close">×</button>
       </div>
       <div class="modal-body" style="text-align:center">
         <div id="phoneQrBox" style="background:#fff;padding:12px;border-radius:10px;display:inline-block;margin:8px auto"></div>
-        <p id="phonePairUrl" class="muted" style="font-size:12px;word-break:break-all;margin:8px 0"></p>
-        <p class="muted" style="font-size:11.5px;text-align:left">
-          1. Connect both phone &amp; laptop to the same Wi-Fi (or connect your laptop to your phone's Mobile Hotspot).<br/>
-          2. Make sure PARADOX listens on <code>0.0.0.0:8765</code> and scan the QR code with your phone camera.
-        </p>
+        <p id="phonePairUrl" class="muted small" style="word-break:break-all;margin:8px 0"></p>
+        <p class="muted small" style="text-align:left">Connect both devices to the same Wi-Fi or hotspot and scan with your phone camera.</p>
       </div>
     </div>
   </div>
 
-  <div class="toast-stack" id="toastStack"></div>
+  <div class="toast-stack" id="toastStack" aria-live="polite"></div>
 
-  <script src="/static/app.js?v=33"></script>
+  <script src="/static/app.js?v=40"></script>
 </body>
 </html>

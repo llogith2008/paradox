@@ -241,7 +241,8 @@ class OrbBackend(QObject):
                     QTimer.singleShot(0, lambda: self._set_status(mode="idle", title="PARADOX", caption="Could not hear clearly"))
                     self._schedule_collapse(2000)
             except Exception as exc:
-                QTimer.singleShot(0, lambda: self._set_status(mode="idle", title="PARADOX", caption=str(exc)[:60]))
+                err_msg = str(exc)[:60]
+                QTimer.singleShot(0, lambda m=err_msg: self._set_status(mode="idle", title="PARADOX", caption=m))
                 self._schedule_collapse(2200)
 
         threading.Thread(target=_wait_and_stt, daemon=True).start()
@@ -443,10 +444,10 @@ class OrbBackend(QObject):
                 sock.settimeout(None)
                 extra = buf.split(b"\r\n\r\n", 1)[1]
 
-                def _recv_exact(n: int) -> bytes:
+                def _recv_exact(n: int, _sock=sock) -> bytes:
                     nonlocal extra
                     while len(extra) < n:
-                        c = sock.recv(4096)
+                        c = _sock.recv(4096)
                         if not c:
                             raise ConnectionError("WS closed")
                         extra += c

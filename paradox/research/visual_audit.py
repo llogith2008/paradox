@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw
 
 
 def _render_pptx_previews_sync(pptx_path: Path, max_slides: int = 4) -> tuple[dict[str, Any], list[bytes]]:

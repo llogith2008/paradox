@@ -48,6 +48,8 @@ def build_default_registry(
     on_camera_state=None,
     web_state: WebSessionState | None = None,
     wa_bridge=None,
+    orchestrator=None,
+    on_agent_event=None,
 ) -> ToolRegistry:
     """Create a ToolRegistry populated with all Linux tools and optional plugins."""
 
@@ -92,7 +94,7 @@ def build_default_registry(
     register_phone_tools(registry)
     register_power_tools(registry, store)
     register_workflow_tools(registry, store)
-    register_agent_tools(registry, router=router)
+    register_agent_tools(registry, router=router, orchestrator=orchestrator, on_event=on_agent_event)
     register_mcp_tools(registry)
     register_blender_tools(registry, router=router, output_dir=blender_dir)
     register_self_tools(

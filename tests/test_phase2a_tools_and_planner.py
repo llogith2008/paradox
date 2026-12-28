@@ -30,6 +30,33 @@ def test_app_discovery_from_desktop_entries(tmp_path: Path) -> None:
     assert all(m.name != "Hidden Utility" for m in discovery.scan())
 
 
+def test_app_discovery_prefers_file_manager_over_color_profiles(tmp_path: Path) -> None:
+    app_dir = tmp_path / "apps"
+    app_dir.mkdir()
+    (app_dir / "xfce4-color-settings.desktop").write_text(
+        "[Desktop Entry]\nType=Application\nName=Color Profiles\nExec=xfce4-color-settings\n",
+        encoding="utf-8",
+    )
+    (app_dir / "thunar-bulk-rename.desktop").write_text(
+        "[Desktop Entry]\nType=Application\nName=Bulk Rename\nKeywords=bulk;files;folders;\nExec=thunar --bulk-rename %F\n",
+        encoding="utf-8",
+    )
+    (app_dir / "xfce4-file-manager.desktop").write_text(
+        "[Desktop Entry]\nType=Application\nName=File Manager\nKeywords=file;manager;folder;\nExec=exo-open --launch FileManager %u\n",
+        encoding="utf-8",
+    )
+    (app_dir / "thunar.desktop").write_text(
+        "[Desktop Entry]\nType=Application\nName=Thunar File Manager\nGenericName=File Manager\nExec=thunar %U\n",
+        encoding="utf-8",
+    )
+
+    discovery = AppDiscovery(search_dirs=(app_dir,))
+    names = [m.name for m in discovery.find_best("Files")]
+    assert names[0] in {"File Manager", "Thunar File Manager"}
+    assert names.index("File Manager") < names.index("Color Profiles")
+    assert names.index("Thunar File Manager") < names.index("Color Profiles")
+
+
 def test_file_tools_safety_and_confirmation(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     store = MemoryStore(db_path=tmp_path / "mem.db")

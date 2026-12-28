@@ -11,6 +11,7 @@ from typing import Any, Awaitable, Callable
 
 from paradox.ai.base import ChatMessage
 from paradox.ai.router import ModelRouter
+from paradox.planner.ril import parse_ril_plan, ril_instructions
 from paradox.tools.base import ToolRegistry, ToolResult
 
 _PLAN_FENCE_RE = re.compile(r"```(?:paradox-plan|json)?\s*(\{[\s\S]*?\})\s*```", re.IGNORECASE)
@@ -61,12 +62,11 @@ _SERIAL_TOOLS = {
 def _extract_step_ref(step: PlannedStep, path: str | None) -> Any:
     if not path:
         return step.data if step.data else step.summary
-    cur: Any = {"data": step.data, "summary": step.summary} if not path.startswith(("data.", "summary")) else {"data": step.data, "summary": step.summary}
     if path == "summary":
         return step.summary
     if path == "data":
         return step.data
-    cur = step.data if not path.startswith("data.") else {"data": step.data}
+    cur: Any = {"data": step.data} if path.startswith("data.") else step.data
     for part in path.split("."):
         m_idx = re.match(r"^([^\[\]]+)(?:\[(\d+)\])?$", part)
         if not m_idx:
@@ -198,11 +198,22 @@ def _normalize_single_step(obj: dict[str, Any]) -> dict[str, Any] | None:
             raw_args = {}
     if not isinstance(raw_args, dict):
         raw_args = {}
-    return {"tool": tool_name.strip(), "args": raw_args}
+    step: dict[str, Any] = {"tool": tool_name.strip(), "args": raw_args}
+    if isinstance(obj.get("id"), str) and obj["id"].strip():
+        step["id"] = obj["id"].strip()
+    if isinstance(obj.get("depends_on"), list):
+        step["depends_on"] = [str(d).strip() for d in obj["depends_on"] if str(d).strip()]
+    if isinstance(obj.get("reason"), str) and obj["reason"].strip():
+        step["reason"] = obj["reason"].strip()
+    return step
 
 
 def parse_plan_from_response(text: str) -> dict[str, Any] | None:
-    """Extract a structured tool plan JSON object from paradox-plan, <tool_call>, or raw JSON."""
+    """Extract a structured tool plan from PARADOX-RIL, <tool_call>, paradox-plan, or raw JSON."""
+    ril_plan = parse_ril_plan(text)
+    if ril_plan is not None:
+        return ril_plan
+
     tag_matches = _TOOL_CALL_TAG_RE.findall(text or "")
     if tag_matches:
         steps: list[dict[str, Any]] = []
@@ -283,6 +294,7 @@ def planner_instructions() -> str:
         "- If system telemetry shows 'Mode: Headless (no GUI desktop)', do NOT emit GUI/desktop tools (OPEN_APP, APP_OPEN_TARGET, OPEN_SYSTEM_SETTINGS, OPEN_FILE, TYPE_TEXT, CLICK_SCREEN, SCREENSHOT); use headless tools instead (FIND_FILE, READ_TEXT_FILE, CREATE_DOCUMENT, CODE_EXEC with arg 'code', SYSTEM_INFO, WEB_SEARCH, READ_WEBPAGE, BROWSE_PAGE), and explain honestly when a desktop GUI action is unavailable in this container.\n"
         "- For browsers (Google Chrome) or search boxes visible on screen, prefer CLICK_SCREEN (on the visible search box) + TYPE_TEXT (+ PRESS_KEY 'enter' to submit), or PRESS_KEY 'ctrl+l' + TYPE_TEXT + PRESS_KEY 'enter' for the Chrome address bar; never pass placeholder strings like 'PASTE_FROM_CLIPBOARD' (read clipboard with CLIPBOARD_READ first if needed).\n"
         "- Do NOT fabricate tool results; emit the plan and the runtime will execute and verify every step."
+        + ril_instructions()
     )
 
 
@@ -398,6 +410,10 @@ class TaskPlanner:
 
     async def _execute_step_with_retry(self, step: PlannedStep, completed_by_id: dict[str, PlannedStep], *, confirmed: bool = False) -> ToolResult:
         resolved_args = resolve_step_args(step.args, completed_by_id)
+        if step.tool == "WAIT_SETTLE":
+            ms = max(50, min(5000, int(resolved_args.get("ms") or 250)))
+            await asyncio.sleep(ms / 1000.0)
+            return ToolResult(ok=True, tool="WAIT_SETTLE", summary=f"Waited {ms}ms for UI settle.", data={"ms": ms})
         spec = self.registry.get(step.tool)
         retries = spec.max_retries if spec else 0
         res = await self.registry.execute(step.tool, resolved_args, confirmed=confirmed)
@@ -509,6 +525,43 @@ class TaskPlanner:
         reply = await self._summarize_task(task, system_prompt=system_prompt)
         return task, reply
 
+    _TERMINAL_FAILURE_MARKERS = (
+        "headless environment",
+        "no gui display",
+        "not configured",
+        "missing credentials",
+        "safety_probe:",
+        "blocked by safety probe",
+        "access outside user home",
+        "protected system process",
+        "not installed in the active environment",
+    )
+
+    @staticmethod
+    def _is_relevant_recovery(
+        task: ActiveTask,
+        failed_step: PlannedStep,
+        candidate: dict[str, Any],
+        *,
+        allow_same_as_failed: bool = False,
+    ) -> bool:
+        """Reject identical leading loops and stale/unrelated WEB_SEARCH fallbacks."""
+        cand_tool = str(candidate.get("tool", "")).upper()
+        cand_args = dict(candidate.get("args") or {})
+        if not allow_same_as_failed and cand_tool == failed_step.tool and cand_args == failed_step.args:
+            return False
+        if cand_tool == "WEB_SEARCH":
+            query = str(cand_args.get("query") or "").lower()
+            context_txt = " ".join(
+                [task.goal, json.dumps(failed_step.args, default=str)]
+            ).lower()
+            stop = {"the", "and", "for", "with", "that", "this", "from", "open", "app", "file", "you", "are", "env", "your"}
+            q_toks = {t for t in re.findall(r"[a-z0-9]{3,}", query) if t not in stop}
+            c_toks = {t for t in re.findall(r"[a-z0-9]{3,}", context_txt) if t not in stop}
+            if not q_toks or not (q_toks & c_toks):
+                return False
+        return True
+
     async def _attempt_recovery(
         self,
         task: ActiveTask,
@@ -519,24 +572,32 @@ class TaskPlanner:
         """Ask the AI planner for at most one adaptive 1-2 step recovery when a step fails."""
         if task.recoveries_used >= 1:
             return None
+        fail_low = (failed_step.summary or "").lower()
+        if any(marker in fail_low for marker in self._TERMINAL_FAILURE_MARKERS):
+            return None
         prompt = (
             f"Step {failed_step.index + 1} ({failed_step.tool}) failed while trying to achieve goal '{task.goal}'.\n"
+            f"Args: {json.dumps(failed_step.args, default=str)}\n"
             f"Error/Summary: {failed_step.summary}\n\n"
-            "If a DIFFERENT safe prerequisite or fallback tool can recover cleanly (e.g., opening an app first, or searching via WEB_SEARCH), "
+            "If a DIFFERENT safe prerequisite or fallback tool directly relevant to this EXACT goal can recover cleanly, "
             "output ONLY a ```paradox-plan``` JSON block with 1-2 recovery steps. "
-            "If no safe recovery makes sense (e.g. missing credentials or impossible action), reply ONLY: NO_RECOVERY"
+            "Never substitute an unrelated search from earlier conversation. "
+            "If no safe recovery makes sense (e.g. missing credentials, headless container, or impossible action), reply ONLY: NO_RECOVERY"
+        )
+        lean_sys = (
+            "You are PARADOX's recovery planner. Output ONLY a ```paradox-plan``` JSON block "
+            "for a directly relevant safe recovery, or NO_RECOVERY. Never echo unrelated past topics."
         )
         try:
             resp = await self.router.generate(
-                system_prompt=system_prompt,
+                system_prompt=lean_sys,
                 messages=[ChatMessage(role="user", content=prompt)],
             )
             plan = parse_plan_from_response(resp.text)
             if not plan or not plan.get("steps"):
                 return None
-            # Avoid looping the exact same failed tool with identical args
             first = plan["steps"][0]
-            if str(first.get("tool", "")).upper() == failed_step.tool and dict(first.get("args") or {}) == failed_step.args:
+            if not self._is_relevant_recovery(task, failed_step, first, allow_same_as_failed=False):
                 return None
             base_idx = failed_step.index + 1
             return [
@@ -547,7 +608,8 @@ class TaskPlanner:
                     reason=str(s.get("reason") or "Adaptive recovery step"),
                 )
                 for i, s in enumerate(plan["steps"][:2])
-            ]
+                if self._is_relevant_recovery(task, failed_step, s, allow_same_as_failed=(i > 0))
+            ] or None
         except Exception:
             return None
 

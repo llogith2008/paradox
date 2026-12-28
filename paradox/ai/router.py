@@ -10,6 +10,7 @@ from collections.abc import AsyncIterator
 from typing import Any
 
 from paradox.ai.base import AIProvider, ChatMessage, ModelResponse, ProviderError
+from paradox.ai.circuit_breaker import ProviderHealthTracker
 from paradox.ai.custom_provider import CustomEndpointProvider
 from paradox.ai.gemini_provider import GeminiProvider
 from paradox.ai.groq_provider import GroqProvider
@@ -25,6 +26,7 @@ class ModelRouter:
     def __init__(self, settings: ParadoxSettings) -> None:
         self.settings = settings
         keys = get_api_keys()
+        self.health = ProviderHealthTracker()
         self.providers: dict[str, AIProvider] = {
             "gemini": GeminiProvider(keys["gemini"]),
             "nvidia": NvidiaProvider(keys["nvidia"]),
@@ -99,6 +101,10 @@ class ModelRouter:
             }
         return status
 
+    def health_snapshot(self) -> dict[str, dict[str, Any]]:
+        """Return live EWMA latency and circuit-breaker state for every attempted model."""
+        return self.health.snapshot()
+
     def _build_text_attempts(self, reasoning_mode: bool = False) -> list[tuple[str, str, bool]]:
         attempts: list[tuple[str, str, bool]] = []
         if reasoning_mode:
@@ -113,7 +119,7 @@ class ModelRouter:
                 ("gemini", "gemini-3.1-flash-lite", True),
                 ("nvidia", "nvidia/nemotron-3.5-lightning-30b-a3b", True),
             ])
-            return attempts
+            return self.health.rank_attempts(attempts)
         attempts.extend([
             (self.settings.primary_provider, self.settings.primary_model, False),
             (self.settings.fallback_provider, self.settings.fallback_model, True),
@@ -121,7 +127,7 @@ class ModelRouter:
             ("nvidia", "nvidia/nemotron-3.5-lightning-30b-a3b", True),
             ("gemini", "gemini-3-flash-preview", True),
         ])
-        return attempts
+        return self.health.rank_attempts(attempts)
 
     async def generate(
         self,
@@ -158,6 +164,7 @@ class ModelRouter:
                 continue
 
             for retry_idx in range(max_retries):
+                t_call = time.perf_counter()
                 try:
                     response = await provider.generate(
                         model=model_id,
@@ -167,6 +174,8 @@ class ModelRouter:
                         timeout_sec=timeout,
                         tools=tools,
                     )
+                    call_ms = response.latency_ms or int((time.perf_counter() - t_call) * 1000)
+                    self.health.record_success(prov_name, model_id, call_ms)
                     response.used_fallback = is_fallback
                     return response
                 except ProviderError as exc:
@@ -201,6 +210,13 @@ class ModelRouter:
                             )
                         await asyncio.sleep(delay)
                         continue
+                    self.health.record_failure(
+                        prov_name,
+                        model_id,
+                        status_code=exc.status_code,
+                        is_daily_quota=is_daily_quota,
+                        retry_after=exc.retry_after,
+                    )
                     logger.warning("Provider attempt failed (%s/%s): %s", prov_name, model_id, exc)
                     errors.append(str(exc))
                     break
@@ -249,8 +265,10 @@ class ModelRouter:
                         "latency_ms": int((time.perf_counter() - t0) * 1000),
                     }
                 if emitted_any:
+                    self.health.record_success(prov_name, model_id, int((time.perf_counter() - t0) * 1000))
                     return
             except ProviderError as exc:
+                self.health.record_failure(prov_name, model_id, status_code=exc.status_code, retry_after=exc.retry_after)
                 logger.warning("Stream attempt failed (%s/%s): %s", prov_name, model_id, exc)
                 errors.append(str(exc))
                 if emitted_any:

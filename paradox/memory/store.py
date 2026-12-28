@@ -355,42 +355,6 @@ class MemoryStore:
             ).fetchall()
         return [dict(r) for r in rows]
 
-    def search_memories(self, query: str, limit: int = 12) -> list[dict[str, Any]]:
-        """BM25 hybrid keyword search over long-term memories with LIKE fallback."""
-        tokens = [t for t in re.findall(r"[a-zA-Z0-9_]+", query or "") if len(t) >= 2]
-        if not tokens:
-            return self.list_memories()[:limit]
-        fts_expr = " OR ".join(f'"{t}"' for t in tokens[:8])
-        with self._connect() as conn:
-            try:
-                rows = conn.execute(
-                    """
-                    SELECT m.id, m.category, m.key, m.value, m.updated_at
-                    FROM memories_fts f
-                    JOIN memories m ON m.id = f.rowid
-                    WHERE memories_fts MATCH ?
-                    ORDER BY bm25(memories_fts), m.updated_at DESC
-                    LIMIT ?
-                    """,
-                    (fts_expr, limit),
-                ).fetchall()
-                if rows:
-                    return [dict(r) for r in rows]
-            except Exception:
-                pass
-            like_pat = f"%{tokens[0]}%"
-            rows = conn.execute(
-                """
-                SELECT id, category, key, value, updated_at
-                FROM memories
-                WHERE key LIKE ? OR value LIKE ?
-                ORDER BY updated_at DESC
-                LIMIT ?
-                """,
-                (like_pat, like_pat, limit),
-            ).fetchall()
-        return [dict(r) for r in rows]
-
     # --- Reminders ---
 
     def add_reminder(self, title: str, due_at: str = "today") -> dict[str, Any]:
@@ -422,42 +386,6 @@ class MemoryStore:
                 rows = conn.execute(
                     "SELECT id, title, due_at, status, created_at FROM reminders ORDER BY id DESC"
                 ).fetchall()
-        return [dict(r) for r in rows]
-
-    def search_memories(self, query: str, limit: int = 12) -> list[dict[str, Any]]:
-        """BM25 hybrid keyword search over long-term memories with LIKE fallback."""
-        tokens = [t for t in re.findall(r"[a-zA-Z0-9_]+", query or "") if len(t) >= 2]
-        if not tokens:
-            return self.list_memories()[:limit]
-        fts_expr = " OR ".join(f'"{t}"' for t in tokens[:8])
-        with self._connect() as conn:
-            try:
-                rows = conn.execute(
-                    """
-                    SELECT m.id, m.category, m.key, m.value, m.updated_at
-                    FROM memories_fts f
-                    JOIN memories m ON m.id = f.rowid
-                    WHERE memories_fts MATCH ?
-                    ORDER BY bm25(memories_fts), m.updated_at DESC
-                    LIMIT ?
-                    """,
-                    (fts_expr, limit),
-                ).fetchall()
-                if rows:
-                    return [dict(r) for r in rows]
-            except Exception:
-                pass
-            like_pat = f"%{tokens[0]}%"
-            rows = conn.execute(
-                """
-                SELECT id, category, key, value, updated_at
-                FROM memories
-                WHERE key LIKE ? OR value LIKE ?
-                ORDER BY updated_at DESC
-                LIMIT ?
-                """,
-                (like_pat, like_pat, limit),
-            ).fetchall()
         return [dict(r) for r in rows]
 
     def complete_reminder(self, reminder_id: int) -> bool:

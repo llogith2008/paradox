@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import json
 import re
 from pathlib import Path
 from typing import Any
@@ -164,10 +163,6 @@ async def build_modern_website(
 ) -> dict[str, Any]:
     """Plan, fetch real photography, and generate a complete responsive HTML/CSS/JS website."""
     photos = await _fetch_web_photos(topic, count=3)
-    photo_tokens = [
-        f"PHOTO_{i + 1}: {ph['caption']}"
-        for i, ph in enumerate(photos)
-    ]
     photo_guide = (
         "EMBED THESE REAL PHOTO PLACEHOLDERS IN <img src=\"...\"> TAGS:\n"
         + "\n".join(f"- Use exact src=\"{{{{PHOTO_{i + 1}}}}}\" for: {ph['caption']}" for i, ph in enumerate(photos))

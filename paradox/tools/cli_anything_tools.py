@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import re
-from typing import Any
 
 from paradox.apps.cli_anything import (
     find_cli_hub,

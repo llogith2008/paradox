@@ -220,6 +220,14 @@ ALLOWED_ENV_KEYS: frozenset[str] = frozenset(
         "APEX_MIND_BASE_URL",
         "APEX_MIND_API_KEY",
         "APEX_MIND_MODEL",
+        "FLASHCUA_BASE_URL",
+        "FLASHCUA_API_KEY",
+        "FLASHCUA_MODEL",
+        "FLASHCUA_TIMEOUT_SEC",
+        "FLASHCUA_JPEG_QUALITY",
+        "GROUNDING_BASE_URL",
+        "GROUNDING_API_KEY",
+        "GROUNDING_MODEL",
         "PARADOX_DEFAULT_PROVIDER",
         "PARADOX_DEFAULT_MODEL",
         "PARADOX_FALLBACK_PROVIDER",
@@ -237,6 +245,8 @@ SECRET_ENV_KEYS: frozenset[str] = frozenset(
         "GEMINI_API_KEY",
         "NVIDIA_API_KEY",
         "APEX_MIND_API_KEY",
+        "FLASHCUA_API_KEY",
+        "GROUNDING_API_KEY",
         "PARADOX_API_TOKEN",
     }
 )

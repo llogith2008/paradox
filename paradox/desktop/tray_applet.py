@@ -957,10 +957,10 @@ class ParadoxMiniDock:
                 sock.settimeout(None)
                 extra = buf.split(b"\r\n\r\n", 1)[1]
 
-                def _recv_exact(n: int) -> bytes:
+                def _recv_exact(n: int, _sock=sock) -> bytes:
                     nonlocal extra
                     while len(extra) < n:
-                        c = sock.recv(4096)
+                        c = _sock.recv(4096)
                         if not c:
                             raise ConnectionError("WS closed")
                         extra += c

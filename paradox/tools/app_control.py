@@ -5,6 +5,7 @@ from __future__ import annotations
 import configparser
 import difflib
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -63,6 +64,14 @@ class DesktopApp:
     comment: str
     keywords: str
     path: Path
+
+
+_APP_ALIASES: dict[str, tuple[str, ...]] = {
+    "files": ("file manager", "nautilus", "thunar", "dolphin", "nemo"),
+    "file manager": ("files", "nautilus", "thunar", "dolphin", "nemo"),
+    "browser": ("chromium", "google chrome", "firefox", "brave"),
+    "terminal": ("terminal emulator", "gnome terminal", "xfce terminal"),
+}
 
 
 class AppDiscovery:
@@ -126,21 +135,34 @@ class AppDiscovery:
             return apps[:25]
 
         usage = usage_counts or {}
+        alias_targets = _APP_ALIASES.get(q, ())
+        word_re = re.compile(rf"\b{re.escape(q)}\b")
         scored: list[tuple[float, DesktopApp]] = []
         for app in apps:
             name_l = app.name.lower()
             id_l = app.desktop_id.lower()
-            haystack = " ".join([name_l, app.generic_name.lower(), app.keywords.lower(), id_l])
+            id_stem = id_l.removesuffix(".desktop")
+            generic_l = app.generic_name.lower()
+            haystack = " ".join([name_l, generic_l, app.keywords.lower(), id_l])
 
             score = 0.0
-            if q == name_l or q == id_l.removesuffix(".desktop"):
+            if q == name_l or q == id_stem:
                 score = 1.0
+            elif alias_targets and any(
+                a == name_l or a == generic_l or a == id_stem or name_l.startswith(a + " ") or a in name_l.split()
+                for a in alias_targets
+            ):
+                score = 0.95
+            elif name_l.startswith(q + " ") or word_re.search(name_l):
+                score = 0.92 if name_l.startswith(q) else 0.88
             elif name_l.startswith(q):
-                score = 0.92
+                score = 0.90
             elif q in name_l:
-                score = 0.85
-            elif q in haystack:
+                score = 0.55
+            elif word_re.search(haystack):
                 score = 0.72
+            elif q in haystack:
+                score = 0.52
             else:
                 ratio = difflib.SequenceMatcher(None, q, name_l).ratio()
                 if ratio >= 0.55:

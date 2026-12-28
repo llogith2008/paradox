@@ -13,6 +13,15 @@
     settings: null,
   };
 
+  function esc(val) {
+    return String(val == null ? "" : val)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
   // DOM references
   const body = document.body;
   const coreStateText = document.getElementById("coreStateText");
@@ -133,12 +142,12 @@
     state.mode = newMode;
     body.setAttribute("data-state", newMode);
     const labels = {
-      idle: "SYSTEM STANDBY",
-      listening: "LISTENING...",
-      thinking: "ANALYZING...",
-      speaking: "SPEAKING",
+      idle: "Ready",
+      listening: "Listening",
+      thinking: "Thinking",
+      speaking: "Speaking",
     };
-    coreStateText.textContent = labels[newMode] || "SYSTEM STANDBY";
+    coreStateText.textContent = labels[newMode] || "Ready";
     indListening.classList.toggle("active", newMode === "listening");
     indThinking.classList.toggle("active", newMode === "thinking");
     indSpeaking.classList.toggle("active", newMode === "speaking");
@@ -167,39 +176,22 @@
   setInterval(updateClock, 1000);
   updateClock();
 
-  // --- VIDEO-1 HOLOGRAPHIC REACTOR CORE CANVAS ---
+  // --- RESTRAINED REACTIVE SIGNAL RING ---
   const canvas = document.getElementById("coreCanvas");
   const ctx = canvas.getContext("2d");
-  let rot1 = 0;
-  let rot2 = 0;
-  let rot3 = 0;
   let pulsePhase = 0;
-  let waterTime = 0;
-  const ripples = [];
-
-  function spawnWaterRipple(strength = 1.0) {
-    if (ripples.length > 8) ripples.shift();
-    ripples.push({ r: 62, alpha: Math.min(0.85, 0.45 * strength), speed: 1.9 + strength * 0.9 });
-  }
-  canvas.addEventListener("click", () => spawnWaterRipple(1.4));
-
-  function getCoreColor() {
-    return { r: 0, g: 212, b: 255 }; // Permanent Electric Blue HUD Core
-  }
-
   let lastRenderMs = 0;
 
   function renderCore(now = 0) {
     if (document.hidden) {
-      setTimeout(() => requestAnimationFrame(renderCore), 300);
+      setTimeout(() => requestAnimationFrame(renderCore), 350);
       return;
     }
-    const targetFps = state.mode === "idle" ? 16 : 36;
+    const targetFps = state.mode === "idle" ? 12 : 30;
     if (lastRenderMs && now - lastRenderMs < 1000 / targetFps) {
       requestAnimationFrame(renderCore);
       return;
     }
-    const dtScale = lastRenderMs ? Math.min(3.5, Math.max(0.5, ((now - lastRenderMs) / 1000) * 60)) : 1;
     lastRenderMs = now || performance.now();
 
     const w = canvas.width;
@@ -208,7 +200,6 @@
     const cy = h / 2;
     ctx.clearRect(0, 0, w, h);
 
-    // Sample audio energy from the active pipeline (TTS or isolated Mic)
     let level = 0;
     const activeAnalyser = state.mode === "speaking" ? ttsAnalyser : state.mode === "listening" ? micAnalyser : null;
     const activeFreq = state.mode === "speaking" ? ttsFreqData : state.mode === "listening" ? micFreqData : null;
@@ -218,216 +209,83 @@
       for (let i = 0; i < activeFreq.length; i++) sum += activeFreq[i];
       level = sum / (activeFreq.length * 255);
     } else if (state.mode === "thinking") {
-      level = 0.18 + 0.1 * Math.sin(pulsePhase * 2.5);
+      level = 0.25 + 0.15 * Math.sin(pulsePhase * 2.2);
     }
-    state.audioLevel += (level - state.audioLevel) * 0.25;
+    state.audioLevel += (level - state.audioLevel) * 0.28;
+    pulsePhase += 0.06;
 
-    const c = getCoreColor();
-    const rgb = `${c.r}, ${c.g}, ${c.b}`;
-    const speedBoost = (state.mode === "thinking" ? 2.8 : state.mode === "speaking" ? 1.8 : 0.7) * dtScale;
+    const accent = getComputedStyle(document.body).getPropertyValue("--accent").trim() || "#3b82f6";
+    const baseR = 26 + state.audioLevel * 10;
 
-    rot1 += 0.008 * speedBoost;
-    rot2 -= 0.011 * speedBoost;
-    rot3 += 0.004 * speedBoost;
-    pulsePhase += 0.05;
-    waterTime += 0.022 * speedBoost;
-
-    if ((state.mode === "speaking" || state.mode === "listening") && state.audioLevel > 0.24 && Math.random() < 0.18) {
-      spawnWaterRipple(0.75 + state.audioLevel);
-    }
-
-    // Expanding liquid ripples
-    for (let i = ripples.length - 1; i >= 0; i--) {
-      const rp = ripples[i];
-      rp.r += rp.speed;
-      rp.alpha *= 0.968;
-      if (rp.alpha < 0.02 || rp.r > 245) {
-        ripples.splice(i, 1);
-        continue;
-      }
-      ctx.strokeStyle = `rgba(${rgb}, ${rp.alpha.toFixed(3)})`;
-      ctx.lineWidth = 1.6;
-      ctx.beginPath();
-      ctx.arc(cx, cy, rp.r, 0, Math.PI * 2);
-      ctx.stroke();
-    }
-
-    // Ambient plasma glow
-    const glowR = 165 + state.audioLevel * 70;
-    const grad = ctx.createRadialGradient(cx, cy, 18, cx, cy, glowR);
-    grad.addColorStop(0, `rgba(${rgb}, ${0.34 + state.audioLevel * 0.35})`);
-    grad.addColorStop(0.55, `rgba(${rgb}, 0.10)`);
-    grad.addColorStop(1, `rgba(${rgb}, 0)`);
-    ctx.fillStyle = grad;
+    ctx.strokeStyle = "rgba(255,255,255,0.10)";
+    ctx.lineWidth = 2;
     ctx.beginPath();
-    ctx.arc(cx, cy, glowR, 0, Math.PI * 2);
-    ctx.fill();
+    ctx.arc(cx, cy, 36, 0, Math.PI * 2);
+    ctx.stroke();
 
-    // Outer degree ticks
-    ctx.save();
-    ctx.translate(cx, cy);
-    ctx.rotate(rot3);
-    for (let i = 0; i < 72; i++) {
-      const ang = (i / 72) * Math.PI * 2;
-      const major = i % 6 === 0;
-      const r1 = 212;
-      const r2 = major ? 226 : 219;
-      ctx.strokeStyle = `rgba(${rgb}, ${major ? 0.75 : 0.3})`;
-      ctx.lineWidth = major ? 2 : 1;
+    if (state.mode === "thinking") {
+      ctx.strokeStyle = accent;
+      ctx.lineWidth = 3;
       ctx.beginPath();
-      ctx.moveTo(Math.cos(ang) * r1, Math.sin(ang) * r1);
-      ctx.lineTo(Math.cos(ang) * r2, Math.sin(ang) * r2);
+      ctx.arc(cx, cy, 36, pulsePhase * 1.6, pulsePhase * 1.6 + Math.PI * 0.75);
       ctx.stroke();
-    }
-    ctx.restore();
-
-    // Audio-reactive radial spectrum bars (360-degree symmetrical voice mapping)
-    const bars = 64;
-    const half = bars / 2;
-    const activeBins = activeFreq ? Math.min(22, activeFreq.length) : 22;
-    for (let i = 0; i < bars; i++) {
-      const ang = (i / bars) * Math.PI * 2 - Math.PI / 2;
-      const mirror = i < half ? i : bars - 1 - i;
-      const binIdx = Math.min(activeBins - 1, Math.floor((mirror / half) * activeBins));
-      const bin = activeFreq ? activeFreq[binIdx] / 255 : 0;
-      const mag = (state.mode === "speaking" || state.mode === "listening")
-        ? 4 + bin * 28 + state.audioLevel * 14 + Math.sin(pulsePhase * 1.6 + i * 0.4) * 2.5
-        : 4 + Math.sin(pulsePhase + i * 0.35) * 3;
-      const rIn = 152;
-      const rOut = rIn + Math.max(2, Math.min(36, mag));
-      ctx.strokeStyle = `rgba(${rgb}, ${0.45 + Math.min(0.55, mag / 36)})`;
-      ctx.lineWidth = 2.5;
+    } else if (state.mode === "listening" || state.mode === "speaking") {
+      ctx.strokeStyle = accent;
+      ctx.lineWidth = 3;
       ctx.beginPath();
-      ctx.moveTo(cx + Math.cos(ang) * rIn, cy + Math.sin(ang) * rIn);
-      ctx.lineTo(cx + Math.cos(ang) * rOut, cy + Math.sin(ang) * rOut);
+      ctx.arc(cx, cy, baseR, 0, Math.PI * 2);
       ctx.stroke();
     }
 
-    // Segmented counter-rotating HUD arcs
-    const arcs = [
-      { r: 190, angle: rot1, spans: [[0, 1.3], [2.1, 3.6], [4.3, 5.7]], width: 3, alpha: 0.75 },
-      { r: 140, angle: rot2, spans: [[0.4, 2.0], [2.7, 4.1], [4.8, 5.9]], width: 4, alpha: 0.9 },
-      { r: 112, angle: rot1 * 1.4, spans: [[0, 2.4], [3.2, 5.5]], width: 2.5, alpha: 0.65 },
-    ];
-
-    for (const arc of arcs) {
-      ctx.save();
-      ctx.translate(cx, cy);
-      ctx.rotate(arc.angle);
-      // Cheap two-pass glow instead of GPU-heavy ctx.shadowBlur
-      ctx.strokeStyle = `rgba(${rgb}, ${(arc.alpha * 0.22).toFixed(2)})`;
-      ctx.lineWidth = arc.width + 4;
-      for (const [s, e] of arc.spans) {
-        ctx.beginPath();
-        ctx.arc(0, 0, arc.r, s, e);
-        ctx.stroke();
-      }
-      ctx.strokeStyle = `rgba(${rgb}, ${arc.alpha})`;
-      ctx.lineWidth = arc.width;
-      for (const [s, e] of arc.spans) {
-        ctx.beginPath();
-        ctx.arc(0, 0, arc.r, s, e);
-        ctx.stroke();
-      }
-      ctx.restore();
-    }
-
-    // Layered 60fps Liquid Water-Flow Core + 3D Fibonacci Droplets
-    const baseLiquidR = 76 + state.audioLevel * 16;
-    const layers = [
-      { r: baseLiquidR + 10, freq: 4, amp: 5.5 + state.audioLevel * 12, phase: waterTime, alpha: 0.20 },
-      { r: baseLiquidR + 3, freq: 5, amp: 4.5 + state.audioLevel * 10, phase: -waterTime * 1.35, alpha: 0.34 },
-      { r: baseLiquidR - 4, freq: 3, amp: 3.5 + state.audioLevel * 8, phase: waterTime * 1.7, alpha: 0.55 },
-    ];
-    for (let li = 0; li < layers.length; li++) {
-      const ly = layers[li];
-      ctx.beginPath();
-      const segs = 72;
-      for (let s = 0; s <= segs; s++) {
-        const ang = (s / segs) * Math.PI * 2;
-        const wave = Math.sin(ang * ly.freq + ly.phase) * ly.amp + Math.cos(ang * (ly.freq - 1) - ly.phase * 0.8) * (ly.amp * 0.55);
-        const rr = ly.r + wave;
-        const px = cx + Math.cos(ang) * rr;
-        const py = cy + Math.sin(ang) * rr;
-        if (s === 0) ctx.moveTo(px, py);
-        else ctx.lineTo(px, py);
-      }
-      ctx.closePath();
-      const liqGrad = ctx.createRadialGradient(cx - ly.r * 0.28, cy - ly.r * 0.28, 6, cx, cy, ly.r * 1.25);
-      liqGrad.addColorStop(0, `rgba(215, 248, 255, ${(ly.alpha * 0.72).toFixed(2)})`);
-      liqGrad.addColorStop(0.5, `rgba(${rgb}, ${(ly.alpha * 0.55).toFixed(2)})`);
-      liqGrad.addColorStop(1, `rgba(0, 65, 130, ${(ly.alpha * 0.35).toFixed(2)})`);
-      ctx.fillStyle = liqGrad;
-      ctx.fill();
-      ctx.strokeStyle = `rgba(${rgb}, ${Math.min(0.95, ly.alpha + 0.35).toFixed(2)})`;
-      ctx.lineWidth = li === 2 ? 2 : 1.2;
-      ctx.stroke();
-    }
-
-    // Specular liquid-glass droplet highlight
-    const specGrad = ctx.createRadialGradient(cx - 24, cy - 26, 2, cx - 24, cy - 26, 26);
-    specGrad.addColorStop(0, "rgba(255, 255, 255, 0.42)");
-    specGrad.addColorStop(1, "rgba(255, 255, 255, 0)");
-    ctx.fillStyle = specGrad;
+    ctx.fillStyle = state.mode === "idle" ? "rgba(139,152,169,0.55)" : accent;
     ctx.beginPath();
-    ctx.arc(cx - 24, cy - 26, 26, 0, Math.PI * 2);
+    ctx.arc(cx, cy, 8 + state.audioLevel * 6, 0, Math.PI * 2);
     ctx.fill();
-
-    const sphereR = 52 + state.audioLevel * 16;
-    const nPts = 160;
-    const goldenAngle = Math.PI * (3 - Math.sqrt(5));
-    const cosY = Math.cos(rot1 * 1.15);
-    const sinY = Math.sin(rot1 * 1.15);
-    const cosX = Math.cos(rot3 * 0.85);
-    const sinX = Math.sin(rot3 * 0.85);
-    for (let i = 0; i < nPts; i++) {
-      const py = 1 - (i / (nPts - 1)) * 2;
-      const rad = Math.sqrt(Math.max(0, 1 - py * py));
-      const theta = goldenAngle * i;
-      const px = Math.cos(theta) * rad;
-      const pz = Math.sin(theta) * rad;
-      const rx = px * cosY - pz * sinY;
-      const rz1 = px * sinY + pz * cosY;
-      const ry = py * cosX - rz1 * sinX;
-      const rz = py * sinX + rz1 * cosX;
-      const depth = (rz + 1.25) / 2.25;
-      const sx = cx + rx * sphereR;
-      const sy = cy + ry * sphereR;
-      ctx.fillStyle = `rgba(${rgb}, ${(0.18 + depth * 0.78).toFixed(2)})`;
-      ctx.beginPath();
-      ctx.arc(sx, sy, 1.0 + depth * (1.4 + state.audioLevel * 1.8), 0, Math.PI * 2);
-      ctx.fill();
-    }
 
     requestAnimationFrame(renderCore);
   }
   requestAnimationFrame(renderCore);
 
+  function renderDeltaStats(stats) {
+    if (!stats) return;
+    const fEl = document.getElementById("deltaFramesVal");
+    const rEl = document.getElementById("deltaRoiVal");
+    const sEl = document.getElementById("deltaSavedVal");
+    const bEl = document.getElementById("deltaSkipBadge");
+    const skipPct = Math.round((stats.skip_rate || 0) * 100);
+    const savePct = Math.round((stats.byte_savings_rate || 0) * 100);
+    if (fEl) fEl.textContent = String(stats.frames_seen || 0);
+    if (rEl) rEl.textContent = String(stats.frames_roi || 0);
+    if (sEl) sEl.textContent = `${savePct}%`;
+    if (bEl) bEl.textContent = `${skipPct}% skipped`;
+  }
+
   // --- TELEMETRY & WEBSOCKET ---
   function renderTelemetry(tel) {
     if (!tel) return;
-    document.getElementById("hostLabel").textContent = `${tel.hostname.toUpperCase()} · ${tel.os.toUpperCase()}`;
+    document.getElementById("hostLabel").textContent = `${tel.hostname} · ${tel.os}`;
     document.getElementById("valCpu").textContent = `${tel.cpu_percent}%`;
     document.getElementById("barCpu").style.width = `${Math.min(100, tel.cpu_percent)}%`;
 
     document.getElementById("valRam").textContent = `${tel.ram_used_gb} / ${tel.ram_total_gb} GB`;
     document.getElementById("barRam").style.width = `${Math.min(100, tel.ram_percent)}%`;
 
-    document.getElementById("valDisk").textContent = `${tel.disk_free_gb} GB FREE`;
+    document.getElementById("valDisk").textContent = `${tel.disk_free_gb} GB free`;
     document.getElementById("barDisk").style.width = `${Math.min(100, tel.disk_percent)}%`;
 
     const battMetric = document.getElementById("batteryMetric");
     if (tel.battery) {
       battMetric.classList.remove("hidden");
-      const tag = tel.battery.plugged ? "AC" : "BAT";
+      const tag = tel.battery.plugged ? "AC" : "Battery";
       document.getElementById("valBatt").textContent = `${tel.battery.percent}% (${tag})`;
       document.getElementById("barBatt").style.width = `${Math.min(100, tel.battery.percent)}%`;
     } else {
       battMetric.classList.add("hidden");
     }
 
+    netPill.classList.toggle("online", Boolean(tel.online));
     netPill.classList.toggle("offline", !tel.online);
-    netText.textContent = tel.online ? "ONLINE" : "OFFLINE";
+    netText.textContent = tel.online ? "Online" : "Offline";
   }
 
   let ws = null;
@@ -444,25 +302,37 @@
         haltSpeakingAndListening(false);
       } else if (msg.event === "task_update") {
         renderTask(msg.data);
+      } else if (msg.event === "screen_delta" && msg.data && msg.data.stream_stats) {
+        renderDeltaStats(msg.data.stream_stats);
+      } else if (msg.event === "orchestrator_event") {
+        const ev = msg.data || {};
+        const sumEl = document.getElementById("agentLiveSummary");
+        if (sumEl && ev.type) {
+          sumEl.textContent = `${ev.type.replace(/_/g, " ")} (${ev.run_id || ""})`;
+        }
+        const mAgents = document.getElementById("modalAgents");
+        if (mAgents && !mAgents.classList.contains("hidden") && typeof loadAgentRuns === "function") {
+          loadAgentRuns();
+        }
       } else if (msg.event === "screen_indicator") {
         document.getElementById("indScreen").classList.toggle("active", Boolean(msg.data.active));
       } else if (msg.event === "camera_indicator") {
         document.getElementById("indCamera").classList.toggle("active", Boolean(msg.data.active));
       } else if (msg.event === "reminder_due") {
         const title = msg.data && msg.data.title ? msg.data.title : "Reminder due";
-        liveCaptionText.textContent = `REMINDER // ${title}`;
+        liveCaptionText.textContent = `Reminder: ${title}`;
         if (state.voiceReply && !state.isSpeaking && !state.isThinking) {
           speakText(`Reminder: ${title}`, "english");
         }
       } else if (msg.event === "routine_alert") {
         const rt = msg.data || {};
-        liveCaptionText.textContent = `ROUTINE // ${rt.name || "Scheduled"}: ${rt.task_prompt || ""}`;
+        liveCaptionText.textContent = `Routine ${rt.name || ""}: ${rt.task_prompt || ""}`;
         if (state.voiceReply && rt.task_prompt && !state.isSpeaking && !state.isThinking) {
           speakText(`Scheduled routine ${rt.name || ""}: ${rt.task_prompt}`, "english");
         }
       } else if (msg.event === "system_alert") {
         const sa = msg.data || {};
-        liveCaptionText.textContent = `${(sa.title || "ALERT").toUpperCase()} // ${sa.message || ""}`;
+        liveCaptionText.textContent = `${sa.title || "Alert"}: ${sa.message || ""}`;
         if (state.voiceReply && sa.message && !state.isSpeaking && !state.isThinking) {
           speakText(sa.message, "english");
         }
@@ -547,7 +417,7 @@
   document.getElementById("btnTaskReject").addEventListener("click", () => resolvePendingConfirmation(false));
 
   async function loadToolsAndReminders() {
-    const [toolsRes, remRes, winRes, macroRes, auditRes, rtRes, cliRes] = await Promise.all([
+    const [toolsRes, remRes, winRes, macroRes, auditRes, rtRes, cliRes, readyRes, evalRes] = await Promise.all([
       fetch("/api/tools").then((r) => r.json()),
       fetch("/api/reminders").then((r) => r.json()),
       fetch("/api/apps/windows").then((r) => r.json()).catch(() => ({ windows: [], media_players: [] })),
@@ -555,7 +425,26 @@
       fetch("/api/audit?limit=15").then((r) => r.json()).catch(() => ({ entries: [] })),
       fetch("/api/routines").then((r) => r.json()).catch(() => ({ routines: [] })),
       fetch("/api/cli-hub/status").then((r) => r.json()).catch(() => ({ hub_ready: false, installed: [] })),
+      fetch("/api/system/readiness").then((r) => r.json()).catch(() => ({ items: [] })),
+      fetch("/api/evals/latest").then((r) => r.json()).catch(() => ({ ok: false })),
     ]);
+
+    const readyList = document.getElementById("readinessList");
+    if (readyList) {
+      readyList.innerHTML = "";
+      (readyRes.items || []).forEach((item) => {
+        const row = document.createElement("div");
+        row.className = "memory-card";
+        row.innerHTML = `<div><div class="model-title">${esc(item.label)} <span class="badge">${item.ready ? "Ready" : "Pending"}</span></div><div class="model-desc">${esc(item.detail)}</div></div>`;
+        readyList.appendChild(row);
+      });
+    }
+    const evalBox = document.getElementById("evalSummaryBox");
+    if (evalBox && evalRes && evalRes.ok && evalRes.report) {
+      const rp = evalRes.report;
+      evalBox.classList.remove("hidden");
+      evalBox.textContent = `Eval pass rate: ${Math.round((rp.overall_score || 0) * 100)}% (${rp.passed}/${rp.total}) · Frame-delta skip: ${Math.round(((rp.benchmarks || {}).frame_delta_skip_rate || 0) * 100)}% · Context compression: ${Math.round(((rp.benchmarks || {}).context_savings_rate || 0) * 100)}% · DAG speedup: ${((rp.benchmarks || {}).dag_parallel_speedup || 1).toFixed(2)}x`;
+    }
 
     const wList = document.getElementById("liveWindowsList");
     if (wList) {
@@ -570,10 +459,10 @@
           row.className = "memory-card";
           row.innerHTML = `
             <div>
-              <div class="model-title">${p.player} <span class="badge">MEDIA · ${(p.status || "").toUpperCase()}</span></div>
-              <div class="model-desc">${p.title || "MPRIS2 media player"}</div>
+              <div class="model-title">${esc(p.player)} <span class="badge">Media · ${esc(p.status || "")}</span></div>
+              <div class="model-desc">${esc(p.title || "MPRIS2 media player")}</div>
             </div>
-            <button class="hud-btn btn-media-toggle">PLAY/PAUSE</button>
+            <button class="hud-btn btn-media-toggle">Play/Pause</button>
           `;
           row.querySelector(".btn-media-toggle").addEventListener("click", async () => {
             await fetch("/api/media/control", {
@@ -590,10 +479,10 @@
           row.className = "memory-card";
           row.innerHTML = `
             <div>
-              <div class="model-title">${w.app || "App"} ${w.active ? '<span class="badge">ACTIVE</span>' : ""}</div>
-              <div class="model-desc">${(w.title || "").slice(0, 75)}</div>
+              <div class="model-title">${esc(w.app || "App")} ${w.active ? '<span class="badge">Active</span>' : ""}</div>
+              <div class="model-desc">${esc((w.title || "").slice(0, 75))}</div>
             </div>
-            <button class="hud-btn btn-inspect-win">INSPECT UI</button>
+            <button class="hud-btn btn-inspect-win">Inspect UI</button>
           `;
           row.querySelector(".btn-inspect-win").addEventListener("click", () => {
             closeModal("modalTools");
@@ -609,19 +498,19 @@
       mList.innerHTML = "";
       const macros = macroRes.macros || [];
       if (!macros.length) {
-        mList.innerHTML = '<p class="muted">No saved macros yet. Ask PARADOX to save a reusable workflow!</p>';
+        mList.innerHTML = '<p class="muted">No saved macros yet.</p>';
       } else {
         macros.forEach((m) => {
           const row = document.createElement("div");
           row.className = "memory-card";
           row.innerHTML = `
             <div>
-              <div class="model-title">${m.name} <span class="badge">${(m.steps || []).length} STEPS</span></div>
-              <div class="model-desc">${m.description || "Saved workflow macro"}</div>
+              <div class="model-title">${esc(m.name)} <span class="badge">${(m.steps || []).length} steps</span></div>
+              <div class="model-desc">${esc(m.description || "Saved workflow macro")}</div>
             </div>
             <div class="model-actions">
-              <button class="hud-btn btn-run-macro">RUN</button>
-              <button class="hud-btn hud-btn-danger btn-del-macro">DELETE</button>
+              <button class="hud-btn btn-run-macro">Run</button>
+              <button class="hud-btn hud-btn-danger btn-del-macro">Delete</button>
             </div>
           `;
           row.querySelector(".btn-run-macro").addEventListener("click", async () => {
@@ -637,7 +526,7 @@
       }
     }
 
-    document.getElementById("toolsCountBadge").textContent = `${toolsRes.tools.length} TOOLS`;
+    document.getElementById("toolsCountBadge").textContent = `${toolsRes.tools.length} tools`;
     const tList = document.getElementById("toolsCatalogList");
     tList.innerHTML = "";
     toolsRes.tools.forEach((t) => {
@@ -645,8 +534,8 @@
       card.className = "model-card";
       card.innerHTML = `
         <div>
-          <div class="model-title">${t.name} <span class="badge">${t.category.toUpperCase()}</span>${t.requires_confirmation ? ' <span class="badge">CONFIRM</span>' : ""}</div>
-          <div class="model-desc">${t.description}</div>
+          <div class="model-title">${esc(t.name)} <span class="badge">${esc(t.category)}</span>${t.requires_confirmation ? ' <span class="badge">Confirm</span>' : ""}</div>
+          <div class="model-desc">${esc(t.description)}</div>
         </div>
       `;
       tList.appendChild(card);
@@ -662,10 +551,10 @@
         row.className = "memory-card";
         row.innerHTML = `
           <div>
-            <div class="model-title">${r.title} <span class="badge">${r.status.toUpperCase()}</span></div>
-            <div class="model-desc">Due: ${r.due_at}</div>
+            <div class="model-title">${esc(r.title)} <span class="badge">${esc(r.status)}</span></div>
+            <div class="model-desc">Due: ${esc(r.due_at)}</div>
           </div>
-          <button class="hud-btn hud-btn-danger btn-del-rem">DELETE</button>
+          <button class="hud-btn hud-btn-danger btn-del-rem">Delete</button>
         `;
         row.querySelector(".btn-del-rem").addEventListener("click", async () => {
           await fetch(`/api/reminders/${r.id}`, { method: "DELETE" });
@@ -687,8 +576,8 @@
           row.className = "memory-card";
           row.innerHTML = `
             <div>
-              <div class="model-title">${e.tool_name} <span class="badge">${e.ok ? "OK" : "FAILED"}</span></div>
-              <div class="model-desc">${(e.summary || "").slice(0, 120)}</div>
+              <div class="model-title">${esc(e.tool_name)} <span class="badge">${e.ok ? "OK" : "Failed"}</span></div>
+              <div class="model-desc">${esc((e.summary || "").slice(0, 120))}</div>
             </div>
           `;
           aList.appendChild(row);
@@ -708,10 +597,10 @@
           row.className = "memory-card";
           row.innerHTML = `
             <div>
-              <div class="model-title">${rt.name} <span class="badge">${rt.time_hhmm} · ${(rt.days || "daily").toUpperCase()}</span></div>
-              <div class="model-desc">${rt.task_prompt}</div>
+              <div class="model-title">${esc(rt.name)} <span class="badge">${esc(rt.time_hhmm)} · ${esc(rt.days || "daily")}</span></div>
+              <div class="model-desc">${esc(rt.task_prompt)}</div>
             </div>
-            <button class="hud-btn hud-btn-danger btn-del-rt">DELETE</button>
+            <button class="hud-btn hud-btn-danger btn-del-rt">Delete</button>
           `;
           row.querySelector(".btn-del-rt").addEventListener("click", async () => {
             await fetch(`/api/routines/${encodeURIComponent(rt.name)}`, { method: "DELETE" });
@@ -725,21 +614,21 @@
     const cliBadge = document.getElementById("cliHubBadge");
     const cliList = document.getElementById("cliHubList");
     if (cliBadge) {
-      cliBadge.textContent = cliRes.hub_ready ? "HUB READY" : "MISSING";
+      cliBadge.textContent = cliRes.hub_ready ? "Ready" : "Missing";
     }
     if (cliList) {
       cliList.innerHTML = "";
       const inst = cliRes.installed || [];
       if (!inst.length) {
-        cliList.innerHTML = '<p class="muted">cli-hub ready. Ask PARADOX to search or install wrappers (e.g. "Search CLI-Anything for blender or gimp").</p>';
+        cliList.innerHTML = '<p class="muted">cli-hub ready. Ask Paradox to search or install wrappers.</p>';
       } else {
         inst.forEach((item) => {
           const row = document.createElement("div");
           row.className = "memory-card";
           row.innerHTML = `
             <div>
-              <div class="model-title">${item.entry_point} <span class="badge">INSTALLED</span></div>
-              <div class="model-desc">${item.path}</div>
+              <div class="model-title">${esc(item.entry_point)} <span class="badge">Installed</span></div>
+              <div class="model-desc">${esc(item.path)}</div>
             </div>
           `;
           cliList.appendChild(row);
@@ -770,11 +659,12 @@
     off.height = h;
     off.getContext("2d").drawImage(screenVideo, 0, 0, w, h);
     const dataUrl = off.toDataURL("image/png");
-    await fetch("/api/vision/screen-frame", {
+    const resp = await fetch("/api/vision/frame-delta", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ image_base64: dataUrl }),
-    }).catch(() => {});
+    }).then((r) => r.json()).catch(() => null);
+    if (resp && resp.stream_stats) renderDeltaStats(resp.stream_stats);
   }
 
   async function startScreenShare() {
@@ -793,7 +683,7 @@
       await screenVideo.play();
 
       btnScreenShare.classList.add("active");
-      btnScreenShare.querySelector("span").textContent = "SCREEN ON";
+      btnScreenShare.textContent = "Screen on";
       indScreen.classList.add("active");
 
       await pushScreenFrame();
@@ -815,7 +705,7 @@
     }
     screenVideo = null;
     btnScreenShare.classList.remove("active");
-    btnScreenShare.querySelector("span").textContent = "SHARE SCREEN";
+    btnScreenShare.textContent = "Share screen";
     indScreen.classList.remove("active");
     fetch("/api/vision/screen-share/stop", { method: "POST" }).catch(() => {});
   }
@@ -2655,12 +2545,12 @@
       card.className = `model-card ${m.is_primary ? "active" : ""}`;
       card.innerHTML = `
         <div>
-          <div class="model-title">${m.label} <span class="badge">${m.provider.toUpperCase()} · ${m.role.toUpperCase()}</span></div>
-          <div class="model-desc">${m.description}</div>
+          <div class="model-title">${esc(m.label)} <span class="badge">${esc(m.provider)} · ${esc(m.role)}</span></div>
+          <div class="model-desc">${esc(m.description)}</div>
         </div>
         <div class="model-actions">
-          <button class="hud-btn btn-set-primary" ${!m.configured ? "disabled" : ""}>${m.is_primary ? "ACTIVE" : "SET PRIMARY"}</button>
-          <button class="hud-btn btn-set-fallback" ${!m.configured ? "disabled" : ""}>${m.is_fallback ? "FALLBACK" : "SET FALLBACK"}</button>
+          <button class="hud-btn btn-set-primary" ${!m.configured ? "disabled" : ""}>${m.is_primary ? "Active" : "Set primary"}</button>
+          <button class="hud-btn btn-set-fallback" ${!m.configured ? "disabled" : ""}>${m.is_fallback ? "Fallback" : "Set fallback"}</button>
         </div>
       `;
       card.querySelector(".btn-set-primary").addEventListener("click", async () => {
@@ -2782,12 +2672,12 @@
       row.className = "memory-card";
       row.innerHTML = `
         <div>
-          <div class="model-title">${m.key} <span class="badge">${m.category.toUpperCase()}</span></div>
-          <div class="model-desc">${m.value}</div>
+          <div class="model-title">${esc(m.key)} <span class="badge">${esc(m.category)}</span></div>
+          <div class="model-desc">${esc(m.value)}</div>
         </div>
         <div class="model-actions">
-          <button class="hud-btn btn-edit-mem">EDIT</button>
-          <button class="hud-btn hud-btn-danger btn-del-mem">DELETE</button>
+          <button class="hud-btn btn-edit-mem">Edit</button>
+          <button class="hud-btn hud-btn-danger btn-del-mem">Delete</button>
         </div>
       `;
       row.querySelector(".btn-edit-mem").addEventListener("click", async () => {
@@ -2920,7 +2810,7 @@
     waContactsList.innerHTML = "";
     const contacts = data.contacts || [];
     if (!contacts.length) {
-      waContactsList.innerHTML = `<p class="muted">${data.bridge_error || "No contacts found."}</p>`;
+      waContactsList.innerHTML = `<p class="muted">${esc(data.bridge_error || "No contacts found.")}</p>`;
       return;
     }
     contacts.forEach((c) => {
@@ -2928,10 +2818,10 @@
       row.className = "memory-card";
       row.innerHTML = `
         <div>
-          <div class="model-title">${c.name}</div>
-          <div class="model-desc">${c.preview || "WhatsApp chat"}</div>
+          <div class="model-title">${esc(c.name)}</div>
+          <div class="model-desc">${esc(c.preview || "WhatsApp chat")}</div>
         </div>
-        <button class="hud-btn">MESSAGE</button>
+        <button class="hud-btn">Message</button>
       `;
       row.querySelector("button").addEventListener("click", () => {
         closeModal("modalWhatsApp");
@@ -3052,6 +2942,143 @@
       : `Verification failed: ${data.error || "Unknown error"}`;
   });
 
+  // --- MULTI-AGENT ORCHESTRATOR MODAL ---
+  async function loadAgentRuns() {
+    const list = document.getElementById("agentRunsList");
+    const sumEl = document.getElementById("agentLiveSummary");
+    if (!list) return;
+    const data = await fetch("/api/orchestrator/runs?limit=12").then((r) => r.json()).catch(() => ({ runs: [] }));
+    const runs = data.runs || [];
+    if (sumEl) {
+      const active = runs.filter((r) => r.status === "running").length;
+      sumEl.textContent = runs.length ? `${runs.length} recent run(s) · ${active} active` : "No active orchestration runs.";
+    }
+    list.innerHTML = "";
+    if (!runs.length) {
+      list.innerHTML = '<p class="muted small">Launch a DAG run above or ask Paradox to run a parallel workflow.</p>';
+      return;
+    }
+    runs.forEach((run) => {
+      const card = document.createElement("div");
+      card.className = "dag-card";
+      const workerHtml = Object.values(run.workers || {}).map((w) => {
+        const st = esc(w.status || (w.ok ? "done" : "failed"));
+        const tools = (w.tools_used || []).length;
+        return `<span class="dag-worker ${st}">${esc(w.role || w.id)} · ${st} (${tools} tools)</span>`;
+      }).join("");
+      card.innerHTML = `
+        <div class="dag-head">
+          <strong>${esc(run.goal)}</strong>
+          <span class="badge">${esc(run.status)} · ${esc(run.elapsed_ms || 0)} ms</span>
+        </div>
+        <div class="dag-waves">${workerHtml}</div>
+        ${run.synthesis ? `<div class="model-desc">${esc(run.synthesis.slice(0, 260))}</div>` : ""}
+        ${run.verifier_notes ? `<div class="model-desc"><strong>Verifier:</strong> ${esc(run.verifier_notes.slice(0, 200))}</div>` : ""}
+        <div class="btn-group">
+          ${run.status === "running" ? `<button class="hud-btn btn-steer">Steer</button><button class="hud-btn hud-btn-danger btn-cancel-run">Cancel</button>` : ""}
+        </div>
+      `;
+      const btnSteer = card.querySelector(".btn-steer");
+      if (btnSteer) {
+        btnSteer.addEventListener("click", async () => {
+          const note = prompt("Send live steering note to active run:");
+          if (note && note.trim()) {
+            await fetch(`/api/orchestrator/runs/${encodeURIComponent(run.run_id)}/steer`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ directive: note.trim() }),
+            });
+            showToast("Steering directive sent");
+          }
+        });
+      }
+      const btnCancel = card.querySelector(".btn-cancel-run");
+      if (btnCancel) {
+        btnCancel.addEventListener("click", async () => {
+          await fetch(`/api/orchestrator/runs/${encodeURIComponent(run.run_id)}/cancel`, { method: "POST" });
+          loadAgentRuns();
+        });
+      }
+      list.appendChild(card);
+    });
+  }
+
+  const btnOpenAgents = document.getElementById("btnOpenAgents");
+  if (btnOpenAgents) {
+    btnOpenAgents.addEventListener("click", () => {
+      openModal("modalAgents");
+      loadAgentRuns();
+    });
+  }
+  const btnRefreshAgents = document.getElementById("btnRefreshAgents");
+  if (btnRefreshAgents) btnRefreshAgents.addEventListener("click", () => loadAgentRuns());
+
+  const agentLaunchForm = document.getElementById("agentLaunchForm");
+  if (agentLaunchForm) {
+    agentLaunchForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const goal = (document.getElementById("agentGoalInput").value || "").trim();
+      if (!goal) return;
+      const verify = Boolean(document.getElementById("agentVerifyToggle").checked);
+      const btn = document.getElementById("btnLaunchAgentRun");
+      btn.disabled = true;
+      btn.textContent = "Running...";
+      try {
+        await fetch("/api/orchestrator/run", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            goal,
+            synthesize: true,
+            verify,
+            workers: [
+              { id: "analyze", role: "Systems Analyst", task: `Analyze the task carefully and list concrete findings: ${goal}` },
+              { id: "risk", role: "Security & Edge Cases", task: `Identify risks, edge cases, and verification checks for: ${goal}` },
+              { id: "plan", role: "Execution Planner", task: "Combine upstream findings into a concise prioritized action plan.", depends_on: ["analyze", "risk"] },
+            ],
+          }),
+        });
+        document.getElementById("agentGoalInput").value = "";
+        await loadAgentRuns();
+      } catch (err) {
+        showError(err.message);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Run 2-agent DAG";
+      }
+    });
+  }
+
+  const btnRunEvals = document.getElementById("btnRunEvals");
+  if (btnRunEvals) {
+    btnRunEvals.addEventListener("click", async () => {
+      btnRunEvals.disabled = true;
+      btnRunEvals.textContent = "Running...";
+      try {
+        const res = await fetch("/api/evals/run", { method: "POST" }).then((r) => r.json());
+        if (res.ok && res.report) {
+          const box = document.getElementById("evalSummaryBox");
+          if (box) {
+            box.classList.remove("hidden");
+            const rp = res.report;
+            box.textContent = `Eval pass rate: ${Math.round((rp.overall_score || 0) * 100)}% (${rp.passed}/${rp.total}) · Frame-delta skip: ${Math.round(((rp.benchmarks || {}).frame_delta_skip_rate || 0) * 100)}% · Context compression: ${Math.round(((rp.benchmarks || {}).context_savings_rate || 0) * 100)}% · DAG speedup: ${((rp.benchmarks || {}).dag_parallel_speedup || 1).toFixed(2)}x`;
+          }
+          showToast("Eval suite completed");
+        }
+      } catch (err) {
+        showError("Eval run failed: " + err.message);
+      } finally {
+        btnRunEvals.disabled = false;
+        btnRunEvals.textContent = "Run evals";
+      }
+    });
+  }
+
   // Boot
-  Promise.all([loadSettings(), loadHistory(), fetch("/api/telemetry").then((r) => r.json()).then(renderTelemetry)]);
+  Promise.all([
+    loadSettings(),
+    loadHistory(),
+    fetch("/api/telemetry").then((r) => r.json()).then(renderTelemetry),
+    fetch("/api/vision/stream-stats").then((r) => r.json()).then((d) => renderDeltaStats(d.stats)).catch(() => {}),
+  ]);
 })();

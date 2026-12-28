@@ -1,0 +1,158 @@
+"""Fast deterministic pre-execution safety probe (Skydive Activation-Probe analogue).
+
+Evaluates tool name and arguments synchronously (<1 ms) right before execution
+to block catastrophic operations and confirmation-gate high-impact actions.
+"""
+
+from __future__ import annotations
+
+import re
+import threading
+import time
+from dataclasses import dataclass
+from typing import Any
+
+# Hard-block catastrophic / destructive / supply-chain payloads
+_BLOCK_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("destructive_root_rm", re.compile(r"\brm\s+-[a-zA-Z]*r[a-zA-Z]*f?\s+/(?:\s|$|\*)", re.IGNORECASE)),
+    ("fork_bomb", re.compile(r":\s*\(\s*\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:")),
+    ("pipe_remote_exec", re.compile(r"\b(?:curl|wget)\b[^|\n]{0,200}\|\s*(?:sh|bash|zsh|python3?)\b", re.IGNORECASE)),
+    ("disk_wipe", re.compile(r"\b(?:mkfs(?:\.[a-z0-9]+)?|dd\s+if=.*of=/dev/)\b", re.IGNORECASE)),
+    ("system_dir_write", re.compile(r"(?:>\s*|tee\s+)/(?:etc|usr|boot|sbin|bin|lib)/", re.IGNORECASE)),
+)
+
+# Require explicit user confirmation on high-impact operations
+_CONFIRM_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("privilege_escalation", re.compile(r"\bsudo\b", re.IGNORECASE)),
+    ("force_push", re.compile(r"\bgit\s+push\b[^\n]*--force\b", re.IGNORECASE)),
+    ("sql_drop_truncate", re.compile(r"\b(?:DROP\s+TABLE|DROP\s+DATABASE|TRUNCATE\s+TABLE)\b", re.IGNORECASE)),
+    ("power_state", re.compile(r"\b(?:shutdown|reboot|poweroff|halt)\b", re.IGNORECASE)),
+    ("kill_all", re.compile(r"\bkill\s+-9\s+-1\b|\bpkill\s+-9\b", re.IGNORECASE)),
+    ("package_purge", re.compile(r"\bapt(?:-get)?\s+(?:purge|remove)\b", re.IGNORECASE)),
+)
+
+_INSPECTED_TOOLS = frozenset(
+    {
+        "CODE_EXEC",
+        "RUN_COMMAND",
+        "CLI_APP_RUN",
+        "DEV_SERVER",
+        "TYPE_TEXT",
+        "APP_TYPE_INTO",
+        "SCREEN_TYPE_ANSWER",
+    }
+)
+
+
+@dataclass(frozen=True)
+class ProbeVerdict:
+    """Decision returned by SafetyProbe.evaluate()."""
+
+    action: str  # "allow" | "confirm" | "block"
+    risk_tier: str  # "low" | "medium" | "high" | "critical"
+    reason: str
+    rule: str
+    latency_us: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "action": self.action,
+            "risk_tier": self.risk_tier,
+            "reason": self.reason,
+            "rule": self.rule,
+            "latency_us": self.latency_us,
+        }
+
+
+def _extract_payload_text(args: dict[str, Any]) -> str:
+    chunks: list[str] = []
+    for k in ("code", "command", "args", "cmd", "text"):
+        val = args.get(k)
+        if isinstance(val, str) and val.strip():
+            chunks.append(val)
+    return "\n".join(chunks)
+
+
+class SafetyProbe:
+    """Thread-safe synchronous pre-execution safety classifier with live telemetry."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._evaluated = 0
+        self._allowed = 0
+        self._confirm_gated = 0
+        self._blocked = 0
+        self._total_us = 0
+
+    def evaluate(
+        self,
+        tool_name: str,
+        args: dict[str, Any] | None = None,
+        *,
+        confirmed: bool = False,
+    ) -> ProbeVerdict:
+        t0 = time.perf_counter_ns()
+        name_u = (tool_name or "").upper()
+        clean_args = args or {}
+
+        verdict: ProbeVerdict | None = None
+        if name_u in _INSPECTED_TOOLS:
+            payload = _extract_payload_text(clean_args)
+            if payload:
+                for rule, rx in _BLOCK_PATTERNS:
+                    if rx.search(payload):
+                        verdict = ProbeVerdict(
+                            action="block",
+                            risk_tier="critical",
+                            reason=f"Blocked by safety probe ({rule}): potentially destructive or unsafe command.",
+                            rule=rule,
+                            latency_us=max(1, (time.perf_counter_ns() - t0) // 1000),
+                        )
+                        break
+                # Do not block plain typing of educational text unless it's actually executable
+                if verdict is None and not confirmed and name_u not in {"TYPE_TEXT", "APP_TYPE_INTO", "SCREEN_TYPE_ANSWER"}:
+                    for rule, rx in _CONFIRM_PATTERNS:
+                        if rx.search(payload):
+                            verdict = ProbeVerdict(
+                                action="confirm",
+                                risk_tier="high",
+                                reason=f"High-impact command flagged by safety probe ({rule}); user confirmation required.",
+                                rule=rule,
+                                latency_us=max(1, (time.perf_counter_ns() - t0) // 1000),
+                            )
+                            break
+
+        if verdict is None:
+            verdict = ProbeVerdict(
+                action="allow",
+                risk_tier="low",
+                reason="Safe",
+                rule="none",
+                latency_us=max(1, (time.perf_counter_ns() - t0) // 1000),
+            )
+
+        with self._lock:
+            self._evaluated += 1
+            self._total_us += verdict.latency_us
+            if verdict.action == "block":
+                self._blocked += 1
+            elif verdict.action == "confirm":
+                self._confirm_gated += 1
+            else:
+                self._allowed += 1
+
+        return verdict
+
+    def stats(self) -> dict[str, Any]:
+        with self._lock:
+            avg_us = (self._total_us / self._evaluated) if self._evaluated else 0.0
+            return {
+                "evaluated": self._evaluated,
+                "allowed": self._allowed,
+                "confirm_gated": self._confirm_gated,
+                "blocked": self._blocked,
+                "avg_latency_us": round(avg_us, 1),
+            }
+
+
+DEFAULT_SAFETY_PROBE = SafetyProbe()

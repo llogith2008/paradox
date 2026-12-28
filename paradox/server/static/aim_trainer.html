@@ -1,0 +1,178 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PARADOX Closed-Loop Aim Trainer</title>
+  <style>
+    :root {
+      --bg: #0d1117;
+      --surface: #141922;
+      --border: rgba(255, 255, 255, 0.1);
+      --text: #edf2f7;
+      --muted: #8b98a9;
+      --accent: #3b82f6;
+      --target: #22c55e;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: Inter, system-ui, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      padding: 20px;
+    }
+    header {
+      width: 100%;
+      max-width: 960px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 16px;
+    }
+    h1 { font-size: 18px; margin: 0; font-weight: 600; }
+    .meta { color: var(--muted); font-size: 13px; font-family: "JetBrains Mono", monospace; }
+    #arena {
+      position: relative;
+      width: 100%;
+      max-width: 960px;
+      height: 520px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      overflow: hidden;
+      cursor: crosshair;
+      user-select: none;
+    }
+    #target {
+      position: absolute;
+      width: 54px;
+      height: 54px;
+      border-radius: 50%;
+      background: radial-gradient(circle at center, #fff 0 18%, var(--target) 19% 65%, #166534 66% 100%);
+      border: 2px solid #bbf7d0;
+      transform: translate(-50%, -50%);
+      cursor: pointer;
+      display: none;
+    }
+    .controls {
+      width: 100%;
+      max-width: 960px;
+      display: flex;
+      gap: 12px;
+      align-items: center;
+      margin-top: 14px;
+    }
+    button {
+      background: var(--accent);
+      color: #fff;
+      border: 0;
+      border-radius: 8px;
+      padding: 10px 18px;
+      font-size: 14px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    #stats {
+      margin-left: auto;
+      font-family: "JetBrains Mono", monospace;
+      font-size: 13px;
+      color: var(--muted);
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>PARADOX Closed-Loop Aim Trainer</h1>
+    <div class="meta">10 targets · ms/target reaction benchmark</div>
+  </header>
+  <div id="arena">
+    <div id="target" aria-label="Target"></div>
+  </div>
+  <div class="controls">
+    <button id="startBtn">Start benchmark</button>
+    <div id="stats">Ready</div>
+  </div>
+  <script>
+    const TOTAL = 10;
+    const arena = document.getElementById("arena");
+    const target = document.getElementById("target");
+    const startBtn = document.getElementById("startBtn");
+    const stats = document.getElementById("stats");
+
+    let running = false;
+    let remaining = 0;
+    let misses = 0;
+    let spawnTs = 0;
+    let times = [];
+
+    function spawn() {
+      const rect = arena.getBoundingClientRect();
+      const pad = 48;
+      const x = pad + Math.random() * Math.max(10, rect.width - pad * 2);
+      const y = pad + Math.random() * Math.max(10, rect.height - pad * 2);
+      target.style.left = `${x}px`;
+      target.style.top = `${y}px`;
+      target.style.display = "block";
+      spawnTs = performance.now();
+    }
+
+    async function finish() {
+      running = false;
+      target.style.display = "none";
+      const sorted = [...times].sort((a, b) => a - b);
+      const mean = times.reduce((s, v) => s + v, 0) / times.length;
+      const median = sorted[Math.floor(sorted.length / 2)];
+      const payload = {
+        targets: times.length,
+        misses,
+        mean_ms: Math.round(mean * 10) / 10,
+        median_ms: Math.round(median * 10) / 10,
+        min_ms: Math.round(sorted[0] * 10) / 10,
+        max_ms: Math.round(sorted[sorted.length - 1] * 10) / 10,
+        samples_ms: times.map((v) => Math.round(v * 10) / 10),
+      };
+      stats.textContent = `Done · mean ${payload.mean_ms}ms · median ${payload.median_ms}ms · misses ${misses}`;
+      try {
+        await fetch("/api/evals/aim-trainer", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+      } catch (_err) {
+        // Leave local readout visible even if offline
+      }
+    }
+
+    startBtn.addEventListener("click", () => {
+      running = true;
+      remaining = TOTAL;
+      misses = 0;
+      times = [];
+      stats.textContent = `Remaining: ${remaining}`;
+      spawn();
+    });
+
+    target.addEventListener("click", (e) => {
+      e.stopPropagation();
+      if (!running) return;
+      times.push(performance.now() - spawnTs);
+      remaining -= 1;
+      if (remaining <= 0) {
+        finish();
+      } else {
+        stats.textContent = `Remaining: ${remaining} · last ${Math.round(times[times.length - 1])}ms`;
+        spawn();
+      }
+    });
+
+    arena.addEventListener("click", () => {
+      if (running) misses += 1;
+    });
+  </script>
+</body>
+</html>

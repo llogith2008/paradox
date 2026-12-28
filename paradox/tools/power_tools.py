@@ -661,7 +661,6 @@ def register_power_tools(registry: ToolRegistry, store: Any = None) -> None:
         return ToolResult(ok=True, tool="TEMP_CLEANUP", summary=f"Cleaned {len(candidates)} temporary file(s) ({total_kb} KB).", data={"deleted": len(candidates), "kb": total_kb})
 
     async def calc_convert(expression: str = "", value: float | None = None, from_unit: str = "", to_unit: str = "") -> ToolResult:
-        import math
         import operator
 
         if expression.strip():

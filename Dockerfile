@@ -34,6 +34,7 @@ COPY --from=builder /install /usr/local
 WORKDIR /app
 COPY --chown=paradox:paradox pyproject.toml ./
 COPY --chown=paradox:paradox paradox ./paradox
+COPY --chown=paradox:paradox evals ./evals
 
 RUN mkdir -p /home/paradox/.paradox /home/paradox/Documents /home/paradox/Downloads /home/paradox/.local/bin /home/paradox/.local/share/applications \
     && chown -R paradox:paradox /home/paradox/.paradox /home/paradox/Documents /home/paradox/Downloads /home/paradox/.local

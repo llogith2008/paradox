@@ -19,6 +19,7 @@ from paradox.ai.personality import (
 )
 from paradox.ai.router import ModelRouter
 from paradox.config import ParadoxSettings
+from paradox.memory.folding import ContextFolder
 from paradox.memory.store import MemoryStore, SensitiveDataError
 from paradox.planner.engine import (
     EventCallback,
@@ -159,27 +160,14 @@ class ConversationManager:
         self.web_state = web_state
         self.short_term = ShortTermContext()
         self._compaction_cache: dict[tuple[int, int], str] = {}
+        self._folder = ContextFolder(keep_recent_turns=8, max_total_chars=5500)
 
     def _compact_history(self, recent: list[dict[str, Any]], *, keep_tail: int = 8, max_chars: int = 5500) -> tuple[list[ChatMessage], str]:
-        """Automatically compact older conversation turns when history grows long."""
-        total_chars = sum(len(str(m.get("content") or "")) for m in recent)
-        if len(recent) <= keep_tail + 2 and total_chars <= max_chars:
-            return [ChatMessage(role=m["role"], content=m["content"]) for m in recent], ""
-
-        older = recent[:-keep_tail]
-        tail = recent[-keep_tail:]
-        cache_key = (len(older), int(older[-1].get("id") or 0))
-        summary = self._compaction_cache.get(cache_key)
-        if not summary:
-            lines: list[str] = []
-            for m in older[-24:]:
-                role = str(m.get("role") or "user").upper()
-                txt = " ".join(str(m.get("content") or "").split())[:160]
-                if txt:
-                    lines.append(f"- {role}: {txt}")
-            summary = "\n".join(lines)[:2200]
-            self._compaction_cache[cache_key] = summary
-        return [ChatMessage(role=m["role"], content=m["content"]) for m in tail], summary
+        """Automatically fold older turns via Skydive-Neo-style distant observation folding."""
+        self._folder.keep_recent_turns = keep_tail
+        self._folder.max_total_chars = max_chars
+        folded = self._folder.fold(recent)
+        return folded.messages, folded.folded_summary
 
     def _maybe_capture_memory(self, user_text: str) -> tuple[bool, str | None]:
         """Capture explicit 'remember ...' statements into long-term memory."""
@@ -647,6 +635,10 @@ class ConversationManager:
             if is_plan_mode is None:
                 if not joined_so_far:
                     continue
+                if joined_so_far[0] == "«":
+                    is_plan_mode = True
+                    plan_fence_started = True
+                    continue
                 if joined_so_far[0] in ("`", "{", "<"):
                     if len(joined_so_far) >= 14 or "\n" in joined_so_far:
                         is_plan_mode = joined_so_far.startswith(
@@ -669,7 +661,8 @@ class ConversationManager:
                 json_idx = combined.find('{"mode"')
                 tc_idx = combined.find("<tool_call>")
                 tool_idx = combined.find('{"tool"')
-                cut_idx = min([i for i in (fence_idx, json_idx, tc_idx, tool_idx) if i >= 0], default=-1)
+                ril_idx = combined.find("«")
+                cut_idx = min([i for i in (fence_idx, json_idx, tc_idx, tool_idx, ril_idx) if i >= 0], default=-1)
                 if cut_idx >= 0:
                     plan_fence_started = True
                     is_plan_mode = True
@@ -714,7 +707,7 @@ class ConversationManager:
         if is_plan_mode is None and full_text:
             low_ft = full_text.lower()
             is_plan_mode = (
-                full_text.startswith(("```paradox-plan", "```json", '{"mode"', '{"tool"', '{"steps"', "<tool_call>"))
+                full_text.startswith(("```paradox-plan", "```json", '{"mode"', '{"tool"', '{"steps"', "<tool_call>", "«"))
                 or "```paradox-plan" in low_ft
                 or "<tool_call>" in low_ft
             )
@@ -800,7 +793,7 @@ class ConversationManager:
                         system_prompt=system_prompt,
                         messages=[ChatMessage(role="user", content=follow_prompt)],
                         temperature=0.25,
-                        reasoning_mode=use_reasoning,
+                        reasoning_mode=use_smart,
                     )
                     next_plan = parse_plan_from_response(follow_resp.text)
                     if next_plan is not None:

@@ -203,6 +203,34 @@ class ToolRegistry:
                 error=f"Missing required parameters: {', '.join(missing)}",
             )
 
+        # Pre-execution deterministic safety probe (Skydive Activation-Probe analogue)
+        from paradox.tools.safety_probe import DEFAULT_SAFETY_PROBE
+
+        probe = DEFAULT_SAFETY_PROBE.evaluate(spec.name, clean_args, confirmed=confirmed)
+        if probe.action == "block":
+            res = ToolResult(
+                ok=False,
+                tool=spec.name,
+                summary=probe.reason,
+                error=f"safety_probe:{probe.rule}",
+                data={"safety_probe": probe.to_dict()},
+            )
+            if self._on_executed is not None:
+                try:
+                    self._on_executed(spec, clean_args, res)
+                except Exception:
+                    pass
+            return res
+        if probe.action == "confirm" and not confirmed:
+            return ToolResult(
+                ok=False,
+                tool=spec.name,
+                summary=probe.reason,
+                requires_confirmation=True,
+                confirmation_prompt=f"{probe.reason} Approve running {spec.name}?",
+                data={"safety_probe": probe.to_dict()},
+            )
+
         # Only pass arguments accepted by handler (plus _confirmed if handler accepts it)
         sig = inspect.signature(spec.handler)
         has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())

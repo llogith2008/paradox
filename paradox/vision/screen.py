@@ -20,6 +20,7 @@ from PIL import Image
 
 from paradox.ai.router import ModelRouter
 from paradox.config import SCREENSHOTS_DIR
+from paradox.vision.frame_delta import FrameDeltaStream
 
 _PORTAL_SCREENSHOT_SCRIPT = r"""
 import json, sys
@@ -87,16 +88,24 @@ class ScreenCaptureManager:
         self.output_dir = Path(output_dir)
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self._hud_frame: tuple[bytes, int, int, float] | None = None
+        self.delta_stream = FrameDeltaStream()
 
     def update_hud_frame(self, png_bytes: bytes) -> dict[str, Any]:
-        """Store the latest PNG/JPEG frame streamed from the HUD screen-share."""
+        """Store the latest PNG/JPEG frame streamed from the HUD screen-share and compute delta."""
         img = Image.open(io.BytesIO(png_bytes)).convert("RGB")
         buf = io.BytesIO()
         img.save(buf, format="PNG")
         clean_bytes = buf.getvalue()
         w, h = img.size
+        delta = self.delta_stream.ingest(clean_bytes)
         self._hud_frame = (clean_bytes, w, h, time.time())
-        return {"width": w, "height": h, "bytes": len(clean_bytes)}
+        return {
+            "width": w,
+            "height": h,
+            "bytes": len(clean_bytes),
+            "delta": delta.to_dict(),
+            "stream_stats": self.delta_stream.stats(),
+        }
 
     def has_fresh_hud_frame(self, max_age_sec: float = 10.0) -> bool:
         if self._hud_frame is None:

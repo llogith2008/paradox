@@ -8,6 +8,8 @@ import hmac
 import json
 import logging
 import os
+import subprocess
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -52,7 +54,19 @@ from paradox.mcp.client import MCP_CONFIG_PATH
 from paradox.desktop import get_lan_companion_info, launch_circle_overlay, launch_tray_dock
 from paradox.memory.context import ConversationManager
 from paradox.memory.store import MemoryStore, SensitiveDataError
+from paradox.ai.flashcua_adapter import FlashCUAWorker
+from paradox.orchestrator import MultiAgentOrchestrator
 from paradox.planner.engine import TaskPlanner
+from paradox.runtime import DuplexRuntime
+from paradox.server.routers import (
+    build_duplex_router,
+    build_evals_router,
+    build_flashcua_router,
+    build_orchestrator_router,
+    build_vision_stream_router,
+)
+from paradox.vision.grounding import HybridGrounder
+from paradox.vision.specialist_grounder import SpecialistGrounder
 from paradox.system.reminders import pop_due_reminders
 from paradox.system.routines import check_emergency_watch_sync, check_system_alerts, pop_due_routines, run_cognitive_heartbeat_sync
 from paradox.system.telemetry import collect_telemetry, format_telemetry_summary, get_cached_telemetry, is_online
@@ -232,7 +246,11 @@ def create_app(
         on_camera_state=_on_camera_state,
         web_state=web_state,
         wa_bridge=wa_bridge,
+        on_agent_event=hub.broadcast,
     )
+    orchestrator = MultiAgentOrchestrator(registry=registry, router=router)
+    from paradox.tools.agent_tools import register_agent_tools
+    register_agent_tools(registry, router=router, orchestrator=orchestrator, on_event=hub.broadcast)
     planner = TaskPlanner(registry=registry, router=router)
     convo = ConversationManager(
         store=store,
@@ -244,6 +262,51 @@ def create_app(
     tts = TTSEngine()
     voice_state = VoiceStateManager()
     mcp_mgr = MCPClientManager(config_path=mcp_config_path)
+
+    async def _atspi_ground_lookup(app_name: str, target: str) -> dict[str, Any] | None:
+        from paradox.apps import inspect_app_ui
+
+        res = await inspect_app_ui(app_query=app_name, max_nodes=60)
+        if not res.get("ok"):
+            return None
+        q_low = (target or "").strip().lower()
+        for el in res.get("elements") or []:
+            nm = str(el.get("name") or "").strip()
+            if nm and (q_low == nm.lower() or q_low in nm.lower()):
+                bbox = el.get("bbox")
+                if isinstance(bbox, (list, tuple)) and len(bbox) == 4:
+                    l, t, r, b = (int(v) for v in bbox)
+                    return {"found": True, "x": (l + r) // 2, "y": (t + b) // 2, "bbox": [l, t, r, b], "label": nm}
+        return None
+
+    flashcua_worker = FlashCUAWorker()
+    specialist_grounder = SpecialistGrounder()
+
+    async def _vlm_ground_lookup(target: str, image_bytes: bytes) -> dict[str, Any] | None:
+        if specialist_grounder.is_configured():
+            sp_hit = await specialist_grounder.locate(target, image_bytes)
+            if sp_hit and sp_hit.get("found"):
+                return sp_hit
+        from paradox.vision.screen import VisionScreenAnalyzer
+
+        analyzer = VisionScreenAnalyzer(capture=screen_mgr, router=router)
+        ident = await analyzer.identify_ui_target(target)
+        if ident.get("found"):
+            return {"found": True, "x": int(ident["x"]), "y": int(ident["y"]), "label": target}
+        return None
+
+    grounder = HybridGrounder(atspi_lookup=_atspi_ground_lookup, vlm_lookup=_vlm_ground_lookup)
+    duplex = DuplexRuntime(delta_stream=screen_mgr.delta_stream, on_event=hub.broadcast)
+
+    async def _on_duplex_interrupt(_reason: str) -> None:
+        tts.stop_offline()
+        voice_state.set_state("idle")
+        for run_id, run in list(getattr(orchestrator, "_runs", {}).items()):
+            if getattr(run, "status", "") == "running":
+                orchestrator.cancel(run_id)
+        await hub.broadcast("state", {"state": "idle"})
+
+    duplex.register_interrupt_hook(_on_duplex_interrupt)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -355,12 +418,18 @@ def create_app(
                 telemetry_task.cancel()
             if reminder_task is not None:
                 reminder_task.cancel()
+            await duplex.stop()
+            await flashcua_worker.aclose()
             await mcp_mgr.close_all()
             input_ctrl.close()
             await wa_bridge.close()
             await router.aclose()
 
-    app = FastAPI(title="PARADOX Linux Assistant", version="0.8.0", lifespan=lifespan)
+    app = FastAPI(title="PARADOX Linux Assistant", version="2.0.0", lifespan=lifespan)
+    app.include_router(build_orchestrator_router(orchestrator, hub))
+    app.include_router(build_vision_stream_router(screen_mgr, hub))
+    app.include_router(build_evals_router(router, env_path, calendar_ics_path))
+    app.include_router(build_flashcua_router(flashcua_worker, specialist_grounder, screen_mgr))
 
     def _is_authorized_request(headers: Any, query_params: Any, cookies: Any, client_host: str | None) -> tuple[bool, bool]:
         """Return (ok, set_cookie_from_query)."""
@@ -382,6 +451,8 @@ def create_app(
         if c_tok and hmac.compare_digest(c_tok, token):
             return True, False
         return False, False
+
+    app.include_router(build_duplex_router(duplex, screen_mgr, grounder, hub, is_authorized_fn=_is_authorized_request))
 
     @app.middleware("http")
     async def auth_middleware(request: Request, call_next):
@@ -412,6 +483,11 @@ def create_app(
         "camera_mgr": camera_mgr,
         "web_state": web_state,
         "wa_bridge": wa_bridge,
+        "orchestrator": orchestrator,
+        "duplex": duplex,
+        "grounder": grounder,
+        "flashcua_worker": flashcua_worker,
+        "specialist_grounder": specialist_grounder,
     }
 
     if STATIC_DIR.exists():
@@ -421,6 +497,13 @@ def create_app(
     async def index() -> FileResponse:
         return FileResponse(
             STATIC_DIR / "index.html",
+            headers={"Cache-Control": "no-store, must-revalidate"},
+        )
+
+    @app.get("/aim-trainer", include_in_schema=False)
+    async def aim_trainer_page() -> FileResponse:
+        return FileResponse(
+            STATIC_DIR / "aim_trainer.html",
             headers={"Cache-Control": "no-store, must-revalidate"},
         )
 
@@ -800,7 +883,7 @@ def create_app(
         from reportlab.graphics.barcode.qr import QrCodeWidget
         from reportlab.graphics.shapes import Drawing
 
-        info = get_lan_companion_info(8765)
+        info = get_lan_companion_info(int(os.environ.get("PARADOX_PORT", "8765")))
         url = info["lan_url"]
         qr = QrCodeWidget(url)
         b = qr.getBounds()
@@ -990,19 +1073,19 @@ def create_app(
 
     @app.post("/api/dock/show")
     async def show_dock_endpoint() -> dict[str, Any]:
-        launch_res = await asyncio.to_thread(launch_tray_dock, 8765)
+        launch_res = await asyncio.to_thread(launch_tray_dock, int(os.environ.get("PARADOX_PORT", "8765")))
         await hub.broadcast("dock_visibility", {"visible": True})
         return {"ok": True, "visible": True, "launch": launch_res}
 
     @app.post("/api/tray/launch")
     async def launch_tray_endpoint() -> dict[str, Any]:
-        res = await asyncio.to_thread(launch_tray_dock, 8765)
+        res = await asyncio.to_thread(launch_tray_dock, int(os.environ.get("PARADOX_PORT", "8765")))
         await hub.broadcast("dock_visibility", {"visible": True})
         return res
 
     @app.post("/api/vision/circle-overlay")
     async def launch_circle_overlay_endpoint() -> dict[str, Any]:
-        return await asyncio.to_thread(launch_circle_overlay, 8765)
+        return await asyncio.to_thread(launch_circle_overlay, int(os.environ.get("PARADOX_PORT", "8765")))
 
     @app.post("/api/vision/circle-search")
     async def circle_search_endpoint(req: CircleSearchRequest) -> dict[str, Any]:
@@ -1046,7 +1129,7 @@ def create_app(
 
     @app.get("/api/system/lan-info")
     async def lan_info_endpoint() -> dict[str, Any]:
-        return await asyncio.to_thread(get_lan_companion_info, 8765)
+        return await asyncio.to_thread(get_lan_companion_info, int(os.environ.get("PARADOX_PORT", "8765")))
 
     @app.get("/api/backup/export")
     async def backup_export_endpoint() -> dict[str, Any]:
