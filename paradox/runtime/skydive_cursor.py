@@ -251,11 +251,13 @@ class SkydiveCursorAgent:
             "«scroll down 3» «wait 300» «open mspaint» «done \"what is now visible\"»\n"
             "Rules:\n"
             f"- {launch_hint}\n"
-            "- Drawing apps: select the tool/shape first, then drag/draw INSIDE the white canvas. "
-            "Press «key esc» to commit a shape before picking the next tool. "
-            "Use one «draw» for multi-segment strokes (e.g. a roof: «draw 400,450 500,330 600,450 400,450»).\n"
+            "- Drawing apps (MS Paint / canvas): FIRST check the exact white canvas rectangle on screen "
+            "(ignore dark gray margins outside the white paper!) and keep EVERY draw/drag coordinate strictly inside "
+            "the white canvas with >=30 margin from each edge. Batch multiple strokes in ONE reply using «draw» "
+            "(e.g. walls + roof together: «draw 380,620 380,450 560,450 560,620 380,620» «draw 370,450 470,340 570,450») "
+            "so a house finishes in 2-4 turns total instead of 12+ turns. Press «key esc» to commit a shape before switching tools.\n"
             "- Batch obvious sequences (click a field then type) in one reply.\n"
-            "- Say «done \"...\"» ONLY when the whole goal is visibly complete."
+            "- Say «done \"...\"» ONLY after visually verifying every requested element is visible inside the canvas."
         )
 
     # ------------------------------------------------------------------ execution helpers

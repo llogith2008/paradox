@@ -24,9 +24,10 @@ pub const HARDCODED_API_URL: &str = "https://8787-agrhu4dmxkbw3xlawnatjc4caq.ins
 const DOUBLE_ESC_WINDOW: Duration = Duration::from_millis(450);
 const WINDOW_RESTORE_SAFETY_TIMEOUT: Duration = Duration::from_secs(4);
 const PTT_HOLD_THRESHOLD: Duration = Duration::from_millis(350);
-const ORB_SIZE: egui::Vec2 = egui::vec2(620.0, 240.0);
-const ORB_COMPACT_SIZE: egui::Vec2 = egui::vec2(620.0, 114.0);
-const ORB_MIN_SIZE: egui::Vec2 = egui::vec2(460.0, 108.0);
+const ORB_CIRCLE_SIZE: egui::Vec2 = egui::vec2(92.0, 92.0);
+const ORB_CHAT_SIZE: egui::Vec2 = egui::vec2(380.0, 300.0);
+const ORB_CHAT_MIN_SIZE: egui::Vec2 = egui::vec2(320.0, 220.0);
+const ORB_CHAT_MAX_SIZE: egui::Vec2 = egui::vec2(440.0, 420.0);
 const DECK_SIZE: egui::Vec2 = egui::vec2(980.0, 680.0);
 const DECK_MIN_SIZE: egui::Vec2 = egui::vec2(720.0, 520.0);
 const DEFAULT_VOICE_LANG: &str = "en-IN";
@@ -193,7 +194,7 @@ impl ParadoxAppState {
             orb_anim: SpringValue::new(0.0, 1.0, 0.26),
 
             orb_mode: false,
-            orb_chat_open: true,
+            orb_chat_open: false,
             chat_busy: false,
             cursor_overlay_enabled: true,
             auto_speak: true,
@@ -254,19 +255,54 @@ impl ParadoxApp {
         }
     }
 
+    fn position_bottom_right(&self, ctx: &egui::Context, size: egui::Vec2) {
+        let mon = ctx
+            .input(|i| i.viewport().monitor_size)
+            .unwrap_or(egui::vec2(1920.0, 1080.0));
+        let x = (mon.x - size.x - 20.0).max(16.0);
+        let y = (mon.y - size.y - 68.0).max(16.0);
+        ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(x, y)));
+    }
+
+    fn set_orb_chat_open(&mut self, ctx: &egui::Context, open: bool) {
+        self.state.orb_chat_open = open;
+        if !self.state.orb_mode {
+            return;
+        }
+        if open {
+            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(ORB_CHAT_MIN_SIZE));
+            ctx.send_viewport_cmd(egui::ViewportCommand::MaxInnerSize(ORB_CHAT_MAX_SIZE));
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(ORB_CHAT_SIZE));
+            self.position_bottom_right(ctx, ORB_CHAT_SIZE);
+        } else {
+            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(ORB_CIRCLE_SIZE));
+            ctx.send_viewport_cmd(egui::ViewportCommand::MaxInnerSize(ORB_CIRCLE_SIZE));
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(ORB_CIRCLE_SIZE));
+            self.position_bottom_right(ctx, ORB_CIRCLE_SIZE);
+        }
+    }
+
     fn set_orb_mode(&mut self, ctx: &egui::Context, enabled: bool) {
         self.state.orb_mode = enabled;
         if enabled {
-            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(ORB_MIN_SIZE));
-            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(ORB_SIZE));
+            self.state.orb_chat_open = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
                 egui::WindowLevel::AlwaysOnTop,
             ));
+            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(ORB_CIRCLE_SIZE));
+            ctx.send_viewport_cmd(egui::ViewportCommand::MaxInnerSize(ORB_CIRCLE_SIZE));
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(ORB_CIRCLE_SIZE));
+            self.position_bottom_right(ctx, ORB_CIRCLE_SIZE);
         } else {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(true));
             ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
                 egui::WindowLevel::Normal,
             ));
             ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(DECK_MIN_SIZE));
+            ctx.send_viewport_cmd(egui::ViewportCommand::MaxInnerSize(egui::vec2(
+                4096.0, 4096.0,
+            )));
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(DECK_SIZE));
         }
     }
@@ -614,6 +650,13 @@ impl ParadoxApp {
                     if !text.trim().is_empty() {
                         self.state.last_caption = text.clone();
                         self.state.push_log(LogLevel::Info, "STEP", text);
+                    }
+                    // Keep the companion visible as the animated bottom-right circle (never blocking
+                    // top-left toolbars or center canvas, and never hidden completely).
+                    if !self.state.orb_mode {
+                        self.set_orb_mode(ctx, true);
+                    } else if self.state.orb_chat_open {
+                        self.set_orb_chat_open(ctx, false);
                     }
                 }
                 UiEvent::AudioStatus(msg) => {
@@ -1388,47 +1431,105 @@ impl ParadoxApp {
     }
 
     fn render_orb(&mut self, ctx: &egui::Context) {
+        let time_s = ctx.input(|i| i.time);
+        ctx.request_repaint_after(Duration::from_millis(16));
+
+        // Mode A: Compact bottom-right Siri / Gemini / GPT animated glowing circle.
+        if !self.state.orb_chat_open {
+            egui::CentralPanel::default()
+                .frame(Frame::new().fill(Color32::TRANSPARENT))
+                .show(ctx, |ui| {
+                    let rect = ui.max_rect();
+                    let resp = ui.allocate_rect(rect, egui::Sense::click_and_drag());
+                    let hovered = resp.hovered();
+
+                    draw_siri_gemini_orb(
+                        ui.painter(),
+                        rect.center(),
+                        33.0,
+                        time_s,
+                        self.state.chat_busy,
+                        self.state.voice_state,
+                        self.state.conn_state,
+                        hovered,
+                    );
+
+                    if resp.drag_started() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                    } else if resp.clicked() {
+                        self.set_orb_chat_open(ctx, true);
+                    } else if resp.secondary_clicked() {
+                        self.set_orb_mode(ctx, false);
+                    }
+
+                    let tip = if self.state.chat_busy {
+                        format!(
+                            "Paradox working: {}\nClick to open mini-chat · Right-click for Deck",
+                            truncate_caption(&self.state.last_caption, 60)
+                        )
+                    } else {
+                        "Paradox · Click for mini-chat · Drag to move · Right-click for Deck"
+                            .to_string()
+                    };
+                    resp.on_hover_text(tip);
+                });
+            return;
+        }
+
+        // Mode B: Compact bottom-right frosted mini-chat popover (max 440x420, never stretches full screen).
         let border_color = match self.state.conn_state {
-            ConnState::Connected => Color32::from_rgba_unmultiplied(0x3B, 0x93, 0xFF, 110),
+            ConnState::Connected => Color32::from_rgba_unmultiplied(0x5B, 0x8C, 0xFF, 130),
             ConnState::Connecting => ACCENT_AMBER.gamma_multiply(0.65),
             ConnState::Disconnected => ACCENT_RED.gamma_multiply(0.65),
         };
         egui::CentralPanel::default()
             .frame(
                 Frame::new()
-                    .fill(Color32::from_rgba_unmultiplied(0x11, 0x15, 0x1D, 242))
+                    .fill(Color32::from_rgba_unmultiplied(0x0E, 0x12, 0x1A, 244))
                     .stroke(Stroke::new(1.0_f32, border_color))
-                    .corner_radius(CornerRadius::same(16))
-                    .inner_margin(Margin::symmetric(14, 9)),
+                    .corner_radius(CornerRadius::same(18))
+                    .inner_margin(Margin::symmetric(12, 10)),
             )
             .show(ctx, |ui| {
-                // Row 1: Calm status halo + Paradox + Live/Paused + Cursor + Auto-mic + Expand
-                ui.horizontal(|ui| {
-                    let dot_color = match self.state.conn_state {
-                        ConnState::Connected => ACCENT_EMERALD,
-                        ConnState::Connecting => ACCENT_AMBER,
-                        ConnState::Disconnected => ACCENT_RED,
-                    };
-                    let (dot_rect, _) =
-                        ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
-                    ui.painter()
-                        .circle_filled(dot_rect.center(), 6.0, dot_color.gamma_multiply(0.24));
-                    ui.painter()
-                        .circle_filled(dot_rect.center(), 3.6, dot_color);
+                // Header row (drag handle + mini animated orb + compact controls)
+                let hdr = ui.horizontal(|ui| {
+                    let (orb_rect, orb_resp) =
+                        ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::click());
+                    draw_siri_gemini_orb(
+                        ui.painter(),
+                        orb_rect.center(),
+                        10.5,
+                        time_s,
+                        self.state.chat_busy,
+                        self.state.voice_state,
+                        self.state.conn_state,
+                        orb_resp.hovered(),
+                    );
+                    if orb_resp.clicked() {
+                        self.set_orb_chat_open(ctx, false);
+                    }
                     ui.label(
                         RichText::new("Paradox")
                             .strong()
                             .size(13.5)
                             .color(TEXT_PRIMARY),
                     );
-                    let live_txt = if self.state.streaming { "Screen Live" } else { "Screen Off" };
+                    let live_txt = if self.state.streaming { "Live" } else { "Off" };
                     let live_btn = egui::Button::new(
                         RichText::new(live_txt)
                             .small()
                             .strong()
-                            .color(if self.state.streaming { ACCENT_EMERALD } else { TEXT_MUTED }),
+                            .color(if self.state.streaming {
+                                ACCENT_EMERALD
+                            } else {
+                                TEXT_MUTED
+                            }),
                     )
-                    .fill(if self.state.streaming { BG_EMERALD_TINT } else { BG_ELEVATED })
+                    .fill(if self.state.streaming {
+                        BG_EMERALD_TINT
+                    } else {
+                        BG_ELEVATED
+                    })
                     .corner_radius(CornerRadius::same(99));
                     if ui.add(live_btn).clicked() {
                         self.state.streaming = !self.state.streaming;
@@ -1436,23 +1537,8 @@ impl ParadoxApp {
                             enabled: self.state.streaming,
                         });
                     }
-                    let cur_btn = egui::Button::new(
-                        RichText::new("Cursor")
-                            .small()
-                            .color(if self.state.cursor_overlay_enabled { ACCENT_CYAN } else { TEXT_MUTED }),
-                    )
-                    .fill(if self.state.cursor_overlay_enabled { BG_CYAN_TINT } else { BG_ELEVATED })
-                    .corner_radius(CornerRadius::same(99));
-                    if ui.add(cur_btn).clicked() {
-                        self.toggle_cursor_overlay();
-                    }
-                    let auto_mic_txt = if self.state.always_on_mic {
-                        "Auto-mic"
-                    } else {
-                        "Mic off"
-                    };
                     let auto_mic_btn = egui::Button::new(
-                        RichText::new(auto_mic_txt)
+                        RichText::new(if self.state.always_on_mic { "Auto" } else { "Mic" })
                             .small()
                             .color(if self.state.always_on_mic {
                                 ACCENT_EMERALD
@@ -1466,165 +1552,180 @@ impl ParadoxApp {
                         BG_ELEVATED
                     })
                     .corner_radius(CornerRadius::same(99));
-                    if ui.add(auto_mic_btn).clicked() {
+                    if ui
+                        .add(auto_mic_btn)
+                        .on_hover_text("Toggle hands-free auto-mic")
+                        .clicked()
+                    {
                         self.toggle_always_on_mic();
                     }
+
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let min_btn = egui::Button::new(RichText::new("●").small().color(ACCENT_CYAN))
+                            .fill(BG_CYAN_TINT)
+                            .corner_radius(CornerRadius::same(99));
+                        if ui
+                            .add(min_btn)
+                            .on_hover_text("Collapse to floating orb")
+                            .clicked()
+                        {
+                            self.set_orb_chat_open(ctx, false);
+                        }
                         if ui.button(RichText::new("Deck").small()).clicked() {
                             self.set_orb_mode(ctx, false);
                         }
-                        let hist_lbl = if self.state.orb_chat_open { "Hide Chat" } else { "Chat" };
-                        if ui.button(RichText::new(hist_lbl).small()).clicked() {
-                            self.state.orb_chat_open = !self.state.orb_chat_open;
-                            let target = if self.state.orb_chat_open {
-                                ORB_SIZE
-                            } else {
-                                ORB_COMPACT_SIZE
-                            };
-                            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(target));
-                        }
                     });
                 });
-
-                if self.state.orb_chat_open {
-                    ui.add_space(6.0);
-                    Frame::new()
-                        .fill(BG_OBSIDIAN)
-                        .stroke(Stroke::new(1.0_f32, BORDER_SLATE))
-                        .corner_radius(CornerRadius::same(10))
-                        .inner_margin(Margin::same(8))
-                        .show(ui, |ui| {
-                            let chat_h = (ui.available_height() - 62.0).clamp(64.0, 260.0);
-                            ScrollArea::vertical()
-                                .max_height(chat_h)
-                                .stick_to_bottom(true)
-                                .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    let mut shown = 0usize;
-                                    for entry in self.state.logs.iter().filter(|e| {
-                                        let t = e.tag.to_ascii_lowercase();
-                                        matches!(t.as_str(), "you" | "voice you" | "chat" | "voice ai" | "err" | "error")
-                                    }) {
-                                        shown += 1;
-                                        let t_low = entry.tag.to_ascii_lowercase();
-                                        let is_user = matches!(t_low.as_str(), "you" | "voice you");
-                                        let is_err = matches!(t_low.as_str(), "err" | "error");
-                                        let tag_color = if is_user {
-                                            ACCENT_CYAN
-                                        } else if is_err {
-                                            ACCENT_RED
-                                        } else {
-                                            ACCENT_EMERALD
-                                        };
-                                        let speaker = if is_user { "You" } else if is_err { "Error" } else { "Paradox" };
-                                        ui.horizontal_wrapped(|ui| {
-                                            ui.label(
-                                                RichText::new(format!("{speaker}:"))
-                                                    .small()
-                                                    .strong()
-                                                    .color(tag_color),
-                                            );
-                                            ui.label(
-                                                RichText::new(&entry.text)
-                                                    .small()
-                                                    .color(TEXT_PRIMARY),
-                                            );
-                                        });
-                                        ui.add_space(3.0);
-                                    }
-                                    if shown == 0 {
-                                        ui.label(
-                                            RichText::new("Type or speak any command — Paradox will glide the cursor & reply here.")
-                                                .small()
-                                                .color(TEXT_MUTED),
-                                        );
-                                    }
-                                    if self.state.chat_busy {
-                                        ui.label(
-                                            RichText::new("Paradox is thinking…")
-                                                .small()
-                                                .italics()
-                                                .color(ACCENT_AMBER),
-                                        );
-                                    }
-                                });
-                        });
+                if hdr.response.interact(egui::Sense::drag()).drag_started() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
                 }
 
                 ui.add_space(6.0);
 
-                // Row 2: Inline fluid chat bar — right-to-left buttons guarantee zero clipping at min width.
-                ui.horizontal(|ui| {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let stop_btn = egui::Button::new(
-                            RichText::new("Stop").strong().color(ACCENT_RED),
-                        )
-                        .fill(BG_RED_TINT)
-                        .stroke(Stroke::new(1.0_f32, ACCENT_RED.gamma_multiply(0.5)))
-                        .corner_radius(CornerRadius::same(8))
-                        .min_size(egui::vec2(54.0, 27.0));
-                        if ui.add(stop_btn).clicked() {
-                            self.state.chat_busy = false;
-                            self.worker.send(UiCommand::SendBargeIn {
-                                reason: "orb_stop_button".into(),
+                // Compact scrollable chat + live cursor step feed
+                Frame::new()
+                    .fill(BG_OBSIDIAN)
+                    .stroke(Stroke::new(1.0_f32, BORDER_SLATE))
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(Margin::same(8))
+                    .show(ui, |ui| {
+                        let chat_h = (ui.available_height() - 56.0).clamp(88.0, 260.0);
+                        ScrollArea::vertical()
+                            .max_height(chat_h)
+                            .stick_to_bottom(true)
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                let mut shown = 0usize;
+                                for entry in self.state.logs.iter().filter(|e| {
+                                    let t = e.tag.to_ascii_lowercase();
+                                    matches!(
+                                        t.as_str(),
+                                        "you" | "voice you" | "chat" | "voice ai" | "step" | "err" | "error"
+                                    )
+                                }) {
+                                    shown += 1;
+                                    let t_low = entry.tag.to_ascii_lowercase();
+                                    let is_user = matches!(t_low.as_str(), "you" | "voice you");
+                                    let is_step = t_low == "step";
+                                    let is_err = matches!(t_low.as_str(), "err" | "error");
+                                    let tag_color = if is_user {
+                                        ACCENT_CYAN
+                                    } else if is_step {
+                                        Color32::from_rgb(0xA7, 0x8B, 0xFA)
+                                    } else if is_err {
+                                        ACCENT_RED
+                                    } else {
+                                        ACCENT_EMERALD
+                                    };
+                                    let speaker = if is_user {
+                                        "You"
+                                    } else if is_step {
+                                        "Step"
+                                    } else if is_err {
+                                        "Error"
+                                    } else {
+                                        "Paradox"
+                                    };
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(
+                                            RichText::new(format!("{speaker}:"))
+                                                .small()
+                                                .strong()
+                                                .color(tag_color),
+                                        );
+                                        ui.label(
+                                            RichText::new(&entry.text)
+                                                .small()
+                                                .color(if is_step { TEXT_MUTED } else { TEXT_PRIMARY }),
+                                        );
+                                    });
+                                    ui.add_space(3.0);
+                                }
+                                if shown == 0 {
+                                    ui.label(
+                                        RichText::new("Ask or command Paradox — collapses to the glowing corner orb while working.")
+                                            .small()
+                                            .color(TEXT_MUTED),
+                                    );
+                                }
+                                if self.state.chat_busy {
+                                    ui.label(
+                                        RichText::new("Paradox is working…")
+                                            .small()
+                                            .italics()
+                                            .color(ACCENT_AMBER),
+                                    );
+                                }
                             });
-                        }
-                        let mic_btn =
-                            voice_mic_button_sized(self.state.voice_state, ui.input(|i| i.time), [82.0, 27.0]);
-                        if ui.add(mic_btn).clicked() {
-                            self.toggle_voice_record();
-                        }
-                        let send_btn = egui::Button::new(
-                            RichText::new(if self.state.chat_busy { "…" } else { "Send" })
-                                .strong()
-                                .color(Color32::WHITE),
-                        )
-                        .fill(ACCENT_CYAN)
-                        .corner_radius(CornerRadius::same(8))
-                        .min_size(egui::vec2(54.0, 27.0));
-                        let send_clicked = ui.add_enabled(!self.state.chat_busy, send_btn).clicked();
-                        let resp = ui.add(
-                            egui::TextEdit::singleline(&mut self.state.prompt_input)
-                                .desired_width(ui.available_width())
-                                .hint_text("Ask or give a command (Enter to send)…"),
-                        );
-                        let focused = resp.has_focus();
-                        if focused != self.state.prompt_focused {
-                            self.state.prompt_focused = focused;
-                            self.worker.send(UiCommand::SetTypingActive(focused));
-                        }
-                        let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                        if (enter || send_clicked)
-                            && !self.state.chat_busy
-                            && !self.state.prompt_input.trim().is_empty()
-                        {
-                            let msg = std::mem::take(&mut self.state.prompt_input);
-                            self.state.chat_busy = true;
-                            self.state.last_caption = msg.clone();
-                            self.state.push_log(LogLevel::Info, "You", msg.clone());
-                            self.worker.send(UiCommand::SendChat { message: msg });
-                            resp.request_focus();
-                        }
                     });
+
+                ui.add_space(6.0);
+
+                // Compact input row with reserved button widths (zero clipping)
+                ui.horizontal(|ui| {
+                    let row_w = ui.available_width();
+                    let spacing = ui.spacing().item_spacing.x;
+                    let stop_w = 42.0_f32;
+                    let mic_w = 46.0_f32;
+                    let send_w = 46.0_f32;
+                    let input_w = (row_w - stop_w - mic_w - send_w - spacing * 3.0).max(90.0);
+
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.state.prompt_input)
+                            .desired_width(input_w)
+                            .hint_text("Message Paradox…"),
+                    );
+                    let focused = resp.has_focus();
+                    if focused != self.state.prompt_focused {
+                        self.state.prompt_focused = focused;
+                        self.worker.send(UiCommand::SetTypingActive(focused));
+                    }
+                    let send_btn = egui::Button::new(
+                        RichText::new(if self.state.chat_busy { "…" } else { "Send" })
+                            .small()
+                            .strong()
+                            .color(Color32::WHITE),
+                    )
+                    .fill(ACCENT_CYAN)
+                    .corner_radius(CornerRadius::same(8))
+                    .min_size(egui::vec2(send_w, 26.0));
+                    let send_clicked = ui.add_enabled(!self.state.chat_busy, send_btn).clicked();
+
+                    let mic_btn = voice_mic_button_sized(
+                        self.state.voice_state,
+                        time_s,
+                        [mic_w, 26.0],
+                    );
+                    if ui.add(mic_btn).clicked() {
+                        self.toggle_voice_record();
+                    }
+
+                    let stop_btn = egui::Button::new(
+                        RichText::new("Stop").small().strong().color(ACCENT_RED),
+                    )
+                    .fill(BG_RED_TINT)
+                    .stroke(Stroke::new(1.0_f32, ACCENT_RED.gamma_multiply(0.5)))
+                    .corner_radius(CornerRadius::same(8))
+                    .min_size(egui::vec2(stop_w, 26.0));
+                    if ui.add(stop_btn).clicked() {
+                        self.state.chat_busy = false;
+                        self.worker.send(UiCommand::SendBargeIn {
+                            reason: "orb_stop_button".into(),
+                        });
+                    }
+
+                    let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                    if (enter || send_clicked)
+                        && !self.state.chat_busy
+                        && !self.state.prompt_input.trim().is_empty()
+                    {
+                        let msg = std::mem::take(&mut self.state.prompt_input);
+                        self.state.chat_busy = true;
+                        self.state.last_caption = msg.clone();
+                        self.state.push_log(LogLevel::Info, "You", msg.clone());
+                        self.worker.send(UiCommand::SendChat { message: msg });
+                    }
                 });
-
-                ui.add_space(4.0);
-
-                // Row 3: Compact live screen & latency telemetry
-                let screen_note = if self.state.streaming {
-                    format!("All screens live ({:.0}% delta saved)", self.state.byte_savings_pct)
-                } else {
-                    "Screen stream paused".to_string()
-                };
-                let tele = match self.state.rtt_ms {
-                    Some(ms) => format!("{ms:.0} ms · {screen_note}"),
-                    None => screen_note,
-                };
-                ui.label(
-                    RichText::new(truncate_caption(&tele, 86))
-                        .small()
-                        .color(TEXT_MUTED),
-                );
             });
     }
 
@@ -1735,6 +1836,14 @@ impl ParadoxApp {
 }
 
 impl eframe::App for ParadoxApp {
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        if self.state.orb_mode {
+            egui::Rgba::TRANSPARENT.to_array()
+        } else {
+            visuals.window_fill().to_normalized_gamma_f32()
+        }
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if !self.state.capture_excluded && self.state.capture_exclusion_attempts < 5 {
             self.state.capture_exclusion_attempts += 1;
@@ -1847,6 +1956,102 @@ fn truncate_caption(text: &str, max_chars: usize) -> String {
 fn short_fp(fp: &str) -> &str {
     let n = fp.len().min(16);
     &fp[..n]
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_siri_gemini_orb(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    radius: f32,
+    time_s: f64,
+    busy: bool,
+    voice: VoiceUiState,
+    conn: ConnState,
+    hovered: bool,
+) {
+    let t = time_s as f32;
+    let active = busy || matches!(voice, VoiceUiState::Recording | VoiceUiState::Transcribing | VoiceUiState::Speaking);
+    let speed = if active { 3.2 } else { 1.05 };
+    let pulse = 1.0 + (t * speed * 1.4).sin() * if active { 0.08 } else { 0.035 };
+    let r = radius * if hovered { 1.06 } else { 1.0 } * pulse;
+
+    // Gemini / Apple Siri / ChatGPT-inspired aurora palette
+    let (c1, c2, c3) = if conn == ConnState::Disconnected {
+        (
+            Color32::from_rgb(0xEF, 0x44, 0x44),
+            Color32::from_rgb(0xF5, 0x9E, 0x0B),
+            Color32::from_rgb(0x99, 0x1B, 0x1B),
+        )
+    } else if voice == VoiceUiState::Recording {
+        (
+            Color32::from_rgb(0x10, 0xB9, 0x81),
+            Color32::from_rgb(0x06, 0xB6, 0xD4),
+            Color32::from_rgb(0x34, 0xD3, 0x99),
+        )
+    } else if busy || voice == VoiceUiState::Transcribing {
+        (
+            Color32::from_rgb(0x4F, 0x8E, 0xFF), // Gemini blue
+            Color32::from_rgb(0xA8, 0x55, 0xF7), // Siri violet
+            Color32::from_rgb(0xEC, 0x48, 0x99), // Siri magenta
+        )
+    } else {
+        (
+            Color32::from_rgb(0x38, 0xBD, 0xF8), // Cyan
+            Color32::from_rgb(0x63, 0x66, 0xF1), // Indigo
+            Color32::from_rgb(0xA8, 0x55, 0xF7), // Violet
+        )
+    };
+
+    // Soft outer breathing aura
+    painter.circle_filled(center, r * 1.32, c1.gamma_multiply(0.10));
+    painter.circle_filled(center, r * 1.15, c2.gamma_multiply(0.18));
+
+    // Dark obsidian glass sphere base
+    painter.circle_filled(center, r, Color32::from_rgba_unmultiplied(0x0B, 0x0F, 0x1A, 245));
+
+    // 3 orbiting fluid plasma blobs inside the sphere (Siri/Gemini fluid energy look)
+    let blobs = [
+        (0.0_f32, 0.34_f32, 0.62_f32, c1),
+        (2.094_f32, 0.36_f32, 0.58_f32, c2),
+        (4.188_f32, 0.32_f32, 0.54_f32, c3),
+    ];
+    for (phase, orbit_frac, blob_frac, col) in blobs {
+        let ang = t * speed + phase;
+        let ox = ang.cos() * r * orbit_frac;
+        let oy = (ang * 1.25).sin() * r * orbit_frac;
+        let pos = egui::pos2(center.x + ox, center.y + oy);
+        painter.circle_filled(pos, r * blob_frac, col.gamma_multiply(0.46));
+    }
+
+    // Bright luminous inner core
+    painter.circle_filled(
+        center,
+        r * 0.42,
+        Color32::from_rgba_unmultiplied(255, 255, 255, if active { 115 } else { 75 }),
+    );
+
+    // Specular glass highlight (top-left)
+    painter.circle_filled(
+        egui::pos2(center.x - r * 0.28, center.y - r * 0.30),
+        r * 0.22,
+        Color32::from_rgba_unmultiplied(255, 255, 255, 95),
+    );
+
+    // Rotating luminous rim ring
+    let segs = 28;
+    let ring_r = r * 0.98;
+    for i in 0..segs {
+        let a0 = t * (speed * 1.1) + (i as f32 / segs as f32) * std::f32::consts::TAU;
+        let a1 = a0 + (std::f32::consts::TAU / segs as f32) * 0.92;
+        let p0 = egui::pos2(center.x + a0.cos() * ring_r, center.y + a0.sin() * ring_r);
+        let p1 = egui::pos2(center.x + a1.cos() * ring_r, center.y + a1.sin() * ring_r);
+        let col = match i % 3 {
+            0 => c1,
+            1 => c2,
+            _ => c3,
+        };
+        painter.line_segment([p0, p1], Stroke::new(if active { 2.4 } else { 1.6 }, col.gamma_multiply(0.85)));
+    }
 }
 
 fn banner(ui: &mut egui::Ui, bg: Color32, fg: Color32, msg: &str) {

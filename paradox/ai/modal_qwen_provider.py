@@ -8,6 +8,7 @@ fast non-thinking mode for System-1 Skydive cursor/action loops.
 from __future__ import annotations
 
 import base64
+import io
 import json
 import os
 import re
@@ -16,8 +17,41 @@ from collections.abc import AsyncIterator
 from typing import Any
 
 import httpx
+from PIL import Image
 
 from paradox.ai.base import AIProvider, ChatMessage, ModelResponse, ProviderError
+
+# Downscale raw 1920x1080 frames to <=960px wide before sending to Qwen-VL.
+# Cuts visual input tokens ~4x (~2800 -> ~700 tokens/frame) while normalized
+# 0..1000 coordinates remain 100% invariant when mapped back to real screen px.
+VLM_MAX_WIDTH = int(os.environ.get("PARADOX_VLM_MAX_WIDTH", "960") or "960")
+VLM_JPEG_QUALITY = int(os.environ.get("PARADOX_VLM_JPEG_QUALITY", "72") or "72")
+
+
+def downscale_image_for_vlm(
+    image_bytes: bytes,
+    *,
+    max_width: int = VLM_MAX_WIDTH,
+    quality: int = VLM_JPEG_QUALITY,
+) -> tuple[bytes, str]:
+    """Resize large desktop screenshots to <=max_width JPEG to cut VLM visual tokens ~4x."""
+    if not image_bytes or max_width <= 0:
+        return image_bytes, "image/jpeg"
+    try:
+        with Image.open(io.BytesIO(image_bytes)) as im:
+            w, h = im.size
+            if w <= 0 or h <= 0:
+                return image_bytes, "image/jpeg"
+            rgb = im.convert("RGB")
+            if w > max_width:
+                new_h = max(1, round(h * (max_width / float(w))))
+                rgb = rgb.resize((max_width, new_h), Image.Resampling.BILINEAR)
+            buf = io.BytesIO()
+            rgb.save(buf, format="JPEG", quality=max(40, min(92, int(quality))), optimize=True)
+            out = buf.getvalue()
+            return (out if out else image_bytes), "image/jpeg"
+    except Exception:
+        return image_bytes, "image/jpeg"
 
 
 class ModalQwenProvider(AIProvider):
@@ -266,7 +300,8 @@ class ModalQwenProvider(AIProvider):
         if not image_bytes:
             raise ProviderError(self.name, "Empty image payload.")
         target_model = (model or self.default_model or "qwen4-35b-a3b").strip()
-        b64 = base64.b64encode(image_bytes).decode("ascii")
+        resized, out_mime = downscale_image_for_vlm(image_bytes)
+        b64 = base64.b64encode(resized).decode("ascii")
         payload: dict[str, Any] = {
             "model": target_model,
             "messages": [
@@ -274,7 +309,7 @@ class ModalQwenProvider(AIProvider):
                     "role": "user",
                     "content": [
                         {"type": "text", "text": prompt},
-                        {"type": "image_url", "image_url": {"url": f"data:{mime_type};base64,{b64}"}},
+                        {"type": "image_url", "image_url": {"url": f"data:{out_mime};base64,{b64}"}},
                     ],
                 }
             ],
@@ -336,8 +371,9 @@ class ModalQwenProvider(AIProvider):
             raise ProviderError(self.name, "Empty image payload.")
 
         target_model = (model or self.default_model or "qwen4-35b-a3b").strip()
-        b64 = base64.b64encode(image_bytes).decode("ascii")
-        data_uri = f"data:{mime_type};base64,{b64}"
+        resized, out_mime = downscale_image_for_vlm(image_bytes)
+        b64 = base64.b64encode(resized).decode("ascii")
+        data_uri = f"data:{out_mime};base64,{b64}"
         payload: dict[str, Any] = {
             "model": target_model,
             "messages": [

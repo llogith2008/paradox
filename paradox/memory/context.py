@@ -250,7 +250,12 @@ class ConversationManager:
             raw_mems = self.store.list_memories()[:20]
         memories = [(m["category"], m["key"], m["value"]) for m in raw_mems]
         freq_apps = [a["app_name"] for a in self.store.get_frequent_apps(limit=8)]
-        tools_catalog = self.planner.registry.prompt_catalog(query=user_text, max_tools=24) if self.planner else ""
+        cursor_first = os.environ.get("PARADOX_CURSOR_FIRST", "").strip() == "1"
+        tools_catalog = (
+            self.planner.registry.prompt_catalog(query=user_text, max_tools=12 if cursor_first else 24)
+            if self.planner
+            else ""
+        )
         recent_search = self.web_state.last_results if self.web_state else ()
         recent_events: list[str] = []
         if hasattr(self.store, "list_audit_entries"):
@@ -300,9 +305,9 @@ class ConversationManager:
         from paradox.knowledge import select_knowledge_playbooks
         from paradox.skills import list_skills_summary, match_relevant_skills
 
-        skills_block = list_skills_summary()
-        matched_skills = match_relevant_skills(user_text, limit=2) if self.planner else ""
-        knowledge_block = f"\n\n{select_knowledge_playbooks(user_text)}" if self.planner else ""
+        skills_block = "" if cursor_first else list_skills_summary()
+        matched_skills = match_relevant_skills(user_text, limit=1 if cursor_first else 2) if self.planner else ""
+        knowledge_block = f"\n\n{select_knowledge_playbooks(user_text)}" if (self.planner and not cursor_first) else ""
         if skills_block and self.planner:
             knowledge_block += f"\n\n{skills_block}"
         if matched_skills and self.planner:

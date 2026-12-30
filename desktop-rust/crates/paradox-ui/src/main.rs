@@ -44,7 +44,8 @@ fn main() {
         viewport: egui::ViewportBuilder::default()
             .with_title("PARADOX — Encrypted Desktop Companion")
             .with_inner_size([980.0, 680.0])
-            .with_min_inner_size([720.0, 520.0]),
+            .with_min_inner_size([720.0, 520.0])
+            .with_transparent(true),
         ..Default::default()
     };
 

@@ -367,4 +367,16 @@ def test_flashcua_ril_streaming_and_device_reuse(tmp_path: Any, monkeypatch: pyt
     with pytest.raises(ValueError, match="already paired"):
         store.pair_device("OTHER-PC", "linux", "x86_64", k2, [])
 
+    # 5. VLM image downscaler shrinks 1920x1080 -> 960x540 (~4x visual token reduction)
+    import io
+    from PIL import Image
+    from paradox.ai.modal_qwen_provider import downscale_image_for_vlm
+
+    buf = io.BytesIO()
+    Image.new("RGB", (1920, 1080), color=(240, 240, 240)).save(buf, format="JPEG", quality=90)
+    small_bytes, out_mime = downscale_image_for_vlm(buf.getvalue(), max_width=960, quality=72)
+    assert out_mime == "image/jpeg"
+    with Image.open(io.BytesIO(small_bytes)) as sim:
+        assert sim.size == (960, 540)
+
 
