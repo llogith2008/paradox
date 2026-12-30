@@ -7,6 +7,7 @@ import base64
 import io
 import json
 import re
+from contextlib import asynccontextmanager
 from typing import Any, Callable
 
 import numpy as np
@@ -86,9 +87,10 @@ def register_vision_tools(
         except Exception:
             return "", ""
 
-    async def _capture_remote_with_hide(reason: str = "screenshot") -> tuple[bool, bytes, int, int, str, str | None]:
+    @asynccontextmanager
+    async def _hide_companion_during(reason: str = "action"):
+        """Keep the desktop companion minimized across before-capture -> action -> settle -> after-capture."""
         sess = node_bridge.get_session() if hasattr(node_bridge, "get_session") else None
-        # Only signal companion window auto-hide for registered desktop nodes (metadata populated via node_register).
         can_hide = bool(sess is not None and sess.metadata and hasattr(node_bridge, "send_window_visibility"))
         hid = False
         if can_hide:
@@ -97,15 +99,19 @@ def register_vision_tools(
             except Exception:
                 hid = False
         if hid:
-            await asyncio.sleep(0.12)
+            await asyncio.sleep(0.15)
         try:
-            return await node_bridge.screenshot_bytes()
+            yield
         finally:
             if can_hide:
                 try:
                     await node_bridge.send_window_visibility(True, reason="done")
                 except Exception:
                     pass
+
+    async def _capture_remote_with_hide(reason: str = "screenshot") -> tuple[bool, bytes, int, int, str, str | None]:
+        async with _hide_companion_during(reason):
+            return await node_bridge.screenshot_bytes()
 
     async def _emit_cursor(x: int, y: int, label: str = "", action: str = "move", duration_ms: int = 900) -> None:
         if node_bridge is not None and hasattr(node_bridge, "send_overlay_cursor"):
@@ -334,22 +340,23 @@ def register_vision_tools(
 
         if _use_laptop():
             btn = (button or "left").strip().lower()
-            if not before_raw:
-                b_ok, b_bytes, _bw, _bh, _bsrc, _berr = await _capture_remote_with_hide("click_before")
-                if b_ok and b_bytes:
-                    before_raw = b_bytes
-            click_label = f"clicking {identified.get('element_label', target) or f'({chosen_x}, {chosen_y})'}"
-            await _emit_cursor(int(chosen_x), int(chosen_y), label=click_label, action="click")
-            res = await node_bridge.call_tool(
-                None,
-                "click",
-                {"x": int(chosen_x), "y": int(chosen_y), "button": btn, "double": btn == "double"},
-            )
-            if not res.get("ok"):
-                err = str(res.get("error") or "Remote click failed.")
-                return ToolResult(ok=False, tool="CLICK_SCREEN", summary=err, error=err, data=res)
-            await asyncio.sleep(0.25)
-            v_ok, v_raw, _vw, _vh, _vsrc, _verr = await _capture_remote_with_hide("click_after")
+            async with _hide_companion_during("click_action"):
+                if not before_raw:
+                    b_ok, b_bytes, _bw, _bh, _bsrc, _berr = await node_bridge.screenshot_bytes()
+                    if b_ok and b_bytes:
+                        before_raw = b_bytes
+                click_label = f"clicking {identified.get('element_label', target) or f'({chosen_x}, {chosen_y})'}"
+                await _emit_cursor(int(chosen_x), int(chosen_y), label=click_label, action="click")
+                res = await node_bridge.call_tool(
+                    None,
+                    "click",
+                    {"x": int(chosen_x), "y": int(chosen_y), "button": btn, "double": btn == "double"},
+                )
+                if not res.get("ok"):
+                    err = str(res.get("error") or "Remote click failed.")
+                    return ToolResult(ok=False, tool="CLICK_SCREEN", summary=err, error=err, data=res)
+                await asyncio.sleep(0.25)
+                v_ok, v_raw, _vw, _vh, _vsrc, _verr = await node_bridge.screenshot_bytes()
             v_fname = ""
             if v_ok and v_raw:
                 _vp, v_fname = await asyncio.to_thread(_save_latest_laptop_shot, v_raw)
@@ -455,18 +462,19 @@ def register_vision_tools(
             blocked = _require_laptop("DRAG_MOUSE")
             if blocked is not None:
                 return blocked
-            b_ok, b_raw, _bw, _bh, _bsrc, _berr = await _capture_remote_with_hide("drag_before")
-            await _emit_cursor(ix1, iy1, label=label or f"dragging to ({ix2}, {iy2})", action="drag")
-            res = await node_bridge.call_tool(
-                None,
-                "drag_mouse",
-                {"x1": ix1, "y1": iy1, "x2": ix2, "y2": iy2, "button": btn, "steps": clamped_steps},
-            )
-            if not res.get("ok"):
-                err = str(res.get("error") or "Remote drag failed.")
-                return ToolResult(ok=False, tool="DRAG_MOUSE", summary=err, error=err, data=res)
-            await asyncio.sleep(0.2)
-            v_ok, v_raw, _vw, _vh, _vsrc, _verr = await _capture_remote_with_hide("drag_after")
+            async with _hide_companion_during("drag_action"):
+                b_ok, b_raw, _bw, _bh, _bsrc, _berr = await node_bridge.screenshot_bytes()
+                await _emit_cursor(ix1, iy1, label=label or f"dragging to ({ix2}, {iy2})", action="drag")
+                res = await node_bridge.call_tool(
+                    None,
+                    "drag_mouse",
+                    {"x1": ix1, "y1": iy1, "x2": ix2, "y2": iy2, "button": btn, "steps": clamped_steps},
+                )
+                if not res.get("ok"):
+                    err = str(res.get("error") or "Remote drag failed.")
+                    return ToolResult(ok=False, tool="DRAG_MOUSE", summary=err, error=err, data=res)
+                await asyncio.sleep(0.2)
+                v_ok, v_raw, _vw, _vh, _vsrc, _verr = await node_bridge.screenshot_bytes()
             v_fname = ""
             if v_ok and v_raw:
                 _vp, v_fname = await asyncio.to_thread(_save_latest_laptop_shot, v_raw)
@@ -569,23 +577,24 @@ def register_vision_tools(
             blocked = _require_laptop("DRAW_PATH")
             if blocked is not None:
                 return blocked
-            b_ok, b_raw, _bw, _bh, _bsrc, _berr = await _capture_remote_with_hide("draw_before")
-            await _emit_cursor(
-                clean_pts[0][0],
-                clean_pts[0][1],
-                label=label or f"drawing path ({len(clean_pts)} pts)",
-                action="draw",
-            )
-            res = await node_bridge.call_tool(
-                None,
-                "draw_path",
-                {"points": clean_pts, "button": btn, "steps_per_segment": clamped_steps},
-            )
-            if not res.get("ok"):
-                err = str(res.get("error") or "Remote draw_path failed.")
-                return ToolResult(ok=False, tool="DRAW_PATH", summary=err, error=err, data=res)
-            await asyncio.sleep(0.2)
-            v_ok, v_raw, _vw, _vh, _vsrc, _verr = await _capture_remote_with_hide("draw_after")
+            async with _hide_companion_during("draw_action"):
+                b_ok, b_raw, _bw, _bh, _bsrc, _berr = await node_bridge.screenshot_bytes()
+                await _emit_cursor(
+                    clean_pts[0][0],
+                    clean_pts[0][1],
+                    label=label or f"drawing path ({len(clean_pts)} pts)",
+                    action="draw",
+                )
+                res = await node_bridge.call_tool(
+                    None,
+                    "draw_path",
+                    {"points": clean_pts, "button": btn, "steps_per_segment": clamped_steps},
+                )
+                if not res.get("ok"):
+                    err = str(res.get("error") or "Remote draw_path failed.")
+                    return ToolResult(ok=False, tool="DRAW_PATH", summary=err, error=err, data=res)
+                await asyncio.sleep(0.2)
+                v_ok, v_raw, _vw, _vh, _vsrc, _verr = await node_bridge.screenshot_bytes()
             v_fname = ""
             if v_ok and v_raw:
                 _vp, v_fname = await asyncio.to_thread(_save_latest_laptop_shot, v_raw)

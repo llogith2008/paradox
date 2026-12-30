@@ -7,7 +7,7 @@ use std::fs;
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::Mutex;
+use std::sync::{Mutex, Once};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -58,8 +58,32 @@ const CF_UNICODETEXT: u32 = 13;
 const START_MENU_MAX_DEPTH: usize = 4;
 const START_MENU_MAX_ENTRIES: usize = 2_000;
 const APP_CACHE_TTL: Duration = Duration::from_secs(60);
-const DRAG_STEP_DELAY: Duration = Duration::from_millis(6);
+const DRAG_STEP_DELAY: Duration = Duration::from_millis(12);
+const DRAG_DOWN_SETTLE: Duration = Duration::from_millis(30);
+const DRAG_UP_SETTLE: Duration = Duration::from_millis(15);
 const MAX_PATH_POINTS: usize = 500;
+static DPI_INIT: Once = Once::new();
+
+fn ensure_dpi_aware() {
+    DPI_INIT.call_once(|| {
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+        type SetDpiCtxFn = unsafe extern "system" fn(isize) -> i32;
+        let user32: Vec<u16> = "user32.dll\0".encode_utf16().collect();
+        unsafe {
+            let hmod = GetModuleHandleW(user32.as_ptr());
+            if hmod.is_null() {
+                return;
+            }
+            if let Some(proc_fn) =
+                GetProcAddress(hmod, b"SetProcessDpiAwarenessContext\0".as_ptr())
+            {
+                let set_fn: SetDpiCtxFn = std::mem::transmute(proc_fn);
+                // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
+                let _ = set_fn(-4);
+            }
+        }
+    });
+}
 
 const BUILTIN_APPS: &[(&str, &str)] = &[
     ("Paint", "mspaint"),
@@ -143,6 +167,7 @@ impl Drop for ClipboardGuard {
 }
 
 fn virtual_screen_rect() -> (i32, i32, i32, i32) {
+    ensure_dpi_aware();
     unsafe {
         let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
         let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
@@ -888,11 +913,12 @@ impl PlatformBackend for WindowsPlatform {
         let (down, up) = mouse_button_flags(button);
         move_mouse_abs(x1, y1)?;
         let guard = MouseButtonGuard::press(down, up)?;
-        thread::sleep(DRAG_STEP_DELAY);
+        thread::sleep(DRAG_DOWN_SETTLE);
         for (px, py) in interpolate_segment(x1, y1, x2, y2, clamped_steps) {
             move_mouse_abs(px, py)?;
             thread::sleep(DRAG_STEP_DELAY);
         }
+        thread::sleep(DRAG_UP_SETTLE);
         guard.release()
     }
 
@@ -912,7 +938,7 @@ impl PlatformBackend for WindowsPlatform {
         let (down, up) = mouse_button_flags(button);
         move_mouse_abs(points[0][0], points[0][1])?;
         let guard = MouseButtonGuard::press(down, up)?;
-        thread::sleep(DRAG_STEP_DELAY);
+        thread::sleep(DRAG_DOWN_SETTLE);
         for seg in points.windows(2) {
             for (px, py) in
                 interpolate_segment(seg[0][0], seg[0][1], seg[1][0], seg[1][1], clamped_steps)
@@ -921,6 +947,7 @@ impl PlatformBackend for WindowsPlatform {
                 thread::sleep(DRAG_STEP_DELAY);
             }
         }
+        thread::sleep(DRAG_UP_SETTLE);
         guard.release()
     }
 

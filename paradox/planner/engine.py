@@ -188,6 +188,52 @@ def parse_confirmation_intent(text: str) -> bool | None:
     return None
 
 
+def _try_repair_plan_json(raw: str) -> Any | None:
+    """Repair minor LLM JSON brace mismatches (e.g., forgetting to close 'args' before 'reason')."""
+    text = (raw or "").strip()
+    start = text.find("{")
+    if start < 0:
+        return None
+    text = text[start:]
+
+    # Track unclosed delimiters outside strings and insert missing '}' before ']' or EOF.
+    out: list[str] = []
+    stack: list[str] = []
+    in_str = False
+    esc = False
+    for ch in text:
+        if in_str:
+            out.append(ch)
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+            out.append(ch)
+        elif ch in "{[":
+            stack.append("}" if ch == "{" else "]")
+            out.append(ch)
+        elif ch in "}]":
+            while stack and stack[-1] != ch:
+                out.append(stack.pop())
+            if stack and stack[-1] == ch:
+                stack.pop()
+                out.append(ch)
+        else:
+            out.append(ch)
+    while stack:
+        out.append(stack.pop())
+    candidate = "".join(out)
+    try:
+        return json.loads(candidate)
+    except json.JSONDecodeError:
+        return None
+
+
 def _normalize_single_step(obj: dict[str, Any]) -> dict[str, Any] | None:
     tool_name = obj.get("tool") or obj.get("name")
     if not isinstance(tool_name, str) or not tool_name.strip():
@@ -200,13 +246,17 @@ def _normalize_single_step(obj: dict[str, Any]) -> dict[str, Any] | None:
             raw_args = {}
     if not isinstance(raw_args, dict):
         raw_args = {}
+    else:
+        raw_args = dict(raw_args)
+    nested_reason = raw_args.pop("reason", None)
     step: dict[str, Any] = {"tool": tool_name.strip(), "args": raw_args}
     if isinstance(obj.get("id"), str) and obj["id"].strip():
         step["id"] = obj["id"].strip()
     if isinstance(obj.get("depends_on"), list):
         step["depends_on"] = [str(d).strip() for d in obj["depends_on"] if str(d).strip()]
-    if isinstance(obj.get("reason"), str) and obj["reason"].strip():
-        step["reason"] = obj["reason"].strip()
+    reason = obj.get("reason") if isinstance(obj.get("reason"), str) else nested_reason
+    if isinstance(reason, str) and reason.strip():
+        step["reason"] = reason.strip()
     return step
 
 
@@ -252,12 +302,15 @@ def parse_plan_from_response(text: str) -> dict[str, Any] | None:
     except json.JSONDecodeError:
         start = raw_json.find("{")
         end = raw_json.rfind("}")
+        parsed = None
         if start >= 0 and end > start:
             try:
                 parsed = json.loads(raw_json[start : end + 1])
             except json.JSONDecodeError:
-                return None
-        else:
+                parsed = None
+        if parsed is None:
+            parsed = _try_repair_plan_json(raw_json)
+        if parsed is None:
             return None
 
     if not isinstance(parsed, dict):
@@ -296,7 +349,7 @@ def planner_instructions() -> str:
         "  * 'open chrome and search youtube' -> OPEN_APP(app_name='chrome'), WAIT_SETTLE(ms=800), OPEN_URL(url='https://www.youtube.com') (or YOUTUBE_SEARCH).\n"
         "  * 'open whatsapp and send hi logith' -> OPEN_APP(app_name='whatsapp'), WAIT_SETTLE(ms=1200), VISION_ANALYSIS, then CLICK_SCREEN/TYPE_TEXT + PRESS_KEY('enter').\n"
         "- Use MOVE_MOUSE(x, y) to move the cursor directly, CLICK_SCREEN(target=..., or x/y, button='left'|'right'|'double'), SCROLL(direction, steps), TYPE_TEXT(text), and PRESS_KEY(keys).\n"
-        "- Use DRAG_MOUSE / DRAW_PATH for drawing, painting, sliders, or canvas shapes (NEVER use TYPE_TEXT to pretend to draw, and NEVER call BLENDER_LIVE/BLENDER_CREATE for 2D Paint drawings — only for explicit Blender/3D requests!).\n"
+        "- Use DRAG_MOUSE / DRAW_PATH for drawing, painting, sliders, or canvas shapes (NEVER use TYPE_TEXT to pretend to draw, and NEVER call BLENDER_LIVE/BLENDER_CREATE for 2D Paint drawings — only for explicit Blender/3D requests!). For Paint/canvas tasks, FIRST call VISION_ANALYSIS to locate the white canvas pixel bounds (x_min..x_max, y_min..y_max), and keep ALL draw coordinates strictly inside the white canvas (never inside the top toolbar/ribbon around y < 340!).\n"
         "- When opening a URL in the user's active browser on a paired laptop, use OPEN_APP(app_name='chrome', target='https://...') OR focus browser (SWITCH_WINDOW), press ctrl+l, then TYPE_TEXT + PRESS_KEY('enter') — do NOT use BROWSER_INTERACT (cloud VM Playwright) unless the user asks to scrape/research data.\n"
         "- If SCREENSHOT or CLICK_SCREEN shows the PARADOX companion window or wrong app covering the target, call SWITCH_WINDOW (e.g. 'Paint') before retrying.\n"
         "- Never claim a drawing or visual UI change succeeded if screen_changed is false or without verifying via VISION_ANALYSIS!\n"

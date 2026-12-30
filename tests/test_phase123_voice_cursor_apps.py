@@ -398,8 +398,8 @@ def test_drag_draw_click_screen_changed_overlay_and_visibility(tmp_path: Path) -
             assert "WARNING" not in r_drag.summary
             assert any(a == "drag_mouse" and args["x2"] == 240 and args["steps"] == 14 for a, args in rpc_seen)
             assert any(c["action"] == "drag" and c["label"] == "Rectangle" for c in cursor_events)
-            # Visibility toggled False -> True around both captures!
-            assert vis_events[:4] == [False, True, False, True]
+            # Companion stays hidden across the entire before -> drag -> after cycle (no mid-action pop-up!).
+            assert vis_events == [False, True]
 
             # 2. DRAW_PATH where screen does NOT change -> screen_changed=False + warning!
             shot_seq.update({"idx": 0, "frames": [blank, blank], "fail_shot": False})
@@ -411,7 +411,7 @@ def test_drag_draw_click_screen_changed_overlay_and_visibility(tmp_path: Path) -
             assert "did NOT visibly change" in r_draw.summary
             assert any(a == "draw_path" and len(args["points"]) == 3 for a, args in rpc_seen)
             assert any(c["action"] == "draw" and c["label"] == "triangle" for c in cursor_events)
-            assert vis_events == [False, True, False, True]
+            assert vis_events == [False, True]
 
             # 3. Invalid DRAW_PATH rejected cleanly
             assert (await reg.execute("DRAW_PATH", {"points": [[10, 10]]})).ok is False
@@ -640,3 +640,34 @@ def test_tool_shortlist_picks_draw_tools_not_blender() -> None:
     selected = {s.name for s in reg._select_specs("open ms paint and draw a house", max_tools=5)}
     assert {"OPEN_APP", "DRAG_MOUSE", "DRAW_PATH", "SWITCH_WINDOW"}.issubset(selected)
     assert "BLENDER_LIVE" not in selected
+
+
+def test_parse_plan_repairs_missing_args_closing_brace() -> None:
+    from paradox.planner.engine import parse_plan_from_response
+
+    # Exact malformed shapes emitted by Gemini in convo rows [39] and [41]
+    broken_39 = (
+        "```paradox-plan\n"
+        '{"mode": "plan", "goal": "Open MS Paint and draw a simple house", "steps": ['
+        '{"tool": "OPEN_APP", "args": {"app_name": "mspaint"}, "reason": "open"},'
+        '{"tool": "DRAW_PATH", "args": {"points": [[400, 380], [600, 380]], "label": "house", "reason": "draw"}}'
+        "\n```"
+    )
+    broken_41 = (
+        "```paradox-plan\n"
+        '{"mode": "plan", "goal": "Draw house", "steps": ['
+        '{"tool": "SWITCH_WINDOW", "args": {"title_query": "Paint"}, "reason": "focus"},'
+        '{"tool": "DRAW_PATH", "args": {"points": [[400, 400], [600, 400]], "label": "house_outline", "reason": "outline"}]}'
+        "\n```"
+    )
+    p39 = parse_plan_from_response(broken_39)
+    assert p39 is not None and len(p39["steps"]) == 2
+    assert p39["steps"][1]["tool"] == "DRAW_PATH"
+    assert "reason" not in p39["steps"][1]["args"]
+    assert p39["steps"][1]["reason"] == "draw"
+
+    p41 = parse_plan_from_response(broken_41)
+    assert p41 is not None and len(p41["steps"]) == 2
+    assert p41["steps"][1]["tool"] == "DRAW_PATH"
+    assert "reason" not in p41["steps"][1]["args"]
+    assert p41["steps"][1]["reason"] == "outline"
