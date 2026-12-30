@@ -17,6 +17,7 @@ from paradox.tools.doc_tools import register_doc_tools
 from paradox.tools.email_tools import register_email_tools
 from paradox.tools.file_tools import register_file_tools
 from paradox.tools.mcp_tools import register_mcp_tools
+from paradox.tools.node_tools import register_node_tools
 from paradox.tools.phone_tools import register_phone_tools
 from paradox.tools.power_tools import register_power_tools
 from paradox.tools.routine_tools import register_routine_tools
@@ -50,6 +51,7 @@ def build_default_registry(
     wa_bridge=None,
     orchestrator=None,
     on_agent_event=None,
+    node_bridge=None,
 ) -> ToolRegistry:
     """Create a ToolRegistry populated with all Linux tools and optional plugins."""
 
@@ -110,6 +112,8 @@ def build_default_registry(
     if router is not None:
         register_doc_tools(registry, router)
         register_study_tools(registry, router=router, screen_mgr=screen_mgr)
+    if node_bridge is not None:
+        register_node_tools(registry, node_bridge)
     if router is not None and screen_mgr is not None and input_ctrl is not None and camera_mgr is not None:
         register_vision_tools(
             registry,
@@ -118,6 +122,7 @@ def build_default_registry(
             input_ctrl=input_ctrl,
             camera_mgr=camera_mgr,
             on_camera_state=on_camera_state,
+            node_bridge=node_bridge,
         )
     load_user_plugins(registry, plugins_dir=plugins_dir, context={"store": store, "router": router})
     return registry

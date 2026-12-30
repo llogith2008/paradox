@@ -9,6 +9,7 @@ import time
 from collections.abc import AsyncIterator
 from typing import Any
 
+from paradox.ai.antigravity_provider import AntigravityProvider
 from paradox.ai.base import AIProvider, ChatMessage, ModelResponse, ProviderError
 from paradox.ai.circuit_breaker import ProviderHealthTracker
 from paradox.ai.custom_provider import CustomEndpointProvider
@@ -35,6 +36,7 @@ class ModelRouter:
                 api_key=keys.get("apex_mind", ""),
                 base_url=keys.get("apex_mind_base_url", ""),
             ),
+            "antigravity": AntigravityProvider(),
         }
 
     async def aclose(self) -> None:

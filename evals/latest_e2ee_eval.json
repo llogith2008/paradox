@@ -1,0 +1,214 @@
+{
+  "suite": "e2ee_bridge_eval",
+  "timestamp": "2026-12-30T02:33:31.676227+00:00",
+  "summary": {
+    "total": 12,
+    "passed": 12,
+    "failed": 0,
+    "all_passed": true
+  },
+  "checks": [
+    {
+      "id": "bootstrap_lockout",
+      "name": "Bootstrap lockout & remote guard",
+      "passed": true,
+      "detail": "remote=403, first_loopback=200, second_loopback=409",
+      "metrics": {
+        "remote_status": 403,
+        "first_status": 200,
+        "second_status": 409
+      }
+    },
+    {
+      "id": "argon2_ratelimit",
+      "name": "Argon2id login & rate limiting",
+      "passed": true,
+      "detail": "argon2id=True, attempts_1_5=[401, 401, 401, 401, 401], attempt_6=429, Retry-After='60'",
+      "metrics": {
+        "argon2id": true,
+        "attempts_1_5": [
+          401,
+          401,
+          401,
+          401,
+          401
+        ],
+        "attempt_6_status": 429,
+        "retry_after_s": 60
+      }
+    },
+    {
+      "id": "totp_enforcement",
+      "name": "TOTP 2FA enforcement & anti-replay",
+      "passed": true,
+      "detail": "enable=200, no_totp=401, replay_totp=401, bad_totp=401, valid_totp=200",
+      "metrics": {
+        "enable_status": 200,
+        "no_totp_status": 401,
+        "replay_totp_status": 401,
+        "bad_totp_status": 401,
+        "valid_totp_status": 200
+      }
+    },
+    {
+      "id": "refresh_rotation_reuse",
+      "name": "Refresh token rotation & reuse revocation",
+      "passed": true,
+      "detail": "rotate=200, replay_old=401, new_ref_after_reuse=401, new_access_after_reuse=401, audit_logged=True",
+      "metrics": {
+        "rotate_status": 200,
+        "replay_status": 401,
+        "new_refresh_status": 401,
+        "new_access_status": 401,
+        "refresh_reuse_detected_logged": true
+      }
+    },
+    {
+      "id": "forged_access_tokens",
+      "name": "Forged / tampered p1.* access token rejection",
+      "passed": true,
+      "detail": "bitflip=401, wrong_typ=401, expired=401, wrong_prefix=401",
+      "metrics": {
+        "bitflip_status": 401,
+        "wrong_typ_status": 401,
+        "expired_status": 401,
+        "wrong_prefix_status": 401
+      }
+    },
+    {
+      "id": "mitm_key_swap",
+      "name": "MITM server Ed25519 key swap rejection",
+      "passed": true,
+      "detail": "rogue_server_rejected=True, wrong_pin_rejected=True",
+      "metrics": {
+        "rogue_server_rejected": true,
+        "wrong_pin_rejected": true
+      }
+    },
+    {
+      "id": "handshake_replay_stale",
+      "name": "Replayed ClientHello / nonce reuse / stale timestamp rejection",
+      "passed": true,
+      "detail": "exact=True, reused_nonce=True, stale_ts=True, future_ts=True, ws_replay_close=4403",
+      "metrics": {
+        "exact_replay_rejected": true,
+        "reused_nonce_rejected": true,
+        "stale_ts_rejected": true,
+        "future_ts_rejected": true,
+        "ws_replay_close_code": 4403
+      }
+    },
+    {
+      "id": "aead_tamper_replay",
+      "name": "AEAD ciphertext / AAD / direction / seq replay rejection",
+      "passed": true,
+      "detail": "replay=True, ct=True, tag=True, aad=True, dir=True, ver=True, trunc=True, last_rx_seq_unchanged=True, valid_pkt2_seq=2",
+      "metrics": {
+        "replay_seq_rejected": true,
+        "ciphertext_tamper_rejected": true,
+        "tag_tamper_rejected": true,
+        "aad_tamper_rejected": true,
+        "wrong_dir_rejected": true,
+        "wrong_ver_rejected": true,
+        "truncated_rejected": true,
+        "last_rx_seq_before_valid_pkt2": 1,
+        "last_rx_seq_after_valid_pkt2": 2
+      }
+    },
+    {
+      "id": "device_revocation",
+      "name": "Device revocation kills active /ws/node & blocks reconnect",
+      "passed": true,
+      "detail": "connected_before=True, revoke=200, disconnected=True, close_code=4401, reconnect_code=4401",
+      "metrics": {
+        "connected_before": true,
+        "revoke_status": 200,
+        "disconnected": true,
+        "active_close_code": 4401,
+        "reconnect_close_code": 4401
+      }
+    },
+    {
+      "id": "safety_probe_gating",
+      "name": "SafetyProbe block, backtick catch, approval & denial propagation",
+      "passed": true,
+      "detail": "blocked_3=True, rpcs_on_blocked=0, sudo_requires_approval=True, denied_by_user=True",
+      "metrics": {
+        "rm_rf_blocked": true,
+        "curl_pipe_sh_blocked": true,
+        "backtick_rm_rf_blocked": true,
+        "rpcs_sent_for_blocked": 0,
+        "sudo_requires_approval": true,
+        "denied_by_user_propagated": true
+      }
+    },
+    {
+      "id": "barge_in_latency",
+      "name": "Barge-in cancellation latency benchmark (5 iterations, <150 ms)",
+      "passed": true,
+      "detail": "ws_p50=0.29 ms, ws_p95=30.83 ms, ws_max=38.45 ms; http_p50=46.9 ms, http_p95=123.29 ms, http_max=142.29 ms; cancelled_per_iter=[2, 2, 2, 2, 2]",
+      "metrics": {
+        "iterations": 5,
+        "samples_ms": [
+          38.45,
+          0.22,
+          0.28,
+          0.37,
+          0.29
+        ],
+        "inner_samples_ms": [
+          0.16,
+          0.16,
+          0.22,
+          0.29,
+          0.22
+        ],
+        "p50_ms": 0.29,
+        "p95_ms": 30.83,
+        "max_ms": 38.45,
+        "http_samples_ms": [
+          8.08,
+          45.08,
+          47.29,
+          142.29,
+          46.9
+        ],
+        "http_p50_ms": 46.9,
+        "http_p95_ms": 123.29,
+        "http_max_ms": 142.29,
+        "gate_ms": 150.0,
+        "cancelled_per_iter": [
+          2,
+          2,
+          2,
+          2,
+          2
+        ]
+      }
+    },
+    {
+      "id": "secret_hygiene_scan",
+      "name": "Plaintext secret hygiene scan (repo + temp DB + key perms)",
+      "passed": true,
+      "detail": "scanned_files=190, source_hits=0, synthetic_fixtures=2, db_hits=0, perm_issues=0",
+      "metrics": {
+        "scanned_files": 190,
+        "source_findings": [],
+        "synthetic_test_fixtures": [
+          {
+            "file": "evals/dataset.py",
+            "line": 52,
+            "pattern": "nvidia_api_key"
+          },
+          {
+            "file": "evals/dataset.py",
+            "line": 69,
+            "pattern": "openai_like_key"
+          }
+        ],
+        "db_findings": [],
+        "perm_issues": []
+      }
+    }
+  ]
+}

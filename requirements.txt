@@ -22,4 +22,7 @@ python-pptx>=1.0.2
 youtube-transcript-api>=0.6.3
 icalendar>=6.0.0
 cli-anything-hub>=0.4.1
+argon2-cffi>=25.1.0
+cryptography>=44.0.0
+pyotp>=2.9.0
 pytest>=8.3.0

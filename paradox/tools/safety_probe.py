@@ -14,10 +14,25 @@ from typing import Any
 
 # Hard-block catastrophic / destructive / supply-chain payloads
 _BLOCK_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("destructive_root_rm", re.compile(r"\brm\s+-[a-zA-Z]*r[a-zA-Z]*f?\s+/(?:\s|$|\*)", re.IGNORECASE)),
+    (
+        "destructive_root_rm",
+        re.compile(
+            r"\brm\b(?=[^\n;&|]*(?:\s-[a-zA-Z]*r|\s--recursive\b))(?:\s+(?:-[a-zA-Z]+|--[a-z0-9-]*))+\s+['\"]?/(?:\*|/?(?:\s|$|;|&&|\|\||[)\`'\"|]))",
+            re.IGNORECASE,
+        ),
+    ),
     ("fork_bomb", re.compile(r":\s*\(\s*\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:")),
-    ("pipe_remote_exec", re.compile(r"\b(?:curl|wget)\b[^|\n]{0,200}\|\s*(?:sh|bash|zsh|python3?)\b", re.IGNORECASE)),
-    ("disk_wipe", re.compile(r"\b(?:mkfs(?:\.[a-z0-9]+)?|dd\s+if=.*of=/dev/)\b", re.IGNORECASE)),
+    (
+        "pipe_remote_exec",
+        re.compile(
+            r"\b(?:curl|wget)\b[^|\n]{0,500}\|\s*(?:(?:sudo|(?:/(?:usr/)?bin/)?env)\s+(?:-[A-Za-z]+\s+)*)*(?:(?:/usr)?/bin/)?(?:sh|bash|zsh|dash|ksh|ash|python3?|perl|ruby|node)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "disk_wipe",
+        re.compile(r"\b(?:mkfs(?:\.[a-z0-9]+)?\b|dd\b[^\n;&|]*\bof=/dev/)", re.IGNORECASE),
+    ),
     ("system_dir_write", re.compile(r"(?:>\s*|tee\s+)/(?:etc|usr|boot|sbin|bin|lib)/", re.IGNORECASE)),
 )
 

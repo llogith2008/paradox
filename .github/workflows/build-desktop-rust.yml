@@ -1,0 +1,83 @@
+name: Build PARADOX Desktop (Linux & Windows)
+
+on:
+  push:
+    paths:
+      - "desktop-rust/**"
+      - "paradox/server/**"
+      - "paradox/tools/node_tools.py"
+      - "paradox/tools/safety_probe.py"
+      - "requirements.txt"
+      - ".github/workflows/build-desktop-rust.yml"
+  pull_request:
+    paths:
+      - "desktop-rust/**"
+      - "paradox/server/**"
+      - "paradox/tools/node_tools.py"
+      - "paradox/tools/safety_probe.py"
+      - "requirements.txt"
+      - ".github/workflows/build-desktop-rust.yml"
+  workflow_dispatch:
+
+defaults:
+  run:
+    working-directory: desktop-rust
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            artifact_name: paradox-desktop-linux-x86_64
+            node_bin: target/x86_64-unknown-linux-gnu/release/paradox-node
+            ui_bin: target/x86_64-unknown-linux-gnu/release/paradox-ui
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            artifact_name: paradox-desktop-windows-x86_64
+            node_bin: target/x86_64-pc-windows-msvc/release/paradox-node.exe
+            ui_bin: target/x86_64-pc-windows-msvc/release/paradox-ui.exe
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python for live E2EE bridge integration test
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install Python backend dependencies
+        working-directory: .
+        run: python -m pip install --upgrade pip && python -m pip install -r requirements.txt
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop-rust
+
+      - name: Run workspace tests
+        env:
+          PARADOX_REPO: ${{ github.workspace }}
+        run: cargo test --workspace --locked
+
+      - name: Build release binaries
+        run: cargo build --workspace --release --target ${{ matrix.target }}
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: |
+            desktop-rust/${{ matrix.node_bin }}
+            desktop-rust/${{ matrix.ui_bin }}

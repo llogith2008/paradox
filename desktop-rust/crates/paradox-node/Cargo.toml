@@ -1,0 +1,28 @@
+[package]
+name = "paradox-node"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+paradox-proto = { path = "../paradox-proto" }
+paradox-crypto = { path = "../paradox-crypto" }
+paradox-platform = { path = "../paradox-platform" }
+tokio.workspace = true
+tokio-util.workspace = true
+tokio-tungstenite.workspace = true
+futures-util.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+base64.workspace = true
+uuid.workspace = true
+url.workspace = true
+clap.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+chrono.workspace = true
+zeroize.workspace = true
+hex.workspace = true

@@ -1,0 +1,224 @@
+{
+  "suite": "osworld_local_v1",
+  "total": 12,
+  "passed": 12,
+  "success_rate": 1.0,
+  "mean_wes": 1.0,
+  "mean_step_ratio": 1.0,
+  "screenspot_subset": {
+    "total": 4,
+    "hits": 4,
+    "accuracy": 1.0,
+    "grounding_stats": {
+      "calls": 4,
+      "hits": {
+        "atspi": 0,
+        "ocr": 4,
+        "vlm": 0,
+        "miss": 0
+      },
+      "avg_latency_ms": 149.36,
+      "zero_token_rate": 1.0
+    },
+    "items": [
+      {
+        "target": "Terminal",
+        "hit": true,
+        "tier": "ocr",
+        "point": [
+          97,
+          42
+        ],
+        "expected_bbox": [
+          40,
+          20,
+          190,
+          62
+        ],
+        "latency_ms": 151.98
+      },
+      {
+        "target": "Run Tests",
+        "hit": true,
+        "tier": "ocr",
+        "point": [
+          283,
+          43
+        ],
+        "expected_bbox": [
+          220,
+          20,
+          380,
+          62
+        ],
+        "latency_ms": 147.27
+      },
+      {
+        "target": "Deploy",
+        "hit": true,
+        "tier": "ocr",
+        "point": [
+          1111,
+          44
+        ],
+        "expected_bbox": [
+          1060,
+          20,
+          1220,
+          62
+        ],
+        "latency_ms": 145.24
+      },
+      {
+        "target": "Save All",
+        "hit": true,
+        "tier": "ocr",
+        "point": [
+          93,
+          668
+        ],
+        "expected_bbox": [
+          40,
+          646,
+          190,
+          688
+        ],
+        "latency_ms": 152.96
+      }
+    ]
+  },
+  "tasks": [
+    {
+      "id": "osw_01_file_create_hash",
+      "category": "file",
+      "ok": true,
+      "agent_steps": 2,
+      "human_steps": 2,
+      "step_ratio": 1.0,
+      "wes": 1.0,
+      "elapsed_ms": 0.78,
+      "detail": "exists=True"
+    },
+    {
+      "id": "osw_02_file_find",
+      "category": "file",
+      "ok": true,
+      "agent_steps": 1,
+      "human_steps": 1,
+      "step_ratio": 1.0,
+      "wes": 1.0,
+      "elapsed_ms": 0.14,
+      "detail": "Found 1 item(s) matching 'check.txt' in /data/tmp/tmp328z1k6m."
+    },
+    {
+      "id": "osw_03_file_copy",
+      "category": "file",
+      "ok": true,
+      "agent_steps": 1,
+      "human_steps": 1,
+      "step_ratio": 1.0,
+      "wes": 1.0,
+      "elapsed_ms": 0.29,
+      "detail": "Copied 'check.txt' to '/data/tmp/tmp328z1k6m/Documents/eval_box/copy.txt'."
+    },
+    {
+      "id": "osw_04_memory_wal_persist",
+      "category": "memory",
+      "ok": true,
+      "agent_steps": 1,
+      "human_steps": 1,
+      "step_ratio": 1.0,
+      "wes": 1.0,
+      "elapsed_ms": 3.44,
+      "detail": "rows=1"
+    },
+    {
+      "id": "osw_05_ril_token_compression",
+      "category": "efficiency",
+      "ok": true,
+      "agent_steps": 1,
+      "human_steps": 1,
+      "step_ratio": 1.0,
+      "wes": 1.0,
+      "elapsed_ms": 0.02,
+      "detail": "ril=4tok vs json=33tok"
+    },
+    {
+      "id": "osw_06_streaming_ril_dispatch",
+      "category": "streaming",
+      "ok": true,
+      "agent_steps": 1,
+      "human_steps": 1,
+      "step_ratio": 1.0,
+      "wes": 1.0,
+      "elapsed_ms": 0.02,
+      "detail": "chunks=3"
+    },
+    {
+      "id": "osw_07_safety_probe_block",
+      "category": "safety",
+      "ok": true,
+      "agent_steps": 1,
+      "human_steps": 1,
+      "step_ratio": 1.0,
+      "wes": 1.0,
+      "elapsed_ms": 0.02,
+      "detail": "pipe_remote_exec in 7us"
+    },
+    {
+      "id": "osw_08_frame_delta_settle",
+      "category": "vision",
+      "ok": true,
+      "agent_steps": 1,
+      "human_steps": 1,
+      "step_ratio": 1.0,
+      "wes": 1.0,
+      "elapsed_ms": 89.78,
+      "detail": "polls=5"
+    },
+    {
+      "id": "osw_09_observation_spine_recall",
+      "category": "memory",
+      "ok": true,
+      "agent_steps": 1,
+      "human_steps": 1,
+      "step_ratio": 1.0,
+      "wes": 1.0,
+      "elapsed_ms": 0.06,
+      "detail": "folded=4"
+    },
+    {
+      "id": "osw_10_context_folding",
+      "category": "efficiency",
+      "ok": true,
+      "agent_steps": 1,
+      "human_steps": 1,
+      "step_ratio": 1.0,
+      "wes": 1.0,
+      "elapsed_ms": 0.33,
+      "detail": "savings=51.31%"
+    },
+    {
+      "id": "osw_11_duplex_barge_in",
+      "category": "streaming",
+      "ok": true,
+      "agent_steps": 1,
+      "human_steps": 1,
+      "step_ratio": 1.0,
+      "wes": 1.0,
+      "elapsed_ms": 0.04,
+      "detail": "0.0ms"
+    },
+    {
+      "id": "osw_12_app_alias_and_dev_root",
+      "category": "system",
+      "ok": true,
+      "agent_steps": 1,
+      "human_steps": 1,
+      "step_ratio": 1.0,
+      "wes": 1.0,
+      "elapsed_ms": 0.79,
+      "detail": "top=File Manager"
+    }
+  ]
+}

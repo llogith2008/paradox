@@ -28,11 +28,26 @@ def register_vision_tools(
     input_ctrl: LinuxInputController,
     camera_mgr: CameraManager,
     on_camera_state: Callable[[bool], Any] | None = None,
+    node_bridge: Any | None = None,
 ) -> None:
     """Register Phase 2B visual, input, camera, and OCR tools."""
     analyzer = VisionScreenAnalyzer(capture=screen_mgr, router=router)
 
+    def _use_remote_node() -> bool:
+        return bool(node_bridge is not None and node_bridge.is_remote_target_active())
+
     async def take_screenshot() -> ToolResult:
+        if _use_remote_node():
+            res = await node_bridge.call_tool(None, "screenshot", {})
+            if not res.get("ok"):
+                err = str(res.get("error") or "Remote screenshot failed.")
+                return ToolResult(ok=False, tool="SCREENSHOT", summary=err, error=err, data=res)
+            return ToolResult(
+                ok=True,
+                tool="SCREENSHOT",
+                summary=f"Captured screenshot on remote node '{res.get('device_id', '')}'.",
+                data=res,
+            )
         shot = await asyncio.to_thread(screen_mgr.capture_screen)
         if not shot.ok:
             return ToolResult(ok=False, tool="SCREENSHOT", summary=shot.error or "Screenshot failed.", error=shot.error)
@@ -124,6 +139,22 @@ def register_vision_tools(
                 error="Missing click target or coordinates.",
             )
 
+        if _use_remote_node():
+            res = await node_bridge.call_tool(
+                None,
+                "click",
+                {"x": int(chosen_x), "y": int(chosen_y), "button": button, "double": button == "double"},
+            )
+            if not res.get("ok"):
+                err = str(res.get("error") or "Remote click failed.")
+                return ToolResult(ok=False, tool="CLICK_SCREEN", summary=err, error=err, data=res)
+            return ToolResult(
+                ok=True,
+                tool="CLICK_SCREEN",
+                summary=f"Performed {button} click at ({chosen_x}, {chosen_y}) on remote node '{res.get('device_id', '')}'.",
+                data={"x": chosen_x, "y": chosen_y, "button": button, "remote": res},
+            )
+
         ok, err = await asyncio.to_thread(input_ctrl.click, int(chosen_x), int(chosen_y), button)
         if not ok:
             return ToolResult(ok=False, tool="CLICK_SCREEN", summary=f"Click failed: {err}", error=err)
@@ -149,6 +180,17 @@ def register_vision_tools(
         )
 
     async def type_text(text: str, auto_indent_editor: bool = False) -> ToolResult:
+        if _use_remote_node():
+            res = await node_bridge.call_tool(None, "type_text", {"text": text})
+            if not res.get("ok"):
+                err = str(res.get("error") or "Remote type failed.")
+                return ToolResult(ok=False, tool="TYPE_TEXT", summary=err, error=err, data=res)
+            return ToolResult(
+                ok=True,
+                tool="TYPE_TEXT",
+                summary=f"Typed {len(text)} character(s) on remote node '{res.get('device_id', '')}'.",
+                data={"length": len(text), "remote": res},
+            )
         ok, err = await asyncio.to_thread(input_ctrl.type_code_text, text, auto_indent_editor=bool(auto_indent_editor))
         if not ok:
             return ToolResult(ok=False, tool="TYPE_TEXT", summary=f"Type failed: {err}", error=err)
@@ -257,6 +299,17 @@ def register_vision_tools(
         )
 
     async def press_key(keys: str) -> ToolResult:
+        if _use_remote_node():
+            res = await node_bridge.call_tool(None, "press_key", {"keys": keys})
+            if not res.get("ok"):
+                err = str(res.get("error") or "Remote key press failed.")
+                return ToolResult(ok=False, tool="PRESS_KEY", summary=err, error=err, data=res)
+            return ToolResult(
+                ok=True,
+                tool="PRESS_KEY",
+                summary=f"Pressed '{keys}' on remote node '{res.get('device_id', '')}'.",
+                data={"keys": keys, "remote": res},
+            )
         ok, err = await asyncio.to_thread(input_ctrl.press_key, keys)
         if not ok:
             return ToolResult(ok=False, tool="PRESS_KEY", summary=f"Key press failed: {err}", error=err)

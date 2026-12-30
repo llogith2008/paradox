@@ -45,6 +45,48 @@ class ModelSpec:
 
 MODEL_CATALOG: list[ModelSpec] = [
     ModelSpec(
+        id="gemini-helium-low",
+        provider="antigravity",
+        label="Antigravity · Gemini Helium (Low, Fast)",
+        role="fast",
+        description="Uses your signed-in Antigravity CLI (agy -p) session as PARADOX's brain (~5s/turn).",
+    ),
+    ModelSpec(
+        id="gemini-helium-medium",
+        provider="antigravity",
+        label="Antigravity · Gemini Helium (Medium)",
+        role="balanced",
+        description="Balanced Antigravity CLI brain via official agy -p streaming.",
+    ),
+    ModelSpec(
+        id="gemini-helium-high",
+        provider="antigravity",
+        label="Antigravity · Gemini Helium (High)",
+        role="reasoning",
+        description="High-effort Antigravity CLI brain via official agy -p streaming.",
+    ),
+    ModelSpec(
+        id="gemini-helium-xhigh",
+        provider="antigravity",
+        label="Antigravity · Gemini Helium (XHigh)",
+        role="reasoning",
+        description="Maximum-effort Antigravity CLI brain via official agy -p streaming.",
+    ),
+    ModelSpec(
+        id="gemini-4-hydrogen-low",
+        provider="antigravity",
+        label="Antigravity · Gemini Hydrogen (Low)",
+        role="fast",
+        description="Gemini Hydrogen via official agy -p CLI.",
+    ),
+    ModelSpec(
+        id="gemini-4-hydrogen-high",
+        provider="antigravity",
+        label="Antigravity · Gemini Hydrogen (High)",
+        role="reasoning",
+        description="Gemini Hydrogen (High) via official agy -p CLI.",
+    ),
+    ModelSpec(
         id="apex-mind-14b",
         provider="apex_mind",
         label="Apex Mind 14B (Your Upgraded Cloud Model)",
@@ -228,6 +270,8 @@ ALLOWED_ENV_KEYS: frozenset[str] = frozenset(
         "GROUNDING_BASE_URL",
         "GROUNDING_API_KEY",
         "GROUNDING_MODEL",
+        "AGY_BIN",
+        "AGY_HOME",
         "PARADOX_DEFAULT_PROVIDER",
         "PARADOX_DEFAULT_MODEL",
         "PARADOX_FALLBACK_PROVIDER",

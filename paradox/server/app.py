@@ -58,13 +58,18 @@ from paradox.ai.flashcua_adapter import FlashCUAWorker
 from paradox.orchestrator import MultiAgentOrchestrator
 from paradox.planner.engine import TaskPlanner
 from paradox.runtime import DuplexRuntime
+from paradox.server.auth import AuthStore
+from paradox.server.node_bridge import NodeBridgeManager
 from paradox.server.routers import (
+    build_auth_router,
     build_duplex_router,
     build_evals_router,
     build_flashcua_router,
+    build_node_router,
     build_orchestrator_router,
     build_vision_stream_router,
 )
+from paradox.tools.safety_probe import SafetyProbe
 from paradox.vision.grounding import HybridGrounder
 from paradox.vision.specialist_grounder import SpecialistGrounder
 from paradox.system.reminders import pop_due_reminders
@@ -220,6 +225,8 @@ def create_app(
     wa_bridge = wa_bridge if wa_bridge is not None else WhatsAppBridge(profile_dir=whatsapp_profile_dir)
     hub = ConnectionHub()
     offline_stt = OfflineSTTEngine()
+    auth_store = AuthStore(db_path=db_path, data_dir=db_path.parent)
+    node_bridge = NodeBridgeManager(safety_probe=SafetyProbe(), hub=hub, auth_store=auth_store)
 
     def _on_camera_state(active: bool) -> None:
         try:
@@ -247,6 +254,7 @@ def create_app(
         web_state=web_state,
         wa_bridge=wa_bridge,
         on_agent_event=hub.broadcast,
+        node_bridge=node_bridge,
     )
     orchestrator = MultiAgentOrchestrator(registry=registry, router=router)
     from paradox.tools.agent_tools import register_agent_tools
@@ -297,6 +305,7 @@ def create_app(
 
     grounder = HybridGrounder(atspi_lookup=_atspi_ground_lookup, vlm_lookup=_vlm_ground_lookup)
     duplex = DuplexRuntime(delta_stream=screen_mgr.delta_stream, on_event=hub.broadcast)
+    node_bridge.duplex = duplex
 
     async def _on_duplex_interrupt(_reason: str) -> None:
         tts.stop_offline()
@@ -304,6 +313,8 @@ def create_app(
         for run_id, run in list(getattr(orchestrator, "_runs", {}).items()):
             if getattr(run, "status", "") == "running":
                 orchestrator.cancel(run_id)
+        if not str(_reason).startswith("node:"):
+            await node_bridge.barge_in(reason=_reason)
         await hub.broadcast("state", {"state": "idle"})
 
     duplex.register_interrupt_hook(_on_duplex_interrupt)
@@ -426,50 +437,130 @@ def create_app(
             await router.aclose()
 
     app = FastAPI(title="PARADOX Linux Assistant", version="2.0.0", lifespan=lifespan)
+    app.include_router(build_auth_router(auth_store, node_bridge=node_bridge))
     app.include_router(build_orchestrator_router(orchestrator, hub))
     app.include_router(build_vision_stream_router(screen_mgr, hub))
     app.include_router(build_evals_router(router, env_path, calendar_ics_path))
     app.include_router(build_flashcua_router(flashcua_worker, specialist_grounder, screen_mgr))
 
-    def _is_authorized_request(headers: Any, query_params: Any, cookies: Any, client_host: str | None) -> tuple[bool, bool]:
+    _PUBLIC_PATHS = frozenset({
+        "/api/health",
+        "/api/auth/server-key",
+        "/api/auth/login",
+        "/api/auth/refresh",
+        "/api/auth/bootstrap",
+    })
+
+    def _is_strict_auth_path(path: str) -> bool:
+        return (
+            path == "/api/auth/logout"
+            or path == "/api/auth/audit"
+            or path.startswith("/api/auth/totp/")
+            or path == "/api/devices"
+            or path.startswith("/api/devices/")
+            or path == "/api/nodes"
+            or path.startswith("/api/nodes/")
+        )
+
+    def _is_loopback_client(client_host: str | None) -> bool:
+        if client_host in {"127.0.0.1", "::1", "localhost"}:
+            return True
+        return client_host == "testclient" and bool(os.environ.get("PYTEST_CURRENT_TEST"))
+
+    def _is_https_conn(request: Request) -> bool:
+        if request.url.scheme.lower() == "https":
+            return True
+        forwarded_proto = request.headers.get("x-forwarded-proto", "").split(",", 1)[0].strip().lower()
+        return forwarded_proto == "https"
+
+    def _is_authorized_request(
+        headers: Any,
+        query_params: Any,
+        cookies: Any,
+        client_host: str | None,
+        *,
+        path: str = "",
+    ) -> tuple[bool, bool]:
         """Return (ok, set_cookie_from_query)."""
-        token = get_api_token()
-        if not token:
-            return True, False
-        allow_local = os.environ.get("PARADOX_AUTH_ALLOW_LOCALHOST", "1").strip() != "0"
-        if allow_local and client_host in {"127.0.0.1", "::1", "localhost", "testclient"}:
-            return True, False
+        # 1. Valid p1.* Ed25519 access token (Bearer or paradox_access cookie)
         auth_hdr = str(headers.get("authorization") or "")
-        if auth_hdr.lower().startswith("bearer "):
-            cand = auth_hdr[7:].strip()
-            if hmac.compare_digest(cand, token):
+        bearer_cand = auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else ""
+        if bearer_cand.startswith("p1.") and auth_store.verify_access_token(bearer_cand) is not None:
+            return True, False
+        access_cookie = str(cookies.get("paradox_access") or "").strip()
+        if access_cookie.startswith("p1.") and auth_store.verify_access_token(access_cookie) is not None:
+            return True, False
+
+        # 2. Existing PARADOX_API_TOKEN (if configured)
+        token = get_api_token()
+        if token:
+            if bearer_cand and hmac.compare_digest(bearer_cand, token):
                 return True, False
-        q_tok = str(query_params.get("token") or "").strip()
-        if q_tok and hmac.compare_digest(q_tok, token):
-            return True, True
-        c_tok = str(cookies.get("paradox_token") or "").strip()
-        if c_tok and hmac.compare_digest(c_tok, token):
+            q_tok = str(query_params.get("token") or "").strip()
+            if q_tok and hmac.compare_digest(q_tok, token):
+                return True, True
+            c_tok = str(cookies.get("paradox_token") or "").strip()
+            if c_tok and hmac.compare_digest(c_tok, token):
+                return True, False
+
+        # 3. Strict paths forbid silent localhost bypass once owner_account is bootstrapped or API token is set
+        bootstrapped = auth_store.is_bootstrapped()
+        if (bootstrapped or token) and _is_strict_auth_path(path):
+            return False, False
+
+        is_local = _is_loopback_client(client_host)
+        # 4. Unbootstrapped mode without API token: loopback-only unless PARADOX_ALLOW_REMOTE_UNAUTH=1
+        if not token and not bootstrapped:
+            if is_local or os.environ.get("PARADOX_ALLOW_REMOTE_UNAUTH", "0").strip() == "1":
+                return True, False
+            return False, False
+        # 5. Once bootstrapped, default PARADOX_AUTH_ALLOW_LOCALHOST to "0" unless explicitly set to "1"
+        default_allow_local = "0" if bootstrapped else "1"
+        allow_local = os.environ.get("PARADOX_AUTH_ALLOW_LOCALHOST", default_allow_local).strip() == "1"
+        if allow_local and is_local:
             return True, False
         return False, False
 
+    app.include_router(
+        build_node_router(
+            auth_store,
+            node_bridge=node_bridge,
+            is_authorized_fn=_is_authorized_request,
+        )
+    )
     app.include_router(build_duplex_router(duplex, screen_mgr, grounder, hub, is_authorized_fn=_is_authorized_request))
 
     @app.middleware("http")
     async def auth_middleware(request: Request, call_next):
-        if request.url.path == "/api/health" or request.url.path.startswith("/static/"):
+        path = request.url.path
+        if path in _PUBLIC_PATHS or path.startswith("/static/"):
             return await call_next(request)
         client_host = request.client.host if request.client else None
-        ok, from_query = _is_authorized_request(request.headers, request.query_params, request.cookies, client_host)
+        ok, from_query = _is_authorized_request(
+            request.headers,
+            request.query_params,
+            request.cookies,
+            client_host,
+            path=path,
+        )
         if not ok:
-            return JSONResponse(status_code=401, content={"detail": "Unauthorized: valid PARADOX_API_TOKEN required."})
+            return JSONResponse(status_code=401, content={"detail": "Unauthorized: valid session or API token required."})
         resp = await call_next(request)
-        if from_query:
-            resp.set_cookie("paradox_token", get_api_token(), httponly=True, samesite="lax")
+        if from_query and get_api_token():
+            resp.set_cookie(
+                "paradox_token",
+                get_api_token(),
+                httponly=True,
+                samesite="lax",
+                secure=_is_https_conn(request),
+            )
         return resp
     app.state.paradox = {
         "settings": settings,
         "settings_path": settings_path,
         "store": store,
+        "auth_store": auth_store,
+        "node_bridge": node_bridge,
         "router": router,
         "registry": registry,
         "planner": planner,

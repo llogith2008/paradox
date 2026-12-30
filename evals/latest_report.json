@@ -1,0 +1,35 @@
+{
+  "total": 52,
+  "passed": 52,
+  "overall_score": 1.0,
+  "by_stratum": {
+    "simple": {
+      "passed": 22,
+      "total": 22,
+      "score": 1.0
+    },
+    "medium": {
+      "passed": 14,
+      "total": 14,
+      "score": 1.0
+    },
+    "complex": {
+      "passed": 8,
+      "total": 8,
+      "score": 1.0
+    },
+    "very_complex": {
+      "passed": 8,
+      "total": 8,
+      "score": 1.0
+    }
+  },
+  "benchmarks": {
+    "frame_delta_skip_rate": 0.8,
+    "frame_delta_byte_savings_rate": 0.9204,
+    "context_savings_rate": 0.7675,
+    "context_folded_count": 24,
+    "dag_parallel_speedup": 2.97
+  },
+  "failures": []
+}
