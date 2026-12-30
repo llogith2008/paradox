@@ -16,6 +16,93 @@ const MAX_RECORD_SAMPLES: usize = SAMPLE_RATE as usize * MAX_RECORD_SECONDS;
 const MAX_WAV_BYTES: usize = 64 * 1024 * 1024;
 /// Noise floor returned for empty or silent buffers (dBFS).
 const SILENCE_FLOOR_DBFS: f32 = -96.0;
+/// Default RMS energy threshold for hands-free utterance detection (dBFS).
+pub const DEFAULT_VAD_SPEECH_DBFS: f32 = -38.0;
+/// Minimum sustained speech required before trailing silence can end an utterance (ms).
+pub const DEFAULT_VAD_MIN_SPEECH_MS: u32 = 250;
+/// Trailing silence duration that marks a hands-free utterance complete (ms).
+pub const DEFAULT_VAD_TRAILING_SILENCE_MS: u32 = 900;
+/// Brief dip tolerance before an under-threshold impulse resets (ms).
+const VAD_SHORT_GAP_RESET_MS: u32 = 200;
+
+/// Stateful energy-based utterance endpoint detector fed chunk RMS values.
+#[derive(Debug, Clone)]
+pub struct VadTracker {
+    threshold_dbfs: f32,
+    min_speech_ms: u32,
+    trailing_silence_limit_ms: u32,
+    last_rms_dbfs: f32,
+    speech_ms: u32,
+    trailing_silence_ms: u32,
+    utterance_ready: bool,
+}
+
+impl VadTracker {
+    pub fn new(threshold_dbfs: f32, min_speech_ms: u32, trailing_silence_limit_ms: u32) -> Self {
+        Self {
+            threshold_dbfs,
+            min_speech_ms,
+            trailing_silence_limit_ms,
+            last_rms_dbfs: SILENCE_FLOOR_DBFS,
+            speech_ms: 0,
+            trailing_silence_ms: 0,
+            utterance_ready: false,
+        }
+    }
+
+    /// Feed one chunk's RMS energy and duration in milliseconds; returns `true` when ready.
+    pub fn push_chunk_rms(&mut self, rms_dbfs: f32, chunk_ms: u32) -> bool {
+        self.last_rms_dbfs = if rms_dbfs.is_finite() {
+            rms_dbfs.clamp(SILENCE_FLOOR_DBFS, 0.0)
+        } else {
+            SILENCE_FLOOR_DBFS
+        };
+        if self.utterance_ready {
+            return true;
+        }
+        if !self.threshold_dbfs.is_nan()
+            && rms_dbfs.is_finite()
+            && rms_dbfs >= self.threshold_dbfs
+        {
+            self.speech_ms = self.speech_ms.saturating_add(chunk_ms);
+            self.trailing_silence_ms = 0;
+        } else if self.speech_ms >= self.min_speech_ms {
+            self.trailing_silence_ms = self.trailing_silence_ms.saturating_add(chunk_ms);
+            if self.trailing_silence_ms >= self.trailing_silence_limit_ms {
+                self.utterance_ready = true;
+            }
+        } else if self.speech_ms > 0 {
+            self.trailing_silence_ms = self.trailing_silence_ms.saturating_add(chunk_ms);
+            if self.trailing_silence_ms >= VAD_SHORT_GAP_RESET_MS {
+                self.speech_ms = 0;
+                self.trailing_silence_ms = 0;
+            }
+        }
+        self.utterance_ready
+    }
+
+    pub fn is_utterance_ready(&self) -> bool {
+        self.utterance_ready
+    }
+
+    pub fn heard_speech(&self) -> bool {
+        self.speech_ms >= self.min_speech_ms
+    }
+
+    pub fn last_rms_dbfs(&self) -> f32 {
+        self.last_rms_dbfs
+    }
+}
+
+impl Default for VadTracker {
+    fn default() -> Self {
+        Self::new(
+            DEFAULT_VAD_SPEECH_DBFS,
+            DEFAULT_VAD_MIN_SPEECH_MS,
+            DEFAULT_VAD_TRAILING_SILENCE_MS,
+        )
+    }
+}
 
 /// Encode mono 16-bit signed linear PCM samples into a canonical 44-byte-header RIFF/WAVE payload.
 pub fn encode_wav_pcm16(samples: &[i16], sample_rate: u32) -> Vec<u8> {
@@ -168,11 +255,47 @@ pub fn has_speech(samples: &[i16], threshold_dbfs: f32) -> bool {
     compute_rms_dbfs(samples) >= threshold_dbfs
 }
 
+/// Trim leading/trailing silence using 100ms RMS windows while retaining `pad_ms` context.
+/// Returns an empty slice when no 100ms window meets `threshold_dbfs`.
+pub fn trim_silence_pcm16(
+    samples: &[i16],
+    sample_rate: u32,
+    threshold_dbfs: f32,
+    pad_ms: u32,
+) -> &[i16] {
+    if samples.is_empty() || sample_rate == 0 || threshold_dbfs.is_nan() {
+        return &[];
+    }
+    let window = ((sample_rate as usize) / 10).max(1);
+    let mut first_active: Option<usize> = None;
+    let mut last_active_end: usize = 0;
+
+    let mut offset = 0usize;
+    while offset < samples.len() {
+        let end = (offset + window).min(samples.len());
+        if compute_rms_dbfs(&samples[offset..end]) >= threshold_dbfs {
+            if first_active.is_none() {
+                first_active = Some(offset);
+            }
+            last_active_end = end;
+        }
+        offset = end;
+    }
+
+    let Some(first) = first_active else {
+        return &[];
+    };
+    let pad_samples = ((sample_rate as u64) * (pad_ms as u64) / 1000) as usize;
+    let start = first.saturating_sub(pad_samples);
+    let end = last_active_end.saturating_add(pad_samples).min(samples.len());
+    &samples[start..end]
+}
+
 #[cfg(target_os = "windows")]
 mod imp {
     use std::mem::size_of;
     use std::ptr;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::sync::{Arc, Mutex};
     use std::thread::{self, JoinHandle};
     use std::time::{Duration, Instant};
@@ -184,7 +307,10 @@ mod imp {
         WHDR_DONE,
     };
 
-    use super::{decode_wav_pcm16, encode_wav_pcm16, MAX_RECORD_SAMPLES, SAMPLE_RATE};
+    use super::{
+        compute_rms_dbfs, decode_wav_pcm16, encode_wav_pcm16, VadTracker, MAX_RECORD_SAMPLES,
+        SAMPLE_RATE, SILENCE_FLOOR_DBFS,
+    };
     use crate::PlatformError;
 
     const MMSYSERR_NOERROR: u32 = 0;
@@ -195,9 +321,35 @@ mod imp {
     struct SendHwi(HWAVEIN);
     unsafe impl Send for SendHwi {}
 
+    struct VadAtomics {
+        last_rms_dbfs_bits: Arc<AtomicU32>,
+        heard_speech: Arc<AtomicBool>,
+        utterance_ready: Arc<AtomicBool>,
+    }
+
+    impl VadAtomics {
+        fn new() -> Self {
+            Self {
+                last_rms_dbfs_bits: Arc::new(AtomicU32::new(SILENCE_FLOOR_DBFS.to_bits())),
+                heard_speech: Arc::new(AtomicBool::new(false)),
+                utterance_ready: Arc::new(AtomicBool::new(false)),
+            }
+        }
+
+        fn clone_shared(&self) -> Self {
+            Self {
+                last_rms_dbfs_bits: Arc::clone(&self.last_rms_dbfs_bits),
+                heard_speech: Arc::clone(&self.heard_speech),
+                utterance_ready: Arc::clone(&self.utterance_ready),
+            }
+        }
+    }
+
     struct RecorderInner {
         stop_flag: Arc<AtomicBool>,
         cancel_flag: Arc<AtomicBool>,
+        vad: VadAtomics,
+        started_at: Instant,
         worker: Option<JoinHandle<Result<Vec<i16>, PlatformError>>>,
     }
 
@@ -207,6 +359,10 @@ mod imp {
     }
 
     impl AudioRecorder {
+        pub fn supports_live_vad() -> bool {
+            true
+        }
+
         pub fn start() -> Result<Self, PlatformError> {
             let wfx = WAVEFORMATEX {
                 wFormatTag: WAVE_FORMAT_PCM as u16,
@@ -230,13 +386,16 @@ mod imp {
             let hwi = SendHwi(raw_hwi);
             let stop_flag = Arc::new(AtomicBool::new(false));
             let cancel_flag = Arc::new(AtomicBool::new(false));
+            let vad = VadAtomics::new();
             let stop_worker = stop_flag.clone();
             let cancel_worker = cancel_flag.clone();
+            let vad_worker = vad.clone_shared();
+            let started_at = Instant::now();
 
             let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), PlatformError>>();
 
             let worker = thread::spawn(move || {
-                run_winmm_capture(hwi, stop_worker, cancel_worker, ready_tx)
+                run_winmm_capture(hwi, stop_worker, cancel_worker, vad_worker, ready_tx)
             });
 
             match ready_rx.recv() {
@@ -244,6 +403,8 @@ mod imp {
                     inner: Some(RecorderInner {
                         stop_flag,
                         cancel_flag,
+                        vad,
+                        started_at,
                         worker: Some(worker),
                     }),
                 }),
@@ -258,6 +419,35 @@ mod imp {
                     ))
                 }
             }
+        }
+
+        pub fn is_utterance_ready(&self) -> bool {
+            self.inner
+                .as_ref()
+                .map(|inner| inner.vad.utterance_ready.load(Ordering::Acquire))
+                .unwrap_or(false)
+        }
+
+        pub fn heard_speech(&self) -> bool {
+            self.inner
+                .as_ref()
+                .map(|inner| inner.vad.heard_speech.load(Ordering::Acquire))
+                .unwrap_or(false)
+        }
+
+        #[allow(dead_code)]
+        pub fn current_rms_dbfs(&self) -> f32 {
+            self.inner
+                .as_ref()
+                .map(|inner| f32::from_bits(inner.vad.last_rms_dbfs_bits.load(Ordering::Acquire)))
+                .unwrap_or(SILENCE_FLOOR_DBFS)
+        }
+
+        pub fn elapsed(&self) -> Duration {
+            self.inner
+                .as_ref()
+                .map(|inner| inner.started_at.elapsed())
+                .unwrap_or_default()
         }
 
         pub fn stop_and_encode_wav(mut self) -> Result<Vec<u8>, PlatformError> {
@@ -312,6 +502,7 @@ mod imp {
         hwi: SendHwi,
         stop_flag: Arc<AtomicBool>,
         cancel_flag: Arc<AtomicBool>,
+        vad: VadAtomics,
         ready_tx: std::sync::mpsc::Sender<Result<(), PlatformError>>,
     ) -> Result<Vec<i16>, PlatformError> {
         let hwi_handle = hwi.0;
@@ -387,6 +578,7 @@ mod imp {
         let _ = ready_tx.send(Ok(()));
 
         let mut samples = Vec::new();
+        let mut tracker = VadTracker::default();
         let mut next_idx = 0usize;
 
         while !stop_flag.load(Ordering::Acquire) && samples.len() < MAX_RECORD_SAMPLES {
@@ -398,7 +590,22 @@ mod imp {
                 }
                 made_progress = true;
                 if !cancel_flag.load(Ordering::Acquire) {
+                    let prev_len = samples.len();
                     drain_done_buffer(&headers[next_idx], &buffers[next_idx], &mut samples);
+                    let chunk = &samples[prev_len..];
+                    if !chunk.is_empty() {
+                        let rms = compute_rms_dbfs(chunk);
+                        let chunk_ms =
+                            ((chunk.len() as u64 * 1000) / SAMPLE_RATE as u64).max(1) as u32;
+                        let ready = tracker.push_chunk_rms(rms, chunk_ms);
+                        vad.last_rms_dbfs_bits
+                            .store(tracker.last_rms_dbfs().to_bits(), Ordering::Release);
+                        vad.heard_speech
+                            .store(tracker.heard_speech(), Ordering::Release);
+                        if ready {
+                            vad.utterance_ready.store(true, Ordering::Release);
+                        }
+                    }
                 }
                 if samples.len() >= MAX_RECORD_SAMPLES || stop_flag.load(Ordering::Acquire) {
                     next_idx = (next_idx + 1) % NUM_BUFFERS;
@@ -559,6 +766,7 @@ mod imp {
 
     use super::{
         decode_wav_pcm16, encode_wav_pcm16, MAX_RECORD_SAMPLES, MAX_RECORD_SECONDS, SAMPLE_RATE,
+        SILENCE_FLOOR_DBFS,
     };
     use crate::PlatformError;
 
@@ -687,6 +895,7 @@ mod imp {
     struct RecorderInner {
         child: Child,
         temp: TempAudioFile,
+        started_at: Instant,
         cancel_watchdog: Arc<(Mutex<bool>, Condvar)>,
         watchdog: Option<JoinHandle<()>>,
     }
@@ -697,11 +906,16 @@ mod imp {
     }
 
     impl AudioRecorder {
+        pub fn supports_live_vad() -> bool {
+            false
+        }
+
         pub fn start() -> Result<Self, PlatformError> {
             let temp = TempAudioFile::create_empty("paradox_rec")?;
             let path_str = temp.path_str()?;
             let child = spawn_recorder(path_str)?;
             let pid = child.id();
+            let started_at = Instant::now();
 
             let cancel_watchdog = Arc::new((Mutex::new(false), Condvar::new()));
             let wd_signal = cancel_watchdog.clone();
@@ -724,10 +938,31 @@ mod imp {
                 inner: Some(RecorderInner {
                     child,
                     temp,
+                    started_at,
                     cancel_watchdog,
                     watchdog: Some(watchdog),
                 }),
             })
+        }
+
+        pub fn is_utterance_ready(&self) -> bool {
+            false
+        }
+
+        pub fn heard_speech(&self) -> bool {
+            false
+        }
+
+        #[allow(dead_code)]
+        pub fn current_rms_dbfs(&self) -> f32 {
+            SILENCE_FLOOR_DBFS
+        }
+
+        pub fn elapsed(&self) -> Duration {
+            self.inner
+                .as_ref()
+                .map(|inner| inner.started_at.elapsed())
+                .unwrap_or_default()
         }
 
         pub fn stop_and_encode_wav(mut self) -> Result<Vec<u8>, PlatformError> {
@@ -890,10 +1125,31 @@ mod imp {
     pub struct AudioRecorder;
 
     impl AudioRecorder {
+        pub fn supports_live_vad() -> bool {
+            false
+        }
+
         pub fn start() -> Result<Self, PlatformError> {
             Err(PlatformError::Unsupported(
                 "audio recording is not supported on this OS".into(),
             ))
+        }
+
+        pub fn is_utterance_ready(&self) -> bool {
+            false
+        }
+
+        pub fn heard_speech(&self) -> bool {
+            false
+        }
+
+        #[allow(dead_code)]
+        pub fn current_rms_dbfs(&self) -> f32 {
+            super::SILENCE_FLOOR_DBFS
+        }
+
+        pub fn elapsed(&self) -> std::time::Duration {
+            std::time::Duration::ZERO
         }
 
         pub fn stop_and_encode_wav(self) -> Result<Vec<u8>, PlatformError> {
@@ -1036,5 +1292,61 @@ mod tests {
         ));
         assert!(!player.is_playing());
         player.stop();
+    }
+
+    #[test]
+    fn vad_tracker_ignores_clicks_and_completes_utterance_after_trailing_silence() {
+        let mut vad = VadTracker::default();
+        assert!(!vad.heard_speech());
+        assert!(!vad.is_utterance_ready());
+
+        // Short 100ms click followed by silence must NOT trigger speech or utterance_ready.
+        assert!(!vad.push_chunk_rms(-20.0, 100));
+        assert!(!vad.heard_speech());
+        assert!(!vad.push_chunk_rms(-60.0, 100));
+        assert!(!vad.push_chunk_rms(-60.0, 100));
+        assert!(!vad.heard_speech());
+        for _ in 0..10 {
+            assert!(!vad.push_chunk_rms(-60.0, 100));
+        }
+        assert!(!vad.is_utterance_ready());
+
+        // Sustained speech (>= 250ms).
+        assert!(!vad.push_chunk_rms(-24.0, 100));
+        assert!(!vad.push_chunk_rms(-22.0, 100));
+        assert!(!vad.push_chunk_rms(-25.0, 100));
+        assert!(vad.heard_speech());
+        assert!(!vad.is_utterance_ready());
+
+        // Mid-utterance pause (< 900ms) followed by resumed speech resets trailing silence.
+        for _ in 0..6 {
+            assert!(!vad.push_chunk_rms(-55.0, 100));
+        }
+        assert!(!vad.is_utterance_ready());
+        assert!(!vad.push_chunk_rms(-26.0, 100));
+
+        // Now 900ms of trailing silence marks the utterance ready.
+        for _ in 0..8 {
+            assert!(!vad.push_chunk_rms(-58.0, 100));
+        }
+        assert!(vad.push_chunk_rms(-58.0, 100));
+        assert!(vad.is_utterance_ready());
+        assert!((vad.last_rms_dbfs() - (-58.0)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn trim_silence_preserves_short_speech_with_padding() {
+        // 10s silence + 0.3s speech (-20 dBFS approx) + 0.9s trailing silence.
+        let mut samples = vec![0i16; SAMPLE_RATE as usize * 10];
+        samples.extend(std::iter::repeat_n(3277i16, (SAMPLE_RATE as usize * 3) / 10));
+        samples.extend(std::iter::repeat_n(0i16, (SAMPLE_RATE as usize * 9) / 10));
+
+        // Full-clip RMS is very low due to 10s leading silence, yet trimming recovers the utterance.
+        let trimmed = trim_silence_pcm16(&samples, SAMPLE_RATE, DEFAULT_VAD_SPEECH_DBFS, 300);
+        assert_eq!(trimmed.len(), (SAMPLE_RATE as usize * 9) / 10); // 0.3s pad + 0.3s speech + 0.3s pad
+        assert!(has_speech(trimmed, DEFAULT_VAD_SPEECH_DBFS));
+
+        // Pure silence returns empty slice.
+        assert!(trim_silence_pcm16(&vec![0i16; 3200], SAMPLE_RATE, -38.0, 300).is_empty());
     }
 }

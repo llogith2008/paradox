@@ -23,7 +23,8 @@ const MAX_LOG_ENTRIES: usize = 200;
 const DOUBLE_ESC_WINDOW: Duration = Duration::from_millis(450);
 const WINDOW_RESTORE_SAFETY_TIMEOUT: Duration = Duration::from_secs(4);
 const PTT_HOLD_THRESHOLD: Duration = Duration::from_millis(350);
-const ORB_SIZE: egui::Vec2 = egui::vec2(320.0, 142.0);
+const ORB_SIZE: egui::Vec2 = egui::vec2(580.0, 108.0);
+const ORB_MIN_SIZE: egui::Vec2 = egui::vec2(420.0, 96.0);
 const DECK_SIZE: egui::Vec2 = egui::vec2(980.0, 680.0);
 const DECK_MIN_SIZE: egui::Vec2 = egui::vec2(720.0, 520.0);
 const DEFAULT_VOICE_LANG: &str = "en-IN";
@@ -109,10 +110,11 @@ pub struct ParadoxAppState {
     approval_focus_set: bool,
     last_escape_at: Option<Instant>,
 
-    // Phase 2 & 3: Compact Orb, Cursor Overlay, Auto-Hide & Voice Commanding
+    // Phase 2 & 3: Floating Chat Bar, Cursor Overlay, Auto-Hide & Always-On Voice
     orb_mode: bool,
     cursor_overlay_enabled: bool,
     auto_speak: bool,
+    always_on_mic: bool,
     voice_state: VoiceUiState,
     voice_lang: String,
     audio_status: String,
@@ -172,10 +174,11 @@ impl ParadoxAppState {
             orb_mode: false,
             cursor_overlay_enabled: true,
             auto_speak: true,
+            always_on_mic: true,
             voice_state: VoiceUiState::Idle,
             voice_lang: DEFAULT_VOICE_LANG.to_string(),
             audio_status: "Ready".to_string(),
-            last_caption: "Ready — Ctrl+Space to talk".to_string(),
+            last_caption: "Auto-mic ON — talk or type".to_string(),
             overlay_hidden_since: None,
             ptt_key_held: false,
             ptt_started_on_press: false,
@@ -226,7 +229,7 @@ impl ParadoxApp {
     fn set_orb_mode(&mut self, ctx: &egui::Context, enabled: bool) {
         self.state.orb_mode = enabled;
         if enabled {
-            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(240.0, 120.0)));
+            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(ORB_MIN_SIZE));
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(ORB_SIZE));
             ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
                 egui::WindowLevel::AlwaysOnTop,
@@ -255,6 +258,12 @@ impl ParadoxApp {
         self.state.auto_speak = !self.state.auto_speak;
         self.worker
             .send(UiCommand::SetAutoSpeak(self.state.auto_speak));
+    }
+
+    fn toggle_always_on_mic(&mut self) {
+        self.state.always_on_mic = !self.state.always_on_mic;
+        self.worker
+            .send(UiCommand::SetAlwaysOnMic(self.state.always_on_mic));
     }
 
     fn toggle_voice_record(&mut self) {
@@ -563,10 +572,13 @@ impl ParadoxApp {
                     }
                 }
                 UiEvent::AudioStatus(msg) => {
-                    if msg != "Ready" {
+                    if msg != "Ready" && msg != "Listening (hands-free)..." {
                         self.state.last_caption = msg.clone();
                     }
                     self.state.audio_status = msg;
+                }
+                UiEvent::AlwaysOnMicChanged(enabled) => {
+                    self.state.always_on_mic = enabled;
                 }
                 UiEvent::OverlayHidden(hidden) => {
                     if hidden {
@@ -995,7 +1007,7 @@ impl ParadoxApp {
                                 reason: "ui_stop_button".into(),
                             });
                         }
-                        if ui.button("Float Orb").clicked() {
+                        if ui.button("Float Bar").clicked() {
                             self.set_orb_mode(ctx, true);
                         }
                     });
@@ -1149,6 +1161,29 @@ impl ParadoxApp {
             });
             if ui.add(speak_btn).clicked() {
                 self.toggle_auto_speak();
+            }
+
+            let mic_auto_label = if self.state.always_on_mic {
+                "Auto-Mic: ON"
+            } else {
+                "Auto-Mic: OFF"
+            };
+            let mic_auto_btn = egui::Button::new(
+                RichText::new(mic_auto_label).small().strong().color(
+                    if self.state.always_on_mic {
+                        ACCENT_EMERALD
+                    } else {
+                        TEXT_MUTED
+                    },
+                ),
+            )
+            .fill(if self.state.always_on_mic {
+                BG_EMERALD_TINT
+            } else {
+                BG_ELEVATED
+            });
+            if ui.add(mic_auto_btn).clicked() {
+                self.toggle_always_on_mic();
             }
 
             ui.label(
@@ -1367,6 +1402,14 @@ impl ParadoxApp {
             if ui.button(speak_label).clicked() {
                 self.toggle_auto_speak();
             }
+            let mic_auto_label = if self.state.always_on_mic {
+                "Auto-Mic: ON"
+            } else {
+                "Auto-Mic: OFF"
+            };
+            if ui.button(mic_auto_label).clicked() {
+                self.toggle_always_on_mic();
+            }
         });
 
         ui.add_space(12.0);
@@ -1394,10 +1437,11 @@ impl ParadoxApp {
                 Frame::new()
                     .fill(BG_OBSIDIAN)
                     .stroke(Stroke::new(1.5_f32, ACCENT_CYAN))
-                    .inner_margin(Margin::symmetric(12, 10)),
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::symmetric(12, 8)),
             )
             .show(ctx, |ui| {
-                // Header: E2EE dot + PARADOX + Live stream pill + Expand button
+                // Row 1: E2EE dot + PARADOX + LIVE/PAUSED + CUR + AUTO-MIC + Expand
                 ui.horizontal(|ui| {
                     let dot_color = match self.state.conn_state {
                         ConnState::Connected => ACCENT_EMERALD,
@@ -1437,6 +1481,29 @@ impl ParadoxApp {
                     if ui.add(cur_btn).clicked() {
                         self.toggle_cursor_overlay();
                     }
+                    let auto_mic_txt = if self.state.always_on_mic {
+                        "AUTO-MIC ON"
+                    } else {
+                        "MIC MUTED"
+                    };
+                    let auto_mic_btn = egui::Button::new(
+                        RichText::new(auto_mic_txt)
+                            .small()
+                            .strong()
+                            .color(if self.state.always_on_mic {
+                                ACCENT_EMERALD
+                            } else {
+                                TEXT_MUTED
+                            }),
+                    )
+                    .fill(if self.state.always_on_mic {
+                        BG_EMERALD_TINT
+                    } else {
+                        BG_ELEVATED
+                    });
+                    if ui.add(auto_mic_btn).clicked() {
+                        self.toggle_always_on_mic();
+                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui.button(RichText::new("Expand").small()).clicked() {
                             self.set_orb_mode(ctx, false);
@@ -1446,10 +1513,29 @@ impl ParadoxApp {
 
                 ui.add_space(6.0);
 
-                // Primary voice & stop row
+                // Row 2: Skydive-style inline chat bar + Send + Mic + STOP
                 ui.horizontal(|ui| {
+                    let input_w = (ui.available_width() - 224.0).max(150.0);
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.state.prompt_input)
+                            .desired_width(input_w)
+                            .hint_text("Talk or type a command..."),
+                    );
+                    let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                    let send_btn = egui::Button::new(
+                        RichText::new("Send").strong().color(BG_OBSIDIAN),
+                    )
+                    .fill(ACCENT_CYAN)
+                    .min_size(egui::vec2(52.0, 26.0));
+                    let send_clicked = ui.add(send_btn).clicked();
+                    if (enter || send_clicked) && !self.state.prompt_input.trim().is_empty() {
+                        let msg = std::mem::take(&mut self.state.prompt_input);
+                        self.state.last_caption = msg.clone();
+                        self.state.push_log(LogLevel::Info, "YOU", msg.clone());
+                        self.worker.send(UiCommand::SendChat { message: msg });
+                    }
                     let mic_btn =
-                        voice_mic_button_sized(self.state.voice_state, ui.input(|i| i.time), [200.0, 44.0]);
+                        voice_mic_button_sized(self.state.voice_state, ui.input(|i| i.time), [84.0, 26.0]);
                     if ui.add(mic_btn).clicked() {
                         self.toggle_voice_record();
                     }
@@ -1457,7 +1543,7 @@ impl ParadoxApp {
                         RichText::new("STOP").strong().color(Color32::WHITE),
                     )
                     .fill(ACCENT_RED)
-                    .min_size(egui::vec2(82.0, 44.0));
+                    .min_size(egui::vec2(56.0, 26.0));
                     if ui.add(stop_btn).clicked() {
                         self.worker.send(UiCommand::SendBargeIn {
                             reason: "orb_stop_button".into(),
@@ -1465,16 +1551,16 @@ impl ParadoxApp {
                     }
                 });
 
-                ui.add_space(6.0);
+                ui.add_space(5.0);
 
-                // Single-line live status / stream telemetry caption
-                let caption = truncate_caption(&self.state.last_caption, 44);
+                // Row 3: Single-line live status / transcript / reply + stream telemetry
+                let caption = truncate_caption(&self.state.last_caption, 66);
                 let tele = match self.state.rtt_ms {
                     Some(ms) => format!("{ms:.0}ms · {:.0}% saved · {caption}", self.state.byte_savings_pct),
                     None => caption,
                 };
                 ui.label(
-                    RichText::new(truncate_caption(&tele, 50))
+                    RichText::new(truncate_caption(&tele, 78))
                         .small()
                         .monospace()
                         .color(TEXT_MUTED),
@@ -1582,7 +1668,7 @@ impl eframe::App for ParadoxApp {
         self.handle_ptt_shortcut(ctx);
 
         if self.state.voice_state == VoiceUiState::Recording {
-            ctx.request_repaint_after(Duration::from_millis(80));
+            ctx.request_repaint_after(Duration::from_millis(120));
         }
 
         if self.state.profile.is_none() {
@@ -1691,6 +1777,7 @@ mod tests {
         assert!(!st.orb_mode);
         assert!(st.cursor_overlay_enabled);
         assert!(st.auto_speak);
+        assert!(st.always_on_mic);
         assert_eq!(st.voice_state, VoiceUiState::Idle);
         assert_eq!(st.voice_lang, "en-IN");
         assert!(st.overlay_hidden_since.is_none());

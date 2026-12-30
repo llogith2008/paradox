@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
@@ -15,7 +15,10 @@ use paradox_node::{
     decode_ed25519_pub_b64, ApprovalCallback, ApprovalRequest, AuthClient, DeviceInfo, NodeClient,
     NodeConfig, NodeEvent, NodeHandle, NodeProfile, PairedDevice, ServerKeyInfo, TotpSetupResponse,
 };
-use paradox_platform::{compute_rms_dbfs, decode_wav_pcm16, native_platform, AudioPlayer, AudioRecorder};
+use paradox_platform::{
+    compute_rms_dbfs, decode_wav_pcm16, encode_wav_pcm16, native_platform, trim_silence_pcm16,
+    AudioPlayer, AudioRecorder, DEFAULT_VAD_SPEECH_DBFS,
+};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle as TokioJoinHandle;
 
@@ -24,6 +27,13 @@ use crate::overlay::CursorOverlayHandle;
 const WINDOW_AUTO_RESTORE_TIMEOUT: Duration = Duration::from_secs(4);
 const DEFAULT_VOICE_LANG: &str = "en-IN";
 const SILENCE_DROP_DBFS: f32 = -90.0;
+const VAD_POLL_INTERVAL: Duration = Duration::from_millis(120);
+const VAD_ECHO_COOLDOWN: Duration = Duration::from_millis(300);
+const VAD_BARGE_IN_COOLDOWN: Duration = Duration::from_millis(500);
+const VAD_MAX_UTTERANCE_DURATION: Duration = Duration::from_secs(15);
+const VAD_IDLE_RECYCLE_DURATION: Duration = Duration::from_secs(12);
+const VAD_TRANSCRIBING_TIMEOUT: Duration = Duration::from_secs(25);
+const VAD_TRIM_PAD_MS: u32 = 300;
 
 /// Live voice pipeline state rendered in the Control Deck and Floating Orb.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,6 +86,7 @@ pub enum UiCommand {
     StopVoiceRecordAndSend,
     CancelVoiceRecord,
     SetAutoSpeak(bool),
+    SetAlwaysOnMic(bool),
     RefreshDevices,
     RevokeDevice {
         device_id: String,
@@ -117,6 +128,7 @@ pub enum UiEvent {
         language: String,
     },
     AudioStatus(String),
+    AlwaysOnMicChanged(bool),
     OverlayHidden(bool),
     DevicesLoaded(Result<Vec<PairedDevice>, String>),
     DeviceRevoked(Result<String, String>),
@@ -133,6 +145,12 @@ type SharedRecorder = Arc<Mutex<Option<AudioRecorder>>>;
 struct VoiceRuntime {
     player: Arc<AudioPlayer>,
     auto_speak: Arc<AtomicBool>,
+    always_on_mic: Arc<AtomicBool>,
+    manual_recording: Arc<AtomicBool>,
+    vad_recording: Arc<AtomicBool>,
+    vad_starting: Arc<AtomicBool>,
+    node_connected: Arc<AtomicBool>,
+    transcribing_since: Arc<Mutex<Option<Instant>>>,
     audio_gen: Arc<AtomicU64>,
     vis_gen: Arc<AtomicU64>,
     recorder: SharedRecorder,
@@ -144,6 +162,12 @@ impl VoiceRuntime {
         Self {
             player: Arc::new(AudioPlayer::new()),
             auto_speak: Arc::new(AtomicBool::new(true)),
+            always_on_mic: Arc::new(AtomicBool::new(true)),
+            manual_recording: Arc::new(AtomicBool::new(false)),
+            vad_recording: Arc::new(AtomicBool::new(false)),
+            vad_starting: Arc::new(AtomicBool::new(false)),
+            node_connected: Arc::new(AtomicBool::new(false)),
+            transcribing_since: Arc::new(Mutex::new(None)),
             audio_gen: Arc::new(AtomicU64::new(0)),
             vis_gen: Arc::new(AtomicU64::new(0)),
             recorder: Arc::new(Mutex::new(None)),
@@ -151,7 +175,47 @@ impl VoiceRuntime {
         }
     }
 
+    fn set_transcribing(&self, active: bool) {
+        if let Ok(mut slot) = self.transcribing_since.lock() {
+            *slot = if active { Some(Instant::now()) } else { None };
+        }
+    }
+
+    fn is_transcribing(&self) -> bool {
+        self.transcribing_since
+            .lock()
+            .ok()
+            .and_then(|slot| *slot)
+            .is_some()
+    }
+
+    fn transcribing_timed_out(&self) -> bool {
+        self.transcribing_since
+            .lock()
+            .ok()
+            .and_then(|slot| *slot)
+            .map(|since| since.elapsed() >= VAD_TRANSCRIBING_TIMEOUT)
+            .unwrap_or(false)
+    }
+
     fn cancel_recorder_async(&self) {
+        self.manual_recording.store(false, Ordering::Release);
+        self.vad_recording.store(false, Ordering::Release);
+        let taken = self
+            .recorder
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        if let Some(rec) = taken {
+            tokio::task::spawn_blocking(move || rec.cancel());
+        }
+    }
+
+    fn cancel_vad_recorder_async(&self) {
+        if !self.vad_recording.load(Ordering::Acquire) {
+            return;
+        }
+        self.vad_recording.store(false, Ordering::Release);
         let taken = self
             .recorder
             .lock()
@@ -164,6 +228,7 @@ impl VoiceRuntime {
 
     fn stop_all_audio(&self) -> u64 {
         let next_gen = self.audio_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        self.set_transcribing(false);
         self.player.stop();
         self.cancel_recorder_async();
         next_gen
@@ -318,10 +383,34 @@ async fn worker_loop(
     let voice = VoiceRuntime::new(overlay);
     let mut voice_lang = DEFAULT_VOICE_LANG.to_string();
     let mut session: Option<SessionState> = None;
+    let mut echo_cooldown_until: Option<Instant> = None;
+    let mut vad_tick = tokio::time::interval(VAD_POLL_INTERVAL);
+    vad_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-    while let Some(cmd) = async_cmd_rx.recv().await {
+    loop {
+        let cmd = tokio::select! {
+            maybe_cmd = async_cmd_rx.recv() => {
+                match maybe_cmd {
+                    Some(c) => c,
+                    None => break,
+                }
+            }
+            _ = vad_tick.tick() => {
+                poll_always_on_vad(
+                    &voice,
+                    &mut echo_cooldown_until,
+                    &session,
+                    &voice_lang,
+                    &ev_tx,
+                    &egui_ctx,
+                )
+                .await;
+                continue;
+            }
+        };
         match cmd {
             UiCommand::Shutdown => {
+                voice.node_connected.store(false, Ordering::Release);
                 voice.vis_gen.fetch_add(1, Ordering::AcqRel);
                 voice.stop_all_audio();
                 voice.overlay.hide();
@@ -555,6 +644,7 @@ async fn worker_loop(
             }
 
             UiCommand::DisconnectNode => {
+                voice.node_connected.store(false, Ordering::Release);
                 voice.vis_gen.fetch_add(1, Ordering::AcqRel);
                 voice.stop_all_audio();
                 voice.overlay.hide();
@@ -565,6 +655,7 @@ async fn worker_loop(
 
             UiCommand::SendBargeIn { reason } => {
                 voice.stop_all_audio();
+                echo_cooldown_until = Some(Instant::now() + VAD_BARGE_IN_COOLDOWN);
                 emit(&ev_tx, &egui_ctx, UiEvent::VoiceState(VoiceUiState::Idle));
                 emit(&ev_tx, &egui_ctx, UiEvent::AudioStatus("Stopped".into()));
                 clear_all_pending(&pending);
@@ -658,16 +749,54 @@ async fn worker_loop(
                 );
             }
 
+            UiCommand::SetAlwaysOnMic(enabled) => {
+                if enabled && !AudioRecorder::supports_live_vad() {
+                    voice.always_on_mic.store(false, Ordering::Release);
+                    emit(&ev_tx, &egui_ctx, UiEvent::AlwaysOnMicChanged(false));
+                    emit(
+                        &ev_tx,
+                        &egui_ctx,
+                        UiEvent::AudioStatus(
+                            "Hands-free VAD requires Windows mic (use MIC / Ctrl+Space)".into(),
+                        ),
+                    );
+                } else {
+                    voice.always_on_mic.store(enabled, Ordering::Release);
+                    if !enabled {
+                        voice.cancel_vad_recorder_async();
+                        if !voice.manual_recording.load(Ordering::Acquire)
+                            && !voice.player.is_playing()
+                            && !voice.is_transcribing()
+                        {
+                            emit(&ev_tx, &egui_ctx, UiEvent::VoiceState(VoiceUiState::Idle));
+                        }
+                        emit(
+                            &ev_tx,
+                            &egui_ctx,
+                            UiEvent::AudioStatus("Auto-mic muted".into()),
+                        );
+                    } else {
+                        emit(
+                            &ev_tx,
+                            &egui_ctx,
+                            UiEvent::AudioStatus("Auto-mic ON".into()),
+                        );
+                    }
+                }
+            }
+
             UiCommand::StartVoiceRecord { lang } => {
                 if !lang.trim().is_empty() {
                     voice_lang = lang.trim().to_string();
                 }
-                // Starting voice input immediately interrupts any playing TTS audio.
+                // Starting manual voice input immediately interrupts playback and any VAD listener.
                 let my_gen = voice.stop_all_audio();
+                voice.manual_recording.store(true, Ordering::Release);
                 let start_res = tokio::task::spawn_blocking(AudioRecorder::start).await;
                 match start_res {
                     Ok(Ok(rec)) => {
                         if voice.audio_gen.load(Ordering::Acquire) != my_gen {
+                            voice.manual_recording.store(false, Ordering::Release);
                             tokio::task::spawn_blocking(move || rec.cancel());
                             continue;
                         }
@@ -684,6 +813,7 @@ async fn worker_loop(
                         emit(&ev_tx, &egui_ctx, UiEvent::AudioStatus("Listening...".into()));
                     }
                     Ok(Err(e)) => {
+                        voice.manual_recording.store(false, Ordering::Release);
                         emit(&ev_tx, &egui_ctx, UiEvent::VoiceState(VoiceUiState::Error));
                         emit(
                             &ev_tx,
@@ -692,6 +822,7 @@ async fn worker_loop(
                         );
                     }
                     Err(e) => {
+                        voice.manual_recording.store(false, Ordering::Release);
                         emit(&ev_tx, &egui_ctx, UiEvent::VoiceState(VoiceUiState::Error));
                         emit(
                             &ev_tx,
@@ -703,6 +834,8 @@ async fn worker_loop(
             }
 
             UiCommand::StopVoiceRecordAndSend => {
+                let was_vad = voice.vad_recording.swap(false, Ordering::AcqRel);
+                voice.manual_recording.store(false, Ordering::Release);
                 let maybe_rec = voice
                     .recorder
                     .lock()
@@ -714,6 +847,7 @@ async fn worker_loop(
                 };
 
                 let my_gen = voice.audio_gen.fetch_add(1, Ordering::AcqRel) + 1;
+                voice.set_transcribing(true);
                 emit(
                     &ev_tx,
                     &egui_ctx,
@@ -732,6 +866,7 @@ async fn worker_loop(
                 let wav_bytes = match encoded {
                     Ok(Ok(bytes)) => bytes,
                     Ok(Err(e)) => {
+                        voice.set_transcribing(false);
                         emit(&ev_tx, &egui_ctx, UiEvent::VoiceState(VoiceUiState::Error));
                         emit(
                             &ev_tx,
@@ -741,6 +876,7 @@ async fn worker_loop(
                         continue;
                     }
                     Err(e) => {
+                        voice.set_transcribing(false);
                         emit(&ev_tx, &egui_ctx, UiEvent::VoiceState(VoiceUiState::Error));
                         emit(
                             &ev_tx,
@@ -751,9 +887,25 @@ async fn worker_loop(
                     }
                 };
 
-                match decode_wav_pcm16(&wav_bytes) {
-                    Ok((_rate, samples)) => {
-                        if samples.is_empty() || compute_rms_dbfs(&samples) <= SILENCE_DROP_DBFS {
+                let wav_bytes = match decode_wav_pcm16(&wav_bytes) {
+                    Ok((rate, samples)) => {
+                        if was_vad {
+                            let trimmed = trim_silence_pcm16(
+                                &samples,
+                                rate,
+                                DEFAULT_VAD_SPEECH_DBFS,
+                                VAD_TRIM_PAD_MS,
+                            );
+                            if trimmed.is_empty() {
+                                voice.set_transcribing(false);
+                                emit(&ev_tx, &egui_ctx, UiEvent::VoiceState(VoiceUiState::Idle));
+                                continue;
+                            }
+                            encode_wav_pcm16(trimmed, rate)
+                        } else if samples.is_empty()
+                            || compute_rms_dbfs(&samples) <= SILENCE_DROP_DBFS
+                        {
+                            voice.set_transcribing(false);
                             emit(&ev_tx, &egui_ctx, UiEvent::VoiceState(VoiceUiState::Idle));
                             emit(
                                 &ev_tx,
@@ -761,9 +913,12 @@ async fn worker_loop(
                                 UiEvent::AudioStatus("No audio signal detected".into()),
                             );
                             continue;
+                        } else {
+                            wav_bytes
                         }
                     }
                     Err(e) => {
+                        voice.set_transcribing(false);
                         emit(&ev_tx, &egui_ctx, UiEvent::VoiceState(VoiceUiState::Error));
                         emit(
                             &ev_tx,
@@ -772,13 +927,14 @@ async fn worker_loop(
                         );
                         continue;
                     }
-                }
+                };
 
                 let byte_len = wav_bytes.len();
+                let mode = if was_vad { "vad" } else { "ptt" };
                 let sent = session
                     .as_ref()
                     .and_then(|st| st.node_handle.as_ref())
-                    .map(|h| h.send_audio(wav_bytes, voice_lang.clone(), "ptt".into()));
+                    .map(|h| h.send_audio(wav_bytes, voice_lang.clone(), mode.into()));
                 match sent {
                     Some(Ok(())) => {
                         emit(
@@ -788,6 +944,7 @@ async fn worker_loop(
                         );
                     }
                     Some(Err(e)) => {
+                        voice.set_transcribing(false);
                         emit(&ev_tx, &egui_ctx, UiEvent::VoiceState(VoiceUiState::Error));
                         emit(
                             &ev_tx,
@@ -796,6 +953,7 @@ async fn worker_loop(
                         );
                     }
                     None => {
+                        voice.set_transcribing(false);
                         emit(&ev_tx, &egui_ctx, UiEvent::VoiceState(VoiceUiState::Error));
                         emit(
                             &ev_tx,
@@ -881,6 +1039,7 @@ async fn worker_loop(
             }
 
             UiCommand::Logout => {
+                voice.node_connected.store(false, Ordering::Release);
                 voice.vis_gen.fetch_add(1, Ordering::AcqRel);
                 voice.stop_all_audio();
                 voice.overlay.hide();
@@ -901,6 +1060,246 @@ async fn worker_loop(
     }
 }
 
+async fn poll_always_on_vad(
+    voice: &VoiceRuntime,
+    echo_cooldown_until: &mut Option<Instant>,
+    session: &Option<SessionState>,
+    voice_lang: &str,
+    ev_tx: &Sender<UiEvent>,
+    egui_ctx: &egui::Context,
+) {
+    if !voice.always_on_mic.load(Ordering::Acquire)
+        || !voice.node_connected.load(Ordering::Acquire)
+    {
+        voice.cancel_vad_recorder_async();
+        return;
+    }
+
+    if !AudioRecorder::supports_live_vad() {
+        voice.always_on_mic.store(false, Ordering::Release);
+        emit(ev_tx, egui_ctx, UiEvent::AlwaysOnMicChanged(false));
+        emit(
+            ev_tx,
+            egui_ctx,
+            UiEvent::AudioStatus(
+                "Hands-free VAD requires Windows mic (use MIC / Ctrl+Space)".into(),
+            ),
+        );
+        return;
+    }
+
+    // Echo guard: immediately drop any active VAD capture while PARADOX is speaking.
+    if voice.player.is_playing() {
+        *echo_cooldown_until = Some(Instant::now() + VAD_ECHO_COOLDOWN);
+        voice.cancel_vad_recorder_async();
+        return;
+    }
+    if let Some(until) = *echo_cooldown_until {
+        if Instant::now() < until {
+            return;
+        }
+        *echo_cooldown_until = None;
+    }
+
+    if voice.is_transcribing() {
+        if voice.transcribing_timed_out() {
+            voice.set_transcribing(false);
+            emit(ev_tx, egui_ctx, UiEvent::VoiceState(VoiceUiState::Idle));
+            emit(ev_tx, egui_ctx, UiEvent::AudioStatus("Ready".into()));
+        } else {
+            return;
+        }
+    }
+
+    if voice.manual_recording.load(Ordering::Acquire)
+        || voice.vad_starting.load(Ordering::Acquire)
+    {
+        return;
+    }
+
+    if voice.vad_recording.load(Ordering::Acquire) {
+        enum VadAction {
+            KeepListening,
+            SendClip(AudioRecorder),
+            RecycleIdle(AudioRecorder),
+        }
+
+        let action = voice
+            .recorder
+            .lock()
+            .ok()
+            .map(|mut slot| match slot.as_ref() {
+                None => {
+                    voice.vad_recording.store(false, Ordering::Release);
+                    VadAction::KeepListening
+                }
+                Some(rec) => {
+                    let ready = rec.is_utterance_ready();
+                    let heard = rec.heard_speech();
+                    let elapsed = rec.elapsed();
+                    if ready || (heard && elapsed >= VAD_MAX_UTTERANCE_DURATION) {
+                        voice.vad_recording.store(false, Ordering::Release);
+                        match slot.take() {
+                            Some(taken) => VadAction::SendClip(taken),
+                            None => VadAction::KeepListening,
+                        }
+                    } else if !heard && elapsed >= VAD_IDLE_RECYCLE_DURATION {
+                        voice.vad_recording.store(false, Ordering::Release);
+                        match slot.take() {
+                            Some(taken) => VadAction::RecycleIdle(taken),
+                            None => VadAction::KeepListening,
+                        }
+                    } else {
+                        VadAction::KeepListening
+                    }
+                }
+            })
+            .unwrap_or(VadAction::KeepListening);
+
+        match action {
+            VadAction::KeepListening => {}
+            VadAction::RecycleIdle(rec) => {
+                // Silent idle recycle: zero network traffic and bounded RAM usage.
+                tokio::task::spawn_blocking(move || rec.cancel());
+            }
+            VadAction::SendClip(rec) => {
+                let my_gen = voice.audio_gen.fetch_add(1, Ordering::AcqRel) + 1;
+                let encoded = tokio::task::spawn_blocking(move || rec.stop_and_encode_wav()).await;
+                if voice.audio_gen.load(Ordering::Acquire) != my_gen
+                    || voice.player.is_playing()
+                    || !voice.always_on_mic.load(Ordering::Acquire)
+                    || !voice.node_connected.load(Ordering::Acquire)
+                {
+                    return;
+                }
+                let Ok(Ok(wav_bytes)) = encoded else {
+                    emit(ev_tx, egui_ctx, UiEvent::VoiceState(VoiceUiState::Idle));
+                    return;
+                };
+                let Ok((rate, samples)) = decode_wav_pcm16(&wav_bytes) else {
+                    emit(ev_tx, egui_ctx, UiEvent::VoiceState(VoiceUiState::Idle));
+                    return;
+                };
+                let trimmed = trim_silence_pcm16(
+                    &samples,
+                    rate,
+                    DEFAULT_VAD_SPEECH_DBFS,
+                    VAD_TRIM_PAD_MS,
+                );
+                if trimmed.is_empty() {
+                    return;
+                }
+                let wav_bytes = encode_wav_pcm16(trimmed, rate);
+                let byte_len = wav_bytes.len();
+                voice.set_transcribing(true);
+                emit(
+                    ev_tx,
+                    egui_ctx,
+                    UiEvent::VoiceState(VoiceUiState::Transcribing),
+                );
+                emit(
+                    ev_tx,
+                    egui_ctx,
+                    UiEvent::AudioStatus("Processing voice...".into()),
+                );
+                let sent = session
+                    .as_ref()
+                    .and_then(|st| st.node_handle.as_ref())
+                    .map(|h| h.send_audio(wav_bytes, voice_lang.to_string(), "vad".into()));
+                match sent {
+                    Some(Ok(())) => {
+                        emit(
+                            ev_tx,
+                            egui_ctx,
+                            UiEvent::AudioStatus(format!("Sent {byte_len} B encrypted voice")),
+                        );
+                    }
+                    Some(Err(e)) => {
+                        voice.set_transcribing(false);
+                        emit(ev_tx, egui_ctx, UiEvent::VoiceState(VoiceUiState::Error));
+                        emit(
+                            ev_tx,
+                            egui_ctx,
+                            UiEvent::AudioStatus(format!("Voice send failed: {e}")),
+                        );
+                    }
+                    None => {
+                        voice.set_transcribing(false);
+                        emit(ev_tx, egui_ctx, UiEvent::VoiceState(VoiceUiState::Idle));
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    // No active recorder: start a passive hands-free VAD listener without racing other starts.
+    if voice
+        .vad_starting
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let my_gen = voice.audio_gen.load(Ordering::Acquire);
+    let voice_clone = voice.clone();
+    let tx = ev_tx.clone();
+    let ctx = egui_ctx.clone();
+    tokio::spawn(async move {
+        let start_res = tokio::task::spawn_blocking(AudioRecorder::start).await;
+        match start_res {
+            Ok(Ok(rec)) => {
+                let still_valid = voice_clone.audio_gen.load(Ordering::Acquire) == my_gen
+                    && voice_clone.always_on_mic.load(Ordering::Acquire)
+                    && voice_clone.node_connected.load(Ordering::Acquire)
+                    && !voice_clone.manual_recording.load(Ordering::Acquire)
+                    && !voice_clone.player.is_playing()
+                    && !voice_clone.is_transcribing();
+                if !still_valid {
+                    tokio::task::spawn_blocking(move || rec.cancel());
+                } else if let Ok(mut slot) = voice_clone.recorder.lock() {
+                    if slot.is_some() {
+                        tokio::task::spawn_blocking(move || rec.cancel());
+                    } else {
+                        *slot = Some(rec);
+                        voice_clone.vad_recording.store(true, Ordering::Release);
+                        emit(&tx, &ctx, UiEvent::VoiceState(VoiceUiState::Recording));
+                        emit(
+                            &tx,
+                            &ctx,
+                            UiEvent::AudioStatus("Listening (hands-free)...".into()),
+                        );
+                    }
+                } else {
+                    tokio::task::spawn_blocking(move || rec.cancel());
+                }
+            }
+            Ok(Err(e)) => {
+                // Disable auto-mic once on missing/unavailable hardware to avoid retry spam.
+                voice_clone.always_on_mic.store(false, Ordering::Release);
+                emit(&tx, &ctx, UiEvent::AlwaysOnMicChanged(false));
+                emit(&tx, &ctx, UiEvent::VoiceState(VoiceUiState::Idle));
+                emit(
+                    &tx,
+                    &ctx,
+                    UiEvent::AudioStatus(format!("Auto-mic paused (no mic): {e}")),
+                );
+            }
+            Err(e) => {
+                voice_clone.always_on_mic.store(false, Ordering::Release);
+                emit(&tx, &ctx, UiEvent::AlwaysOnMicChanged(false));
+                emit(&tx, &ctx, UiEvent::VoiceState(VoiceUiState::Idle));
+                emit(
+                    &tx,
+                    &ctx,
+                    UiEvent::AudioStatus(format!("Auto-mic task failed: {e}")),
+                );
+            }
+        }
+        voice_clone.vad_starting.store(false, Ordering::Release);
+    });
+}
+
 fn handle_node_event_side_effects(
     ev: NodeEvent,
     tx: &Sender<UiEvent>,
@@ -908,6 +1307,16 @@ fn handle_node_event_side_effects(
     voice: &VoiceRuntime,
 ) {
     match ev {
+        NodeEvent::Connected { .. } => {
+            voice.node_connected.store(true, Ordering::Release);
+            emit(tx, ctx, UiEvent::Node(ev));
+        }
+        NodeEvent::Disconnected { .. } => {
+            voice.node_connected.store(false, Ordering::Release);
+            voice.cancel_vad_recorder_async();
+            voice.set_transcribing(false);
+            emit(tx, ctx, UiEvent::Node(ev));
+        }
         NodeEvent::OverlayCursor {
             x,
             y,
@@ -982,6 +1391,7 @@ fn handle_node_event_side_effects(
                     UiEvent::AudioStatus("Voice stop phrase detected".into()),
                 );
             } else if text.trim().is_empty() {
+                voice.set_transcribing(false);
                 emit(tx, ctx, UiEvent::VoiceState(VoiceUiState::Idle));
                 emit(tx, ctx, UiEvent::AudioStatus("No speech detected".into()));
             }
@@ -989,11 +1399,14 @@ fn handle_node_event_side_effects(
         NodeEvent::ChatReply { text, language } => {
             emit(tx, ctx, UiEvent::ChatReply { text, language });
             if !voice.auto_speak.load(Ordering::Acquire) {
+                voice.set_transcribing(false);
                 emit(tx, ctx, UiEvent::VoiceState(VoiceUiState::Idle));
             }
         }
         NodeEvent::AudioReceived { meta, wav_bytes } => {
+            voice.set_transcribing(false);
             if voice.auto_speak.load(Ordering::Acquire) {
+                voice.cancel_vad_recorder_async();
                 let my_gen = voice.audio_gen.fetch_add(1, Ordering::AcqRel) + 1;
                 match voice.player.play_wav_async(wav_bytes) {
                     Ok(()) => {
