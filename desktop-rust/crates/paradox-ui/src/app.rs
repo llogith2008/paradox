@@ -23,7 +23,7 @@ const MAX_LOG_ENTRIES: usize = 200;
 const DOUBLE_ESC_WINDOW: Duration = Duration::from_millis(450);
 const WINDOW_RESTORE_SAFETY_TIMEOUT: Duration = Duration::from_secs(4);
 const PTT_HOLD_THRESHOLD: Duration = Duration::from_millis(350);
-const ORB_SIZE: egui::Vec2 = egui::vec2(260.0, 128.0);
+const ORB_SIZE: egui::Vec2 = egui::vec2(320.0, 142.0);
 const DECK_SIZE: egui::Vec2 = egui::vec2(980.0, 680.0);
 const DECK_MIN_SIZE: egui::Vec2 = egui::vec2(720.0, 520.0);
 const DEFAULT_VOICE_LANG: &str = "en-IN";
@@ -149,7 +149,7 @@ impl ParadoxAppState {
             session_id: String::new(),
             heartbeat_ms: 15_000,
             rtt_ms: None,
-            streaming: false,
+            streaming: true,
             frames_sent: 0,
             frames_skipped: 0,
             byte_savings_pct: 0.0,
@@ -995,7 +995,7 @@ impl ParadoxApp {
                                 reason: "ui_stop_button".into(),
                             });
                         }
-                        if ui.button("Orb").clicked() {
+                        if ui.button("Float Orb").clicked() {
                             self.set_orb_mode(ctx, true);
                         }
                     });
@@ -1397,7 +1397,7 @@ impl ParadoxApp {
                     .inner_margin(Margin::symmetric(12, 10)),
             )
             .show(ctx, |ui| {
-                // Header: E2EE dot + PARADOX + Expand button
+                // Header: E2EE dot + PARADOX + Live stream pill + Expand button
                 ui.horizontal(|ui| {
                     let dot_color = match self.state.conn_state {
                         ConnState::Connected => ACCENT_EMERALD,
@@ -1414,6 +1414,29 @@ impl ParadoxApp {
                             .size(13.0)
                             .color(ACCENT_CYAN),
                     );
+                    let live_txt = if self.state.streaming { "LIVE" } else { "PAUSED" };
+                    let live_btn = egui::Button::new(
+                        RichText::new(live_txt)
+                            .small()
+                            .strong()
+                            .color(if self.state.streaming { BG_OBSIDIAN } else { TEXT_MUTED }),
+                    )
+                    .fill(if self.state.streaming { ACCENT_EMERALD } else { BG_ELEVATED });
+                    if ui.add(live_btn).clicked() {
+                        self.state.streaming = !self.state.streaming;
+                        self.worker.send(UiCommand::SetStreaming {
+                            enabled: self.state.streaming,
+                        });
+                    }
+                    let cur_btn = egui::Button::new(
+                        RichText::new("CUR")
+                            .small()
+                            .color(if self.state.cursor_overlay_enabled { ACCENT_CYAN } else { TEXT_MUTED }),
+                    )
+                    .fill(BG_ELEVATED);
+                    if ui.add(cur_btn).clicked() {
+                        self.toggle_cursor_overlay();
+                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui.button(RichText::new("Expand").small()).clicked() {
                             self.set_orb_mode(ctx, false);
@@ -1426,7 +1449,7 @@ impl ParadoxApp {
                 // Primary voice & stop row
                 ui.horizontal(|ui| {
                     let mic_btn =
-                        voice_mic_button_sized(self.state.voice_state, ui.input(|i| i.time), [150.0, 44.0]);
+                        voice_mic_button_sized(self.state.voice_state, ui.input(|i| i.time), [200.0, 44.0]);
                     if ui.add(mic_btn).clicked() {
                         self.toggle_voice_record();
                     }
@@ -1434,7 +1457,7 @@ impl ParadoxApp {
                         RichText::new("STOP").strong().color(Color32::WHITE),
                     )
                     .fill(ACCENT_RED)
-                    .min_size(egui::vec2(72.0, 44.0));
+                    .min_size(egui::vec2(82.0, 44.0));
                     if ui.add(stop_btn).clicked() {
                         self.worker.send(UiCommand::SendBargeIn {
                             reason: "orb_stop_button".into(),
@@ -1444,10 +1467,14 @@ impl ParadoxApp {
 
                 ui.add_space(6.0);
 
-                // Single-line live status / last reply caption
-                let caption = truncate_caption(&self.state.last_caption, 36);
+                // Single-line live status / stream telemetry caption
+                let caption = truncate_caption(&self.state.last_caption, 44);
+                let tele = match self.state.rtt_ms {
+                    Some(ms) => format!("{ms:.0}ms · {:.0}% saved · {caption}", self.state.byte_savings_pct),
+                    None => caption,
+                };
                 ui.label(
-                    RichText::new(caption)
+                    RichText::new(truncate_caption(&tele, 50))
                         .small()
                         .monospace()
                         .color(TEXT_MUTED),

@@ -370,12 +370,68 @@ def create_app(
             stt_lang = str(meta.get("lang") or meta.get("language") or settings.voice.stt_lang or "en-IN")
             raw_fmt = str(meta.get("format") or "wav").strip().lower().lstrip(".")
             suffix = f".{raw_fmt}" if raw_fmt in {"wav", "mp3", "webm", "ogg", "m4a", "flac"} else ".wav"
-            stt_res = await asyncio.to_thread(
-                offline_stt.transcribe_bytes,
-                audio_bytes,
-                stt_lang=stt_lang,
-                suffix=suffix,
-            )
+            # Fast energy gate: avoid sending pure silence/fan noise to Gemini STT (prevents hallucinations & API cost).
+            if raw_fmt == "wav":
+                try:
+                    import io as _io
+                    import math as _math
+                    import wave as _wave
+                    import numpy as _np
+
+                    with _wave.open(_io.BytesIO(audio_bytes), "rb") as _wf:
+                        if _wf.getsampwidth() == 2 and _wf.getnchannels() == 1:
+                            _pcm = _np.frombuffer(_wf.readframes(_wf.getnframes()), dtype=_np.int16).astype(_np.float32) / 32768.0
+                            if _pcm.size > 0:
+                                _rms = float(_np.sqrt(_np.mean(_pcm * _pcm)))
+                                _dbfs = -120.0 if _rms <= 1e-7 else 20.0 * _math.log10(_rms)
+                                if _dbfs < -45.0:
+                                    await node_bridge.send_json_message(
+                                        {"type": "voice_transcript", "text": "", "language": stt_lang, "stopped": False},
+                                        device_id=session.device_id,
+                                    )
+                                    return
+                except Exception:
+                    pass
+            mime_map = {
+                "wav": "audio/wav",
+                "mp3": "audio/mp3",
+                "webm": "audio/webm",
+                "ogg": "audio/ogg",
+                "m4a": "audio/mp4",
+                "flac": "audio/flac",
+            }
+            stt_res: dict[str, Any] | None = None
+            gemini_prov = router.providers.get("gemini") if hasattr(router, "providers") else None
+            if gemini_prov is not None and gemini_prov.is_configured() and hasattr(gemini_prov, "transcribe_audio"):
+                try:
+                    stt_model = (
+                        settings.primary_model
+                        if settings.primary_provider == "gemini" and settings.primary_model
+                        else "gemini-3.1-flash-lite"
+                    )
+                    g_resp = await gemini_prov.transcribe_audio(
+                        model=stt_model,
+                        audio_bytes=audio_bytes,
+                        mime_type=mime_map.get(raw_fmt, "audio/wav"),
+                        language_hint=stt_lang,
+                        timeout_sec=12.0,
+                    )
+                    stt_res = {
+                        "ok": True,
+                        "text": g_resp.text,
+                        "language": stt_lang.split("-")[0] or "en",
+                        "model": f"gemini/{g_resp.model}",
+                        "latency_ms": g_resp.latency_ms,
+                    }
+                except Exception as exc:
+                    logger.warning("Gemini native audio STT failed (falling back to faster-whisper): %s", exc)
+            if stt_res is None:
+                stt_res = await asyncio.to_thread(
+                    offline_stt.transcribe_bytes,
+                    audio_bytes,
+                    stt_lang=stt_lang,
+                    suffix=suffix,
+                )
             if not stt_res.get("ok"):
                 err_msg = str(stt_res.get("error") or "Speech transcription failed.")
                 logger.warning("Node voice STT failed for device %s: %s", session.device_id, err_msg)

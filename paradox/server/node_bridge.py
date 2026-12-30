@@ -242,6 +242,10 @@ class NodeSession:
     last_seen_ms: int = field(default_factory=_now_ms)
     pending: dict[str, asyncio.Future[dict[str, Any]]] = field(default_factory=dict)
     last_delta: dict[str, Any] | None = None
+    last_full_frame_bytes: bytes = b""
+    last_full_frame_width: int = 0
+    last_full_frame_height: int = 0
+    last_full_frame_ts: float = 0.0
     _registered: bool = False
     _audio_tasks: set[asyncio.Task[Any]] = field(default_factory=set)
     stats: dict[str, Any] = field(
@@ -433,8 +437,30 @@ class NodeBridgeManager:
             f"ALL cursor, keyboard, scroll, screen, app, URL, clipboard, and file actions run on {name} — NEVER on the cloud VM."
         )
 
-    async def screenshot_bytes(self, device_id: str | None = None, *, timeout_s: float = 15.0) -> tuple[bool, bytes, int, int, str, str | None]:
-        """Capture a live JPEG screenshot from the active paired laptop node."""
+    async def screenshot_bytes(
+        self,
+        device_id: str | None = None,
+        *,
+        timeout_s: float = 15.0,
+        prefer_cached: bool = False,
+        max_age_sec: float = 1.5,
+    ) -> tuple[bool, bytes, int, int, str, str | None]:
+        """Capture a live JPEG screenshot from the active paired laptop node (or fresh live-stream cache)."""
+        if prefer_cached:
+            sess = self.get_session(device_id)
+            if (
+                sess is not None
+                and sess.last_full_frame_bytes
+                and (time.monotonic() - sess.last_full_frame_ts) <= max_age_sec
+            ):
+                return (
+                    True,
+                    sess.last_full_frame_bytes,
+                    sess.last_full_frame_width,
+                    sess.last_full_frame_height,
+                    f"live_stream:{sess.device_id}",
+                    None,
+                )
         res = await self.call_tool(device_id, "screenshot", {}, timeout_s=timeout_s)
         if not res.get("ok"):
             return False, b"", 0, 0, "", str(res.get("error") or "Remote screenshot failed.")
@@ -793,6 +819,11 @@ class NodeBridgeManager:
             merged = dict(meta)
             merged["rx_seq"] = seq
             merged["bytes"] = len(image_bytes)
+            if image_bytes and meta.get("full_frame"):
+                session.last_full_frame_bytes = image_bytes
+                session.last_full_frame_width = int(meta.get("width") or 0)
+                session.last_full_frame_height = int(meta.get("height") or 0)
+                session.last_full_frame_ts = time.monotonic()
             if image_bytes and self.duplex is not None:
                 try:
                     dinfo = self.duplex.ingest_frame(image_bytes)

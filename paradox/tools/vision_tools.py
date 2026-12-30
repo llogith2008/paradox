@@ -110,6 +110,15 @@ def register_vision_tools(
                     pass
 
     async def _capture_remote_with_hide(reason: str = "screenshot") -> tuple[bool, bytes, int, int, str, str | None]:
+        if reason in {"screenshot", "identify_target", "vision_analysis"} and hasattr(node_bridge, "screenshot_bytes"):
+            sess = node_bridge.get_session() if hasattr(node_bridge, "get_session") else None
+            if sess is not None and getattr(sess, "last_full_frame_bytes", b""):
+                try:
+                    cached = await node_bridge.screenshot_bytes(prefer_cached=True, max_age_sec=1.5)
+                    if cached[0] and cached[4].startswith("live_stream:"):
+                        return cached
+                except TypeError:
+                    pass
         async with _hide_companion_during(reason):
             return await node_bridge.screenshot_bytes()
 

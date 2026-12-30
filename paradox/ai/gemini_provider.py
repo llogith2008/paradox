@@ -288,3 +288,64 @@ class GeminiProvider(AIProvider):
         if not text:
             raise ProviderError(self.name, "Empty vision text from Gemini")
         return ModelResponse(text=text, provider=self.name, model=model, latency_ms=latency_ms)
+
+    async def transcribe_audio(
+        self,
+        *,
+        model: str,
+        audio_bytes: bytes,
+        mime_type: str = "audio/wav",
+        language_hint: str = "en-IN",
+        timeout_sec: float = 15.0,
+    ) -> ModelResponse:
+        """Transcribe short voice commands accurately (English, Indian English, Tamil, Tanglish)."""
+        if not self.is_configured():
+            raise ProviderError(self.name, "GEMINI_API_KEY is missing")
+        if not audio_bytes:
+            raise ProviderError(self.name, "Empty audio payload")
+
+        b64 = base64.b64encode(audio_bytes).decode("ascii")
+        prompt = (
+            f"Transcribe this user voice command verbatim (language hint: {language_hint}; "
+            "may include Indian English, Tamil, or Tanglish). "
+            "Return ONLY the spoken words with no quotes, explanation, or markdown. "
+            "If there is no intelligible speech (only silence or noise), return exactly EMPTY."
+        )
+        payload: dict[str, Any] = {
+            "contents": [
+                {
+                    "role": "user",
+                    "parts": [
+                        {"text": prompt},
+                        {"inlineData": {"mimeType": mime_type, "data": b64}},
+                    ],
+                }
+            ],
+            "generationConfig": {"temperature": 0.0, "maxOutputTokens": 256},
+        }
+        t0 = time.perf_counter()
+        try:
+            resp = await self._get_client().post(
+                f"{GEMINI_BASE_URL}/models/{model}:generateContent",
+                params={"key": self._api_key},
+                json=payload,
+                timeout=timeout_sec,
+            )
+        except httpx.TimeoutException as exc:
+            raise ProviderError(self.name, f"Audio transcription timed out after {timeout_sec}s") from exc
+        except httpx.HTTPError as exc:
+            raise ProviderError(self.name, f"Network error: {exc}") from exc
+
+        latency_ms = int((time.perf_counter() - t0) * 1000)
+        if resp.status_code != 200:
+            raise ProviderError(self.name, f"HTTP {resp.status_code}: {resp.text[:240]}", resp.status_code)
+
+        data = resp.json()
+        candidates = data.get("candidates") or []
+        if not candidates:
+            raise ProviderError(self.name, "No transcription candidates returned by Gemini")
+        parts = candidates[0].get("content", {}).get("parts", [])
+        text = "".join(p.get("text", "") for p in parts if isinstance(p, dict)).strip()
+        if text.upper() == "EMPTY":
+            text = ""
+        return ModelResponse(text=text, provider=self.name, model=model, latency_ms=latency_ms)

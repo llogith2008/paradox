@@ -600,6 +600,7 @@ def test_planner_prompt_guidance_rules() -> None:
     assert "OPEN_APP(app_name='chrome', target='https://...')" in prompt
     assert "SWITCH_WINDOW" in prompt
     assert "screen_changed is false" in prompt
+    assert "WHATSAPP_SEND" in prompt
     assert "DRAG_MOUSE" in _SERIAL_TOOLS and "DRAW_PATH" in _SERIAL_TOOLS
 
 

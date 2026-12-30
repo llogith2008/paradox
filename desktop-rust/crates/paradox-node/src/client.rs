@@ -552,6 +552,16 @@ impl NodeClient {
                 }
 
                 _ = frame_interval.tick(), if streaming_enabled && capture_task.is_none() => {
+                    // Adaptive Skydive-style cadence: burst to 4 fps for 3s after any action/voice activity.
+                    let last_ms = last_action_ms.load(Ordering::Relaxed);
+                    let active_burst = last_ms != 0 && now_ms_u64().saturating_sub(last_ms) < 3_000;
+                    let target_fps = if active_burst { fps.max(4.0).min(8.0) } else { fps };
+                    let desired_period = Duration::from_secs_f32(1.0 / target_fps);
+                    if (frame_interval.period().as_secs_f32() - desired_period.as_secs_f32()).abs() > 0.05 {
+                        frame_interval = tokio::time::interval(desired_period);
+                        frame_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                        let _ = frame_interval.tick().await;
+                    }
                     if let Some(mut tracker) = tracker_opt.take() {
                         let plat = Arc::clone(&platform);
                         capture_task = Some(tokio::task::spawn_blocking(move || {
