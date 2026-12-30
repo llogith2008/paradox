@@ -223,9 +223,36 @@ def register_app_tools(
     input_ctrl: Any = None,
     router: Any = None,
     screen_mgr: Any = None,
+    node_bridge: Any = None,
 ) -> None:
-    """Register Linux application, window, and system-settings tools."""
+    """Register application, window, and system-settings tools (laptop-first when paired)."""
     discovery = AppDiscovery()
+
+    _WINDOWS_COMMON_APPS = [
+        "Chrome", "Edge", "Firefox", "Brave", "WhatsApp", "Files / Explorer",
+        "Notepad", "Calculator", "Terminal", "PowerShell", "CMD", "VS Code",
+        "Spotify", "Settings", "Paint", "Task Manager",
+    ]
+    _WIN_PROTECTED = {
+        "explorer", "csrss", "lsass", "winlogon", "svchost", "services",
+        "smss", "wininit", "system", "dwm", "paradox-node", "paradox-ui",
+    }
+
+    def _use_laptop() -> bool:
+        if node_bridge is None:
+            return False
+        if hasattr(node_bridge, "should_use_laptop"):
+            return bool(node_bridge.should_use_laptop())
+        return bool(node_bridge.is_remote_target_active())
+
+    def _require_laptop(tool_name: str) -> ToolResult | None:
+        if _use_laptop() and not node_bridge.is_remote_target_active():
+            msg = node_bridge.laptop_unavailable_error() if hasattr(node_bridge, "laptop_unavailable_error") else "Paired laptop is not connected."
+            return ToolResult(ok=False, tool=tool_name, summary=msg, error=msg)
+        return None
+
+    def _ps_quote(val: str) -> str:
+        return "'" + val.replace("'", "''") + "'"
 
     def _usage_map() -> dict[str, int]:
         if store is None or not hasattr(store, "get_frequent_apps"):
@@ -233,6 +260,17 @@ def register_app_tools(
         return {row["app_name"]: row["launch_count"] for row in store.get_frequent_apps(limit=50)}
 
     def discover_apps(query: str = "") -> ToolResult:
+        if _use_laptop():
+            q = query.strip().lower()
+            matched = [a for a in _WINDOWS_COMMON_APPS if not q or q in a.lower()]
+            items = [{"name": a, "target": a.lower().split(" / ")[0]} for a in matched]
+            note = " (any PATH executable or Start-Menu app name can also be passed to OPEN_APP)"
+            summary = (
+                f"Paired laptop launch targets matching '{query}': " + ", ".join(matched) + note
+                if matched
+                else f"No built-in alias matched '{query}', but you can try OPEN_APP('{query}') directly on the paired laptop."
+            )
+            return ToolResult(ok=True, tool="DISCOVER_APPS", summary=summary, data={"apps": items, "laptop_mode": True})
         matches = discovery.find_best(query, usage_counts=_usage_map())
         items = [
             {
@@ -254,7 +292,23 @@ def register_app_tools(
         names = ", ".join(i["name"] for i in items[:8])
         return ToolResult(ok=True, tool="DISCOVER_APPS", summary=f"Found {len(items)} app(s): {names}", data={"apps": items})
 
-    def open_app(app_name: str) -> ToolResult:
+    async def open_app(app_name: str) -> ToolResult:
+        if _use_laptop():
+            blocked = _require_laptop("OPEN_APP")
+            if blocked is not None:
+                return blocked
+            res = await node_bridge.open_target_on_node(app_name)
+            if not res.get("ok"):
+                err = str(res.get("error") or f"Failed to open '{app_name}' on paired laptop.")
+                return ToolResult(ok=False, tool="OPEN_APP", summary=err, error=err, data=res)
+            if store is not None and hasattr(store, "record_app_launch"):
+                store.record_app_launch(app_name.strip())
+            return ToolResult(
+                ok=True,
+                tool="OPEN_APP",
+                summary=f"Opened '{app_name}' on paired laptop '{res.get('device_id', node_bridge.default_target)}'.",
+                data={"app_name": app_name, "device_id": res.get("device_id", node_bridge.default_target), "remote": res},
+            )
         if is_headless_env():
             return ToolResult(
                 ok=False,
@@ -288,7 +342,49 @@ def register_app_tools(
             data={"app_name": target.name, "desktop_id": target.desktop_id, "detail": detail},
         )
 
-    def close_app(app_name: str, _confirmed: bool = False) -> ToolResult:
+    async def close_app(app_name: str, _confirmed: bool = False) -> ToolResult:
+        if _use_laptop():
+            blocked = _require_laptop("CLOSE_APP")
+            if blocked is not None:
+                return blocked
+            stem = re.sub(r"\.exe$", "", app_name.strip(), flags=re.IGNORECASE)
+            if not re.fullmatch(r"[A-Za-z0-9._-]{1,40}", stem):
+                return ToolResult(
+                    ok=False,
+                    tool="CLOSE_APP",
+                    summary=f"Invalid process name '{app_name}' for remote close.",
+                    error="Invalid process name.",
+                )
+            if stem.lower() in _WIN_PROTECTED or stem.lower() in _PROTECTED_PROCESS_NAMES:
+                return ToolResult(
+                    ok=False,
+                    tool="CLOSE_APP",
+                    summary=f"Refused to close protected process '{app_name}'.",
+                    error="Protected process.",
+                )
+            if not _confirmed:
+                return ToolResult(
+                    ok=False,
+                    tool="CLOSE_APP",
+                    summary=f"Confirmation required before closing '{stem}' on paired laptop.",
+                    requires_confirmation=True,
+                    confirmation_prompt=f"Close running application '{stem}' on your paired laptop?",
+                    data={"app_name": stem},
+                )
+            if node_bridge.active_device_os() == "windows":
+                cmd = f"powershell -NoProfile -Command \"Stop-Process -Name {_ps_quote(stem)} -ErrorAction Stop\""
+            else:
+                cmd = f"pkill -f -- {_ps_quote(stem)}"
+            res = await node_bridge.call_tool(None, "run_command", {"cmd": cmd, "timeout_ms": 10_000}, confirmed=True)
+            if not res.get("ok"):
+                err = str(res.get("error") or f"Failed to close '{stem}' on paired laptop.")
+                return ToolResult(ok=False, tool="CLOSE_APP", summary=err, error=err, data=res)
+            return ToolResult(
+                ok=True,
+                tool="CLOSE_APP",
+                summary=f"Closed '{stem}' on paired laptop '{res.get('device_id', node_bridge.default_target)}'.",
+                data={"app_name": stem, "remote": res},
+            )
         q = app_name.strip().lower()
         if q in _PROTECTED_PROCESS_NAMES:
             return ToolResult(
@@ -340,6 +436,33 @@ def register_app_tools(
         )
 
     async def list_windows() -> ToolResult:
+        if _use_laptop():
+            blocked = _require_laptop("LIST_WINDOWS")
+            if blocked is not None:
+                return blocked
+            if node_bridge.active_device_os() == "windows":
+                cmd = (
+                    "powershell -NoProfile -Command \""
+                    "Get-Process | Where-Object {$_.MainWindowTitle} | "
+                    "Select-Object -First 20 ProcessName,MainWindowTitle | "
+                    "ForEach-Object { $_.ProcessName + ': ' + $_.MainWindowTitle }\""
+                )
+                res = await node_bridge.call_tool(None, "run_command", {"cmd": cmd, "timeout_ms": 10_000})
+                if not res.get("ok"):
+                    err = str(res.get("error") or "Failed listing laptop windows.")
+                    return ToolResult(ok=False, tool="LIST_WINDOWS", summary=err, error=err, data=res)
+                raw_out = str((res.get("data") or {}).get("stdout") or "").strip()
+                lines = [ln.strip() for ln in raw_out.splitlines() if ln.strip()]
+                wins = []
+                for ln in lines:
+                    if ": " in ln:
+                        app_p, title_p = ln.split(": ", 1)
+                        wins.append({"app": app_p.strip(), "title": title_p.strip()})
+                    else:
+                        wins.append({"app": "", "title": ln})
+                summary = f"Found {len(wins)} open window(s) on paired laptop: " + (" | ".join(lines[:10]) if lines else "none visible.")
+                return ToolResult(ok=True, tool="LIST_WINDOWS", summary=summary, data={"windows": wins, "device_id": res.get("device_id", "")})
+            return ToolResult(ok=False, tool="LIST_WINDOWS", summary="Window listing on non-Windows paired laptops is not implemented; use VISION_ANALYSIS instead.", error="Unsupported OS.")
         res = await list_desktop_windows()
         wins = res.get("windows") or []
         summary_lines = [
@@ -354,6 +477,36 @@ def register_app_tools(
         )
 
     async def switch_window(title_query: str) -> ToolResult:
+        if _use_laptop():
+            blocked = _require_laptop("SWITCH_WINDOW")
+            if blocked is not None:
+                return blocked
+            clean_q = title_query.strip()
+            if node_bridge.active_device_os() == "windows" and re.fullmatch(r"[A-Za-z0-9._ -]{1,48}", clean_q):
+                cmd = (
+                    "powershell -NoProfile -Command \""
+                    f"$w = New-Object -ComObject WScript.Shell; if ($w.AppActivate({_ps_quote(clean_q)})) {{ 'OK' }} else {{ exit 1 }}\""
+                )
+                res = await node_bridge.call_tool(None, "run_command", {"cmd": cmd, "timeout_ms": 10_000})
+                if res.get("ok"):
+                    return ToolResult(
+                        ok=True,
+                        tool="SWITCH_WINDOW",
+                        summary=f"Switched focus to '{clean_q}' on paired laptop.",
+                        data={"title_query": clean_q, "device_id": res.get("device_id", "")},
+                    )
+                return ToolResult(
+                    ok=False,
+                    tool="SWITCH_WINDOW",
+                    summary=f"Could not focus window '{clean_q}' on paired laptop. Try PRESS_KEY('alt+tab') or CLICK_SCREEN on the taskbar icon.",
+                    error=str(res.get("error") or "Window not found."),
+                )
+            return ToolResult(
+                ok=False,
+                tool="SWITCH_WINDOW",
+                summary="Use PRESS_KEY('alt+tab') or CLICK_SCREEN on the paired laptop taskbar to switch windows.",
+                error="Unsupported query or OS.",
+            )
         res = await focus_desktop_window(
             title_query,
             input_ctrl=input_ctrl,
@@ -376,7 +529,21 @@ def register_app_tools(
             data=res,
         )
 
-    def open_system_settings(section: str = "system") -> ToolResult:
+    async def open_system_settings(section: str = "system") -> ToolResult:
+        if _use_laptop():
+            blocked = _require_laptop("OPEN_SYSTEM_SETTINGS")
+            if blocked is not None:
+                return blocked
+            res = await node_bridge.open_target_on_node("settings", section)
+            if not res.get("ok"):
+                err = str(res.get("error") or f"Failed to open settings ({section}) on paired laptop.")
+                return ToolResult(ok=False, tool="OPEN_SYSTEM_SETTINGS", summary=err, error=err, data=res)
+            return ToolResult(
+                ok=True,
+                tool="OPEN_SYSTEM_SETTINGS",
+                summary=f"Opened Settings ({section or 'system'}) on paired laptop '{res.get('device_id', node_bridge.default_target)}'.",
+                data={"panel": section, "device_id": res.get("device_id", ""), "remote": res},
+            )
         if is_headless_env():
             return ToolResult(
                 ok=False,

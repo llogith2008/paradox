@@ -6,9 +6,11 @@ import os
 import shutil
 import subprocess
 from pathlib import Path
+from typing import Any
 
 from paradox.system.telemetry import is_headless_env
 from paradox.tools.base import ToolRegistry, ToolResult, ToolSpec
+from paradox.tools.node_tools import _check_sensitive_remote_path
 
 _BLOCKED_PARTS = {".ssh", ".gnupg", ".pki", ".aws"}
 _BLOCKED_FILES = {".env", "id_rsa", "id_ed25519", "shadow", "passwd"}
@@ -39,10 +41,48 @@ def _resolve_safe_path(raw_path: str, *, default_base: Path | None = None) -> Pa
     return resolved
 
 
-def register_file_tools(registry: ToolRegistry) -> None:
-    """Register safe Phase 2A Linux file and note/document tools."""
+def register_file_tools(registry: ToolRegistry, *, node_bridge: Any = None) -> None:
+    """Register safe file and note/document tools (routed to paired laptop when active)."""
 
-    def find_file(query: str, folder: str = "~") -> ToolResult:
+    def _use_laptop() -> bool:
+        if node_bridge is None:
+            return False
+        if hasattr(node_bridge, "should_use_laptop"):
+            return bool(node_bridge.should_use_laptop())
+        return bool(node_bridge.is_remote_target_active())
+
+    def _require_laptop(tool_name: str) -> ToolResult | None:
+        if _use_laptop() and not node_bridge.is_remote_target_active():
+            msg = node_bridge.laptop_unavailable_error() if hasattr(node_bridge, "laptop_unavailable_error") else "Paired laptop is not connected."
+            return ToolResult(ok=False, tool=tool_name, summary=msg, error=msg)
+        return None
+
+    async def find_file(query: str, folder: str = "~") -> ToolResult:
+        if _use_laptop():
+            blocked = _require_laptop("FIND_FILE")
+            if blocked is not None:
+                return blocked
+            target_dir = "." if folder.strip() in {"", "~"} else folder.strip()
+            sens = _check_sensitive_remote_path(target_dir)
+            if sens:
+                return ToolResult(ok=False, tool="FIND_FILE", summary=sens, error=sens)
+            r = await node_bridge.call_tool(None, "list_dir", {"path": target_dir})
+            if not r.get("ok"):
+                err = str(r.get("error") or f"Failed listing '{target_dir}' on paired laptop.")
+                return ToolResult(ok=False, tool="FIND_FILE", summary=err, error=err)
+            entries = (r.get("data") or {}).get("entries") or []
+            q = query.strip().lower()
+            matches = [
+                str(e.get("name") or e.get("path") or e) if isinstance(e, dict) else str(e)
+                for e in entries
+                if not q or q in (str(e.get("name") or e.get("path") or e) if isinstance(e, dict) else str(e)).lower()
+            ][:25]
+            return ToolResult(
+                ok=True,
+                tool="FIND_FILE",
+                summary=f"Found {len(matches)} item(s) matching '{query}' in '{target_dir}' on paired laptop.",
+                data={"matches": matches, "root": target_dir, "device_id": r.get("device_id", "")},
+            )
         try:
             root = _resolve_safe_path(folder)
         except ValueError as exc:
@@ -83,7 +123,27 @@ def register_file_tools(registry: ToolRegistry) -> None:
             data={"matches": matches, "root": str(root)},
         )
 
-    def open_file(path: str) -> ToolResult:
+    async def open_file(path: str) -> ToolResult:
+        if _use_laptop():
+            blocked = _require_laptop("OPEN_FILE")
+            if blocked is not None:
+                return blocked
+            clean = path.strip()
+            sens = _check_sensitive_remote_path(clean)
+            if sens:
+                return ToolResult(ok=False, tool="OPEN_FILE", summary=sens, error=sens)
+            if not clean or any(c in clean for c in "\r\n\0"):
+                return ToolResult(ok=False, tool="OPEN_FILE", summary="Invalid remote file path.", error="Invalid path.")
+            if node_bridge.active_device_os() == "windows":
+                quoted = "'" + clean.replace("'", "''") + "'"
+                ps = f"powershell -NoProfile -Command \"Start-Process {quoted}\""
+                r = await node_bridge.call_tool(None, "run_command", {"cmd": ps, "timeout_ms": 10_000})
+            else:
+                r = await node_bridge.open_target_on_node(clean)
+            if not r.get("ok"):
+                err = str(r.get("error") or f"Failed opening '{clean}' on paired laptop.")
+                return ToolResult(ok=False, tool="OPEN_FILE", summary=err, error=err)
+            return ToolResult(ok=True, tool="OPEN_FILE", summary=f"Opened '{clean}' on paired laptop.", data={"path": clean, "device_id": r.get("device_id", "")})
         try:
             target = _resolve_safe_path(path)
         except ValueError as exc:
@@ -105,6 +165,13 @@ def register_file_tools(registry: ToolRegistry) -> None:
         return ToolResult(ok=True, tool="OPEN_FILE", summary=f"Opened {target}.", data={"path": str(target)})
 
     def create_folder(path: str) -> ToolResult:
+        if _use_laptop():
+            return ToolResult(
+                ok=False,
+                tool="CREATE_FOLDER",
+                summary="Folder creation on paired laptop uses NODE_RUN_COMMAND (confirmation-gated); refusing to create folders on the cloud VM.",
+                error="Cloud VM filesystem disabled in laptop mode.",
+            )
         try:
             target = _resolve_safe_path(path, default_base=Path.home() / "Documents")
         except ValueError as exc:
@@ -119,12 +186,43 @@ def register_file_tools(registry: ToolRegistry) -> None:
             data={"path": str(target), "created": not existed},
         )
 
-    def read_text_file(
+    async def read_text_file(
         path: str,
         max_chars: int = 4000,
         start_line: int | None = None,
         end_line: int | None = None,
     ) -> ToolResult:
+        if _use_laptop():
+            blocked = _require_laptop("READ_TEXT_FILE")
+            if blocked is not None:
+                return blocked
+            clean = path.strip()
+            sens = _check_sensitive_remote_path(clean)
+            if sens:
+                return ToolResult(ok=False, tool="READ_TEXT_FILE", summary=sens, error=sens)
+            r = await node_bridge.call_tool(None, "read_file", {"path": clean})
+            if not r.get("ok"):
+                err = str(r.get("error") or f"Failed reading '{clean}' on paired laptop.")
+                return ToolResult(ok=False, tool="READ_TEXT_FILE", summary=err, error=err)
+            raw_text = str((r.get("data") or {}).get("content") or "")
+            if start_line is not None or end_line is not None:
+                lines = raw_text.splitlines()
+                s = max(1, int(start_line or 1))
+                e = min(len(lines), int(end_line or (s + 149)))
+                content = "\n".join(f"{s + idx}: {ln}" for idx, ln in enumerate(lines[s - 1 : e]))[: max(200, min(max_chars, 12000))]
+                return ToolResult(
+                    ok=True,
+                    tool="READ_TEXT_FILE",
+                    summary=f"Read lines {s}-{e} of {len(lines)} from '{clean}' on paired laptop.",
+                    data={"path": clean, "start_line": s, "end_line": e, "total_lines": len(lines), "content": content, "device_id": r.get("device_id", "")},
+                )
+            content = raw_text[: max(100, min(max_chars, 12000))]
+            return ToolResult(
+                ok=True,
+                tool="READ_TEXT_FILE",
+                summary=f"Read {len(content)} characters from '{clean}' on paired laptop.",
+                data={"path": clean, "total_lines": len(raw_text.splitlines()), "content": content, "device_id": r.get("device_id", "")},
+            )
         try:
             target = _resolve_safe_path(path)
         except ValueError as exc:
@@ -157,12 +255,44 @@ def register_file_tools(registry: ToolRegistry) -> None:
         except Exception as exc:
             return ToolResult(ok=False, tool="READ_TEXT_FILE", summary=f"Failed reading {target}: {exc}", error=str(exc))
 
-    def create_document(
+    async def create_document(
         filename: str,
         content: str,
         folder: str = "~/Documents",
         _confirmed: bool = False,
     ) -> ToolResult:
+        if _use_laptop():
+            blocked = _require_laptop("CREATE_DOCUMENT")
+            if blocked is not None:
+                return blocked
+            safe_name = Path(filename.strip()).name
+            if not safe_name:
+                return ToolResult(ok=False, tool="CREATE_DOCUMENT", summary="Filename cannot be empty.", error="Empty filename.")
+            if "." not in safe_name:
+                safe_name += ".md"
+            remote_path = safe_name if folder.strip() in {"", ".", "~", "~/Documents"} else f"{folder.strip().rstrip('/\\\\')}/{safe_name}"
+            sens = _check_sensitive_remote_path(remote_path)
+            if sens:
+                return ToolResult(ok=False, tool="CREATE_DOCUMENT", summary=sens, error=sens)
+            if not _confirmed:
+                return ToolResult(
+                    ok=False,
+                    tool="CREATE_DOCUMENT",
+                    summary=f"Confirmation required before saving '{remote_path}' on paired laptop.",
+                    requires_confirmation=True,
+                    confirmation_prompt=f"Write {len(content)} byte(s) to '{remote_path}' on your paired laptop?",
+                    data={"path": remote_path},
+                )
+            r = await node_bridge.call_tool(None, "write_file", {"path": remote_path, "content": content}, confirmed=True)
+            if not r.get("ok"):
+                err = str(r.get("error") or f"Failed writing '{remote_path}' on paired laptop.")
+                return ToolResult(ok=False, tool="CREATE_DOCUMENT", summary=err, error=err)
+            return ToolResult(
+                ok=True,
+                tool="CREATE_DOCUMENT",
+                summary=f"Saved document '{remote_path}' ({len(content)} chars) on paired laptop.",
+                data={"path": remote_path, "bytes": len(content.encode("utf-8")), "device_id": r.get("device_id", "")},
+            )
         try:
             base = _resolve_safe_path(folder, default_base=Path.home() / "Documents")
             safe_name = Path(filename.strip()).name
@@ -240,9 +370,13 @@ def register_file_tools(registry: ToolRegistry) -> None:
         )
 
     def copy_file(source: str, destination: str, _confirmed: bool = False) -> ToolResult:
+        if _use_laptop():
+            return ToolResult(ok=False, tool="COPY_FILE", summary="Use NODE_RUN_COMMAND (confirmation-gated) to copy files on your paired laptop; refusing to touch the cloud VM filesystem.", error="Cloud VM filesystem disabled in laptop mode.")
         return copy_or_move(source, destination, move=False, confirmed=_confirmed)
 
     def move_file(source: str, destination: str, _confirmed: bool = False) -> ToolResult:
+        if _use_laptop():
+            return ToolResult(ok=False, tool="MOVE_FILE", summary="Use NODE_RUN_COMMAND (confirmation-gated) to move files on your paired laptop; refusing to touch the cloud VM filesystem.", error="Cloud VM filesystem disabled in laptop mode.")
         return copy_or_move(source, destination, move=True, confirmed=_confirmed)
 
     registry.register(

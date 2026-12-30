@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import json
 import re
 from typing import Any, Callable
 
@@ -32,21 +34,111 @@ def register_vision_tools(
 ) -> None:
     """Register Phase 2B visual, input, camera, and OCR tools."""
     analyzer = VisionScreenAnalyzer(capture=screen_mgr, router=router)
+    _json_block_re = re.compile(r"\{[\s\S]*\}")
 
-    def _use_remote_node() -> bool:
-        return bool(node_bridge is not None and node_bridge.is_remote_target_active())
+    def _use_laptop() -> bool:
+        if node_bridge is None:
+            return False
+        if hasattr(node_bridge, "should_use_laptop"):
+            return bool(node_bridge.should_use_laptop())
+        return bool(node_bridge.is_remote_target_active())
+
+    def _require_laptop(tool_name: str) -> ToolResult | None:
+        if _use_laptop() and not node_bridge.is_remote_target_active():
+            msg = node_bridge.laptop_unavailable_error() if hasattr(node_bridge, "laptop_unavailable_error") else "Paired laptop is not connected."
+            return ToolResult(ok=False, tool=tool_name, summary=msg, error=msg)
+        return None
+
+    def _save_latest_laptop_shot(img_bytes: bytes) -> tuple[str, str]:
+        """Overwrite a single JPEG artifact to keep disk usage minimal."""
+        try:
+            screen_mgr.output_dir.mkdir(parents=True, exist_ok=True)
+            out_path = screen_mgr.output_dir / "laptop_latest.jpg"
+            out_path.write_bytes(img_bytes)
+            return str(out_path), out_path.name
+        except Exception:
+            return "", ""
+
+    async def _remote_identify_ui_target(target_description: str) -> dict[str, Any]:
+        ok_s, raw, w, h, src, err = await node_bridge.screenshot_bytes()
+        if not ok_s:
+            return {"ok": False, "found": False, "error": err or "Remote screenshot failed."}
+        if w <= 0 or h <= 0:
+            try:
+                import io as _io
+                from PIL import Image as _Image
+                with _Image.open(_io.BytesIO(raw)) as _im:
+                    w, h = _im.size
+            except Exception:
+                return {"ok": False, "found": False, "error": "Remote screenshot dimensions missing."}
+        prompt = (
+            f"Locate the UI element described as: '{target_description}' on this {w}x{h} laptop screenshot.\n"
+            "Return ONLY a JSON object with this exact schema:\n"
+            '{"found": true/false, "confidence": 0.0-1.0, "x_norm": 0-1000, "y_norm": 0-1000, '
+            '"element_label": "short label", "reason": "brief explanation"}\n'
+            "Use normalized coordinates where (0,0) is top-left and (1000,1000) is bottom-right. "
+            "If you are not sure the element is clearly visible, set found=false and confidence=0.0."
+        )
+        resp = await router.analyze_image(prompt=prompt, image_bytes=raw, mime_type="image/jpeg")
+        match = _json_block_re.search(resp.text or "")
+        if not match:
+            return {"ok": False, "found": False, "error": "Vision model did not return structured coordinates.", "raw": resp.text}
+        try:
+            parsed = json.loads(match.group(0))
+        except json.JSONDecodeError:
+            return {"ok": False, "found": False, "error": "Invalid JSON coordinates from vision model."}
+        found = bool(parsed.get("found"))
+        confidence = float(parsed.get("confidence", 0.0))
+        x_norm = float(parsed.get("x_norm", -1))
+        y_norm = float(parsed.get("y_norm", -1))
+        if not found or confidence < 0.65 or not (0 <= x_norm <= 1000 and 0 <= y_norm <= 1000):
+            return {
+                "ok": False,
+                "found": False,
+                "confidence": confidence,
+                "reason": parsed.get("reason", "Target not confidently identified."),
+            }
+        px = max(0, min(w - 1, round((x_norm / 1000.0) * w)))
+        py = max(0, min(h - 1, round((y_norm / 1000.0) * h)))
+        return {
+            "ok": True,
+            "found": True,
+            "confidence": round(confidence, 2),
+            "x": px,
+            "y": py,
+            "width": w,
+            "height": h,
+            "source": src,
+            "element_label": str(parsed.get("element_label") or target_description),
+            "reason": str(parsed.get("reason") or ""),
+        }
 
     async def take_screenshot() -> ToolResult:
-        if _use_remote_node():
-            res = await node_bridge.call_tool(None, "screenshot", {})
-            if not res.get("ok"):
-                err = str(res.get("error") or "Remote screenshot failed.")
-                return ToolResult(ok=False, tool="SCREENSHOT", summary=err, error=err, data=res)
+        if _use_laptop():
+            blocked = _require_laptop("SCREENSHOT")
+            if blocked is not None:
+                return blocked
+            ok_s, raw, w, h, src, err = await node_bridge.screenshot_bytes()
+            if not ok_s:
+                msg = str(err or "Remote screenshot failed.")
+                return ToolResult(ok=False, tool="SCREENSHOT", summary=msg, error=msg)
+            path_str, fname = await asyncio.to_thread(_save_latest_laptop_shot, raw)
+            ocr_preview = await asyncio.to_thread(extract_ocr_text, raw, 600)
+            dev_id = node_bridge.default_target
             return ToolResult(
                 ok=True,
                 tool="SCREENSHOT",
-                summary=f"Captured screenshot on remote node '{res.get('device_id', '')}'.",
-                data=res,
+                summary=f"Captured screenshot ({w}x{h}) from paired laptop '{dev_id}' via {src}.",
+                data={
+                    "device_id": dev_id,
+                    "path": path_str,
+                    "filename": fname,
+                    "artifact_url": f"/api/vision/artifact/screenshots/{fname}" if fname else "",
+                    "width": w,
+                    "height": h,
+                    "source": src,
+                    "ocr_preview": ocr_preview,
+                },
             )
         shot = await asyncio.to_thread(screen_mgr.capture_screen)
         if not shot.ok:
@@ -95,6 +187,40 @@ def register_vision_tools(
                 data={"path": str(resolved), **info},
             )
 
+        if _use_laptop():
+            blocked = _require_laptop("VISION_ANALYSIS")
+            if blocked is not None:
+                return blocked
+            ok_s, raw, w, h, src, err = await node_bridge.screenshot_bytes()
+            if not ok_s:
+                msg = str(err or "Remote screenshot failed.")
+                return ToolResult(ok=False, tool="VISION_ANALYSIS", summary=msg, error=msg)
+            ocr_text = await asyncio.to_thread(extract_ocr_text, raw, 1800)
+            prompt = (
+                f"Analyze this paired laptop screenshot ({w}x{h}). "
+                f"User request: {question}\n"
+                "Be concise, accurate, and mention visible text, windows, or UI controls."
+            )
+            resp = await router.analyze_image(prompt=prompt, image_bytes=raw, mime_type="image/jpeg")
+            dev_id = node_bridge.default_target
+            return ToolResult(
+                ok=True,
+                tool="VISION_ANALYSIS",
+                summary=resp.text,
+                data={
+                    "ok": True,
+                    "device_id": dev_id,
+                    "width": w,
+                    "height": h,
+                    "source": src,
+                    "analysis": resp.text,
+                    "ocr_preview": ocr_text[:500],
+                    "provider": resp.provider,
+                    "model": resp.model,
+                    "latency_ms": resp.latency_ms,
+                },
+            )
+
         res = await analyzer.analyze_screen(question)
         if not res.get("ok"):
             return ToolResult(ok=False, tool="VISION_ANALYSIS", summary=str(res.get("error")), error=res.get("error"))
@@ -115,11 +241,20 @@ def register_vision_tools(
         button: str = "left",
     ) -> ToolResult:
         # Capture -> Analyze -> Identify -> Validate -> Execute -> Verify
+        if _use_laptop():
+            blocked = _require_laptop("CLICK_SCREEN")
+            if blocked is not None:
+                return blocked
+
         chosen_x = x
         chosen_y = y
         identified: dict[str, Any] = {}
         if target.strip() and (chosen_x is None or chosen_y is None):
-            identified = await analyzer.identify_ui_target(target.strip())
+            identified = (
+                await _remote_identify_ui_target(target.strip())
+                if _use_laptop()
+                else await analyzer.identify_ui_target(target.strip())
+            )
             if not identified.get("found"):
                 return ToolResult(
                     ok=False,
@@ -139,20 +274,37 @@ def register_vision_tools(
                 error="Missing click target or coordinates.",
             )
 
-        if _use_remote_node():
+        if _use_laptop():
+            btn = (button or "left").strip().lower()
             res = await node_bridge.call_tool(
                 None,
                 "click",
-                {"x": int(chosen_x), "y": int(chosen_y), "button": button, "double": button == "double"},
+                {"x": int(chosen_x), "y": int(chosen_y), "button": btn, "double": btn == "double"},
             )
             if not res.get("ok"):
                 err = str(res.get("error") or "Remote click failed.")
                 return ToolResult(ok=False, tool="CLICK_SCREEN", summary=err, error=err, data=res)
+            await asyncio.sleep(0.25)
+            v_ok, v_raw, _vw, _vh, _vsrc, _verr = await node_bridge.screenshot_bytes()
+            v_fname = ""
+            if v_ok and v_raw:
+                _vp, v_fname = await asyncio.to_thread(_save_latest_laptop_shot, v_raw)
             return ToolResult(
                 ok=True,
                 tool="CLICK_SCREEN",
-                summary=f"Performed {button} click at ({chosen_x}, {chosen_y}) on remote node '{res.get('device_id', '')}'.",
-                data={"x": chosen_x, "y": chosen_y, "button": button, "remote": res},
+                summary=f"Performed {btn} click at ({chosen_x}, {chosen_y}) on paired laptop '{res.get('device_id', '')}'"
+                + (f" on '{identified.get('element_label', target)}'" if target.strip() else "")
+                + (" and verified screen state." if v_ok else "."),
+                data={
+                    "x": chosen_x,
+                    "y": chosen_y,
+                    "button": btn,
+                    "device_id": res.get("device_id", ""),
+                    "identified": identified,
+                    "verified": v_ok,
+                    "artifact_url": f"/api/vision/artifact/screenshots/{v_fname}" if v_fname else "",
+                    "remote": res,
+                },
             )
 
         ok, err = await asyncio.to_thread(input_ctrl.click, int(chosen_x), int(chosen_y), button)
@@ -179,8 +331,38 @@ def register_vision_tools(
             },
         )
 
+    async def move_mouse(x: int, y: int) -> ToolResult:
+        if _use_laptop():
+            blocked = _require_laptop("MOVE_MOUSE")
+            if blocked is not None:
+                return blocked
+            res = await node_bridge.call_tool(None, "move_mouse", {"x": int(x), "y": int(y)})
+            if not res.get("ok"):
+                err = str(res.get("error") or "Remote cursor move failed.")
+                return ToolResult(ok=False, tool="MOVE_MOUSE", summary=err, error=err, data=res)
+            return ToolResult(
+                ok=True,
+                tool="MOVE_MOUSE",
+                summary=f"Moved cursor to ({int(x)}, {int(y)}) on paired laptop '{res.get('device_id', '')}'.",
+                data={"x": int(x), "y": int(y), "device_id": res.get("device_id", ""), "remote": res},
+            )
+        mover = getattr(input_ctrl, "move_mouse", None) or getattr(input_ctrl, "move", None)
+        if mover is None:
+            return ToolResult(ok=False, tool="MOVE_MOUSE", summary="Cursor movement requires a connected paired laptop.", error="Unsupported locally.")
+        res_m = await asyncio.to_thread(mover, int(x), int(y))
+        if isinstance(res_m, tuple):
+            ok, err = res_m
+        else:
+            ok, err = bool(res_m), ""
+        if not ok:
+            return ToolResult(ok=False, tool="MOVE_MOUSE", summary=f"Move mouse failed: {err}", error=err)
+        return ToolResult(ok=True, tool="MOVE_MOUSE", summary=f"Moved cursor to ({int(x)}, {int(y)}).", data={"x": int(x), "y": int(y)})
+
     async def type_text(text: str, auto_indent_editor: bool = False) -> ToolResult:
-        if _use_remote_node():
+        if _use_laptop():
+            blocked = _require_laptop("TYPE_TEXT")
+            if blocked is not None:
+                return blocked
             res = await node_bridge.call_tool(None, "type_text", {"text": text})
             if not res.get("ok"):
                 err = str(res.get("error") or "Remote type failed.")
@@ -188,8 +370,8 @@ def register_vision_tools(
             return ToolResult(
                 ok=True,
                 tool="TYPE_TEXT",
-                summary=f"Typed {len(text)} character(s) on remote node '{res.get('device_id', '')}'.",
-                data={"length": len(text), "remote": res},
+                summary=f"Typed {len(text)} character(s) on paired laptop '{res.get('device_id', '')}'.",
+                data={"length": len(text), "device_id": res.get("device_id", ""), "remote": res},
             )
         ok, err = await asyncio.to_thread(input_ctrl.type_code_text, text, auto_indent_editor=bool(auto_indent_editor))
         if not ok:
@@ -206,11 +388,23 @@ def register_vision_tools(
         y: int | None = None,
         _confirmed: bool = False,
     ) -> ToolResult:
-        shot = await asyncio.to_thread(screen_mgr.capture_screen)
-        if not shot.ok:
-            return ToolResult(ok=False, tool="SCREEN_TYPE_ANSWER", summary=shot.error or "Screen capture failed.", error=shot.error)
+        laptop_active = _use_laptop()
+        if laptop_active:
+            blocked = _require_laptop("SCREEN_TYPE_ANSWER")
+            if blocked is not None:
+                return blocked
+            ok_s, img_bytes, _sw, _sh, _ssrc, s_err = await node_bridge.screenshot_bytes()
+            if not ok_s:
+                return ToolResult(ok=False, tool="SCREEN_TYPE_ANSWER", summary=str(s_err or "Screen capture failed."), error=s_err)
+            img_mime = "image/jpeg"
+        else:
+            shot = await asyncio.to_thread(screen_mgr.capture_screen)
+            if not shot.ok:
+                return ToolResult(ok=False, tool="SCREEN_TYPE_ANSWER", summary=shot.error or "Screen capture failed.", error=shot.error)
+            img_bytes = shot.png_bytes
+            img_mime = "image/png"
 
-        ocr_txt = await asyncio.to_thread(extract_ocr_text, shot.png_bytes, 2500)
+        ocr_txt = await asyncio.to_thread(extract_ocr_text, img_bytes, 2500)
         if _RESTRICTED_PAGE_RE.search(ocr_txt):
             return ToolResult(
                 ok=False,
@@ -223,8 +417,8 @@ def register_vision_tools(
         if not answer_text:
             solved = await router.analyze_image(
                 prompt=f"{question}\nReply with ONLY the exact clean code or answer text (no extra explanation).",
-                image_bytes=shot.png_bytes,
-                mime_type="image/png",
+                image_bytes=img_bytes,
+                mime_type=img_mime,
             )
             answer_text = re.sub(r"^```[a-zA-Z0-9_-]*\n|\n```$", "", solved.text.strip()).strip()
             if not answer_text:
@@ -233,7 +427,11 @@ def register_vision_tools(
         chosen_x, chosen_y = x, y
         identified: dict[str, Any] = {}
         if chosen_x is None or chosen_y is None:
-            identified = await analyzer.identify_ui_target(target.strip() or "answer input field")
+            identified = (
+                await _remote_identify_ui_target(target.strip() or "answer input field")
+                if laptop_active
+                else await analyzer.identify_ui_target(target.strip() or "answer input field")
+            )
             if not identified.get("found"):
                 return ToolResult(
                     ok=False,
@@ -257,6 +455,41 @@ def register_vision_tools(
                 requires_confirmation=True,
                 confirmation_prompt=f"Click '{target}' at ({chosen_x}, {chosen_y}) and {mode} answer: \"{preview}\"?",
                 data={"x": chosen_x, "y": chosen_y, "method": mode, "answer": answer_text},
+            )
+
+        if laptop_active:
+            c_res = await node_bridge.call_tool(None, "click", {"x": int(chosen_x), "y": int(chosen_y), "button": "left"})
+            if not c_res.get("ok"):
+                err = str(c_res.get("error") or "Remote click failed.")
+                return ToolResult(ok=False, tool="SCREEN_TYPE_ANSWER", summary=f"Click failed: {err}", error=err)
+            await asyncio.sleep(0.25)
+            if mode == "paste":
+                cb_res = await node_bridge.call_tool(None, "clipboard_set", {"text": answer_text})
+                if not cb_res.get("ok"):
+                    return ToolResult(ok=False, tool="SCREEN_TYPE_ANSWER", summary=f"Clipboard copy failed: {cb_res.get('error')}", error=cb_res.get("error"))
+                t_res = await node_bridge.call_tool(None, "press_key", {"keys": "ctrl+v"})
+            else:
+                t_res = await node_bridge.call_tool(None, "type_text", {"text": answer_text})
+            if not t_res.get("ok"):
+                err = str(t_res.get("error") or "Remote typing failed.")
+                return ToolResult(ok=False, tool="SCREEN_TYPE_ANSWER", summary=f"Typing answer failed: {err}", error=err)
+            await asyncio.sleep(0.3)
+            v_ok, v_raw, _vw, _vh, _vsrc, _verr = await node_bridge.screenshot_bytes()
+            v_fname = ""
+            if v_ok and v_raw:
+                _vp, v_fname = await asyncio.to_thread(_save_latest_laptop_shot, v_raw)
+            return ToolResult(
+                ok=True,
+                tool="SCREEN_TYPE_ANSWER",
+                summary=f"Clicked ({chosen_x}, {chosen_y}) on paired laptop and entered {len(answer_text)} character(s) via {mode}.",
+                data={
+                    "x": chosen_x,
+                    "y": chosen_y,
+                    "method": mode,
+                    "chars": len(answer_text),
+                    "verified": v_ok,
+                    "artifact_url": f"/api/vision/artifact/screenshots/{v_fname}" if v_fname else "",
+                },
             )
 
         sw, sh = int(identified.get("width") or 0), int(identified.get("height") or 0)
@@ -299,7 +532,10 @@ def register_vision_tools(
         )
 
     async def press_key(keys: str) -> ToolResult:
-        if _use_remote_node():
+        if _use_laptop():
+            blocked = _require_laptop("PRESS_KEY")
+            if blocked is not None:
+                return blocked
             res = await node_bridge.call_tool(None, "press_key", {"keys": keys})
             if not res.get("ok"):
                 err = str(res.get("error") or "Remote key press failed.")
@@ -307,8 +543,8 @@ def register_vision_tools(
             return ToolResult(
                 ok=True,
                 tool="PRESS_KEY",
-                summary=f"Pressed '{keys}' on remote node '{res.get('device_id', '')}'.",
-                data={"keys": keys, "remote": res},
+                summary=f"Pressed '{keys}' on paired laptop '{res.get('device_id', '')}'.",
+                data={"keys": keys, "device_id": res.get("device_id", ""), "remote": res},
             )
         ok, err = await asyncio.to_thread(input_ctrl.press_key, keys)
         if not ok:
@@ -316,6 +552,24 @@ def register_vision_tools(
         return ToolResult(ok=True, tool="PRESS_KEY", summary=f"Pressed key combination '{keys}'.", data={"keys": keys})
 
     async def scroll_screen(direction: str = "down", steps: int = 3) -> ToolResult:
+        if _use_laptop():
+            blocked = _require_laptop("SCROLL")
+            if blocked is not None:
+                return blocked
+            res = await node_bridge.call_tool(
+                None,
+                "scroll",
+                {"direction": direction, "amount": int(steps)},
+            )
+            if not res.get("ok"):
+                err = str(res.get("error") or "Remote scroll failed.")
+                return ToolResult(ok=False, tool="SCROLL", summary=err, error=err, data=res)
+            return ToolResult(
+                ok=True,
+                tool="SCROLL",
+                summary=f"Scrolled {direction} by {int(steps)} step(s) on paired laptop '{res.get('device_id', '')}'.",
+                data={"direction": direction, "steps": int(steps), "device_id": res.get("device_id", ""), "remote": res},
+            )
         ok, err = await asyncio.to_thread(input_ctrl.scroll, direction, int(steps))
         if not ok:
             return ToolResult(ok=False, tool="SCROLL", summary=f"Scroll failed: {err}", error=err)
@@ -438,6 +692,13 @@ def register_vision_tools(
     ) -> ToolResult:
         act = (action or "launch_overlay").strip().lower()
         if act == "launch_overlay" or x is None or y is None or width is None or height is None:
+            if _use_laptop():
+                return ToolResult(
+                    ok=False,
+                    tool="CIRCLE_SEARCH",
+                    summary="The Linux GTK overlay is disabled in paired-laptop mode. Provide region (x, y, width, height) or use VISION_ANALYSIS on the laptop screen.",
+                    error="Overlay unavailable in laptop mode.",
+                )
             from paradox.desktop import launch_circle_overlay
 
             launched = await asyncio.to_thread(launch_circle_overlay, 8765)
@@ -450,15 +711,25 @@ def register_vision_tools(
                 data=launched,
             )
 
-        shot = await asyncio.to_thread(screen_mgr.capture_screen, False)
-        if not shot.ok:
-            return ToolResult(ok=False, tool="CIRCLE_SEARCH", summary=shot.error or "Screen capture failed.", error=shot.error)
+        if _use_laptop():
+            blocked = _require_laptop("CIRCLE_SEARCH")
+            if blocked is not None:
+                return blocked
+            ok_s, raw_bytes, _lw, _lh, _lsrc, l_err = await node_bridge.screenshot_bytes()
+            if not ok_s:
+                return ToolResult(ok=False, tool="CIRCLE_SEARCH", summary=str(l_err or "Screen capture failed."), error=l_err)
+            base_bytes = raw_bytes
+        else:
+            shot = await asyncio.to_thread(screen_mgr.capture_screen, False)
+            if not shot.ok:
+                return ToolResult(ok=False, tool="CIRCLE_SEARCH", summary=shot.error or "Screen capture failed.", error=shot.error)
+            base_bytes = shot.png_bytes
 
         from paradox.vision.circle_search import crop_region_from_png, run_circle_action
 
         cropped = await asyncio.to_thread(
             crop_region_from_png,
-            shot.png_bytes,
+            base_bytes,
             int(x),
             int(y),
             int(width),
@@ -489,9 +760,19 @@ def register_vision_tools(
         ToolSpec(
             name="SCREENSHOT",
             category="vision",
-            description="Capture a screenshot of the Linux desktop and extract OCR text preview",
+            description="Capture a screenshot of the paired laptop (or active target) and extract OCR text preview",
             parameters={},
             handler=take_screenshot,
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="MOVE_MOUSE",
+            category="input",
+            description="Move the mouse cursor to exact (x, y) pixel coordinates on the paired laptop",
+            parameters={"x": "x pixel coordinate", "y": "y pixel coordinate"},
+            required_params=("x", "y"),
+            handler=move_mouse,
         )
     )
     registry.register(
@@ -626,10 +907,19 @@ def register_vision_tools(
                 entries = []
 
         if act == "capture":
-            shot = await asyncio.to_thread(screen_mgr.capture_screen)
-            if not shot.ok:
-                return ToolResult(ok=False, tool="SCREEN_RECALL", summary=shot.error or "Screen capture failed.", error=shot.error)
-            ocr_txt = await asyncio.to_thread(extract_ocr_text, shot.png_bytes, 1800)
+            if _use_laptop():
+                blocked = _require_laptop("SCREEN_RECALL")
+                if blocked is not None:
+                    return blocked
+                ok_s, recall_bytes, _rw, _rh, _rsrc, r_err = await node_bridge.screenshot_bytes()
+                if not ok_s:
+                    return ToolResult(ok=False, tool="SCREEN_RECALL", summary=str(r_err or "Screen capture failed."), error=r_err)
+            else:
+                shot = await asyncio.to_thread(screen_mgr.capture_screen)
+                if not shot.ok:
+                    return ToolResult(ok=False, tool="SCREEN_RECALL", summary=shot.error or "Screen capture failed.", error=shot.error)
+                recall_bytes = shot.png_bytes
+            ocr_txt = await asyncio.to_thread(extract_ocr_text, recall_bytes, 1800)
             if _RESTRICTED_PAGE_RE.search(ocr_txt) or re.search(r"\b(password|1password|bitwarden|otp|cvv|incognito)\b", ocr_txt, re.I):
                 return ToolResult(ok=True, tool="SCREEN_RECALL", summary="Skipped screen recall capture due to privacy filter (sensitive screen detected).")
             entries.insert(0, {"timestamp": _dt.now(_tz.utc).isoformat(), "text": ocr_txt[:1500]})

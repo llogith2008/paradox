@@ -137,6 +137,16 @@ def build_system_prompt(
     mem_block = "\n".join(mem_lines) if mem_lines else "- No saved user preferences yet."
 
     telemetry_block = system_summary.strip() or "Linux desktop environment active."
+    laptop_mode = telemetry_block.startswith("Architecture: Cloud Brain + Paired Laptop Body")
+    laptop_block = (
+        "\n\nCLOUD-BRAIN / LAPTOP-BODY EXECUTION ARCHITECTURE:\n"
+        "- Major work (thinking, planning, memory, web search/research, document drafting, and voice) runs on the cloud brain.\n"
+        "- ALL user desktop actions (cursor, clicks, double-click, right-click, drag/move, scroll, keyboard typing/shortcuts, screenshots, vision targeting, launching apps, opening URLs, clipboard, files, and system info) run ONLY on Logith's paired laptop via the E2EE pnp/1 bridge.\n"
+        "- NEVER describe or target the cloud VM's Linux desktop as Logith's computer. Never say you are running locally on Linux when the target laptop is Windows.\n"
+        "- If the laptop status says DISCONNECTED, honestly ask Logith to open/reconnect the desktop companion app instead of attempting cloud VM desktop actions."
+        if laptop_mode
+        else ""
+    )
     apps_block = ", ".join(frequent_apps) if frequent_apps else "None recorded yet."
     search_lines = [
         f"{r.get('index', '?')}. {r.get('title', '')} -> {r.get('url', '')}"
@@ -186,7 +196,7 @@ LANGUAGE & SPOKEN PROSODY KNOWLEDGE:
 LIVE CONTEXT & EPISODIC STATE:
 - Current local date & time: {datetime.now().strftime("%Y-%m-%d %H:%M")}
 - Background host condition (mention ONLY if asked about system health): {telemetry_block}
-- Frequently used apps: {apps_block}{events_block}{search_block}{tools_block}
+- Frequently used apps: {apps_block}{events_block}{search_block}{tools_block}{laptop_block}
 
 PARADOX SELF-KNOWLEDGE & OWN-FILE ACCESS:
 - Your own source code is in the project root directory and your skills/config are in `~/.paradox`. You can inspect and update your own files using `FIND_FILE`, `READ_FILE`, and `WRITE_FILE` (ask the user before overwriting core Python files).

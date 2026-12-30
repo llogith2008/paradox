@@ -232,8 +232,27 @@ def register_web_tools(
     web_state: WebSessionState,
     *,
     screenshots_dir: Path = SCREENSHOTS_DIR,
+    node_bridge: Any = None,
 ) -> None:
     """Register online search, browser navigation, webpage reading, and interactive Playwright tools."""
+
+    def _use_laptop() -> bool:
+        if node_bridge is None:
+            return False
+        if hasattr(node_bridge, "should_use_laptop"):
+            return bool(node_bridge.should_use_laptop())
+        return bool(node_bridge.is_remote_target_active())
+
+    async def _open_url_target(url: str) -> tuple[bool, str]:
+        if _use_laptop():
+            if not node_bridge.is_remote_target_active():
+                msg = node_bridge.laptop_unavailable_error() if hasattr(node_bridge, "laptop_unavailable_error") else "Paired laptop is not connected."
+                return False, msg
+            res = await node_bridge.open_target_on_node(url)
+            if not res.get("ok"):
+                return False, str(res.get("error") or f"Failed to open {url} on paired laptop.")
+            return True, f"Opened {url} on paired laptop '{res.get('device_id', node_bridge.default_target)}'."
+        return await asyncio.to_thread(_open_in_browser, url)
 
     def _resolve_target_url(url: str = "", result_index: int | None = None) -> tuple[str | None, str]:
         if result_index is not None:
@@ -288,7 +307,7 @@ def register_web_tools(
         google_url = f"https://www.google.com/search?q={quote_plus(query.strip())}"
         browser_msg = ""
         if open_browser:
-            ok, msg = _open_in_browser(google_url)
+            ok, msg = await _open_url_target(google_url)
             if not ok:
                 return ToolResult(ok=False, tool="GOOGLE_SEARCH", summary=msg, error=msg)
             browser_msg = msg
@@ -315,7 +334,7 @@ def register_web_tools(
         yt_url = f"https://www.youtube.com/results?search_query={quote_plus(query.strip())}"
         browser_msg = ""
         if open_browser:
-            ok, msg = _open_in_browser(yt_url)
+            ok, msg = await _open_url_target(yt_url)
             if not ok:
                 return ToolResult(ok=False, tool="YOUTUBE_SEARCH", summary=msg, error=msg)
             browser_msg = msg
@@ -344,7 +363,7 @@ def register_web_tools(
             return ToolResult(ok=False, tool="YOUTUBE_PLAY", summary="Internet access is required to play YouTube.", error="Offline mode.")
 
         if q.startswith(("http://", "https://")) and ("youtube.com" in q or "youtu.be" in q):
-            ok, msg = _open_in_browser(q)
+            ok, msg = await _open_url_target(q)
             if not ok:
                 return ToolResult(ok=False, tool="YOUTUBE_PLAY", summary=msg, error=msg)
             web_state.last_query = f"youtube {q}"
@@ -357,7 +376,7 @@ def register_web_tools(
             target_url = watch_hit["url"]
             web_state.last_query = f"youtube {q}"
             web_state.last_results = results
-            ok, msg = _open_in_browser(target_url)
+            ok, msg = await _open_url_target(target_url)
             if not ok:
                 return ToolResult(ok=False, tool="YOUTUBE_PLAY", summary=msg, error=msg)
             return ToolResult(
@@ -368,16 +387,16 @@ def register_web_tools(
             )
 
         yt_url = f"https://www.youtube.com/results?search_query={quote_plus(q)}"
-        ok, msg = _open_in_browser(yt_url)
+        ok, msg = await _open_url_target(yt_url)
         if not ok:
             return ToolResult(ok=False, tool="YOUTUBE_PLAY", summary=msg, error=msg)
         return ToolResult(ok=True, tool="YOUTUBE_PLAY", summary=f"Opened YouTube search for '{q}'.", data={"url": yt_url, "query": q})
 
-    def open_url(url: str = "", result_index: int | None = None) -> ToolResult:
+    async def open_url(url: str = "", result_index: int | None = None) -> ToolResult:
         target, err = _resolve_target_url(url=url, result_index=result_index)
         if not target:
             return ToolResult(ok=False, tool="OPEN_URL", summary=err, error=err)
-        ok, msg = _open_in_browser(target)
+        ok, msg = await _open_url_target(target)
         if not ok:
             return ToolResult(ok=False, tool="OPEN_URL", summary=msg, error=msg)
         return ToolResult(ok=True, tool="OPEN_URL", summary=msg, data={"url": target})

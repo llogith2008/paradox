@@ -116,9 +116,10 @@ def test_ws_node_rejections_and_happy_path_lifecycle(tmp_path: Path, monkeypatch
             meta = {"seq": 1, "width": 64, "height": 48, "roi_box": [0, 0, 64, 48], "dhash": "abcd", "change_ratio": 1.0, "delta_t_ms": 10, "full_frame": True}
             ws.send_bytes(cipher.encrypt(MSG_DELTA, encode_delta_payload(meta, _make_jpeg_bytes())))
 
-            # Verify node shows up on /api/nodes
+            # Verify node shows up on /api/nodes and auto-targets on connect
             nodes = client.get("/api/nodes", headers=hdrs).json()
-            assert nodes["default_target"] == "cloud"
+            assert nodes["default_target"] == device_id
+            assert ready["default_target"] == device_id
             assert len(nodes["nodes"]) == 1
             assert nodes["nodes"][0]["stats"]["deltas"] == 1
             assert app.state.paradox["duplex"].status()["frames_ingested"] >= 1
@@ -296,16 +297,220 @@ def test_bridge_safety_probe_approval_barge_in_and_node_tools(tmp_path: Path) ->
             _, _, pt = cc2.decrypt(ws2.sent[idx])
             req = json.loads(pt.decode())
             assert req["action"] == expected_action
-            resp = {"type": "rpc_response", "req_id": req["req_id"], "ok": True, "data": {"mock": True}}
+            jpeg_b64 = base64.b64encode(_make_jpeg_bytes()).decode("ascii")
+            resp = {
+                "type": "rpc_response",
+                "req_id": req["req_id"],
+                "ok": True,
+                "data": {"width": 64, "height": 48, "source": "mock_laptop", "jpeg_b64": jpeg_b64},
+            }
             await nb.handle_encrypted_packet(s2, cc2.encrypt(MSG_JSON, json.dumps(resp).encode()))
 
         t_shot = asyncio.create_task(_auto_reply_once("screenshot"))
         res_shot = await reg.execute("SCREENSHOT", {})
         await t_shot
         assert res_shot.ok is True and res_shot.data["device_id"] == "dev-2"
+        assert res_shot.data["width"] == 64 and res_shot.data["height"] == 48
 
         # Reset to cloud target
         assert (await reg.execute("NODE_USE_TARGET", {"target": "cloud"})).ok is True
         assert nb.default_target == "cloud" and not nb.is_remote_target_active()
+
+    asyncio.run(_run())
+
+
+def test_laptop_full_control_routing_and_normalization(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify cursor, keyboard, scroll, vision, apps, URLs, clipboard, files, and system info route to laptop."""
+    from types import SimpleNamespace
+    from paradox.ai.personality import build_system_prompt
+    from paradox.server.node_bridge import _normalize_node_action_args
+
+    # Action/arg normalization unit checks
+    act_c, args_c = _normalize_node_action_args("click", {"x": 100, "y": 200, "button": "double"})
+    assert act_c == "click" and args_c["button"] == "left" and args_c["double"] is True
+
+    act_k, args_k = _normalize_node_action_args("press_key", {"keys": "Cmd+Return"})
+    assert act_k == "press_key" and args_k["keys"] == "win+enter" and args_k["chord"] == "win+enter"
+
+    act_s, args_s = _normalize_node_action_args("scroll", {"dir": "UP", "steps": 6})
+    assert act_s == "scroll" and args_s["direction"] == "up" and args_s["amount"] == 6
+
+    async def _run() -> None:
+        monkeypatch.delenv("PARADOX_API_TOKEN", raising=False)
+        app = _create_app(tmp_path / "laptop")
+        reg = app.state.paradox["registry"]
+        nb = app.state.paradox["node_bridge"]
+        router = app.state.paradox["router"]
+
+        # Stub vision model response for remote target locating & screen analysis
+        async def _fake_analyze_image(prompt: str, image_bytes: bytes, mime_type: str = "image/jpeg"):
+            if "Locate the UI element" in prompt:
+                return SimpleNamespace(
+                    text='{"found": true, "confidence": 0.95, "x_norm": 500, "y_norm": 250, "element_label": "Search box", "reason": "centered"}',
+                    provider="mock",
+                    model="mock-vlm",
+                    latency_ms=10,
+                )
+            return SimpleNamespace(
+                text="Windows desktop showing Chrome.",
+                provider="mock",
+                model="mock-vlm",
+                latency_ms=12,
+            )
+
+        monkeypatch.setattr(router, "analyze_image", _fake_analyze_image)
+
+        # Register paired Windows laptop session
+        c2s, s2c = derive_session_keys(b"\x33" * 32, b"\x04" * 32, b"\x05" * 32, "win-1", "sid-win")
+        sc = SessionCipher(s2c, c2s, DIR_S2C, DIR_C2S)
+        cc = SessionCipher(c2s, s2c, DIR_C2S, DIR_S2C)
+        ws = _FakeWS()
+        sess = nb.register_session(
+            "win-1",
+            "sid-win",
+            sc,
+            ws,
+            metadata={
+                "device_name": "LOGITHP",
+                "os": "windows",
+                "arch": "x86_64",
+                "screen_width": 1920,
+                "screen_height": 1080,
+                "capabilities": ["capture", "input", "clipboard", "filesystem", "command"],
+            },
+        )
+        nb.set_target("win-1")
+
+        # Verify cloud-brain / laptop-body prompt summary
+        lap_sum = nb.active_laptop_summary()
+        assert lap_sum.startswith("Architecture: Cloud Brain + Paired Laptop Body")
+        assert "LOGITHP" in lap_sum and "CONNECTED" in lap_sum
+        sys_prompt = build_system_prompt(language_style="english", mood="calm", system_summary=lap_sum)
+        assert "CLOUD-BRAIN / LAPTOP-BODY EXECUTION ARCHITECTURE" in sys_prompt
+
+        recorded: list[tuple[str, dict[str, Any]]] = []
+        jpeg_b64 = base64.b64encode(_make_jpeg_bytes()).decode("ascii")
+
+        stop_evt = asyncio.Event()
+
+        async def _laptop_responder() -> None:
+            cursor = 0
+            while not stop_evt.is_set():
+                if cursor < len(ws.sent):
+                    pkt = ws.sent[cursor]
+                    cursor += 1
+                    _, _, pt = cc.decrypt(pkt)
+                    req = json.loads(pt.decode())
+                    if req.get("type") != "rpc_request":
+                        continue
+                    act = req["action"]
+                    recorded.append((act, req.get("args") or {}))
+                    if act == "screenshot":
+                        data: Any = {"width": 1000, "height": 800, "source": "win_gdi", "jpeg_b64": jpeg_b64}
+                    elif act == "clipboard_get":
+                        data = {"text": "copied from laptop"}
+                    elif act == "platform_info":
+                        data = {
+                            "os": "windows",
+                            "arch": "x86_64",
+                            "screen_width": 1920,
+                            "screen_height": 1080,
+                            "display_backend": "gdi",
+                            "capabilities": ["capture", "input"],
+                        }
+                    elif act == "read_file":
+                        data = {"path": "notes.txt", "content": "line1\nline2\nline3", "bytes": 17}
+                    elif act == "list_dir":
+                        data = {"path": ".", "entries": [{"name": "todo.md"}, {"name": "photo.png"}]}
+                    elif act == "open_app" and (req.get("args") or {}).get("target") == "chrome.exe":
+                        # Simulate Chrome not on PATH so open_target_on_node falls back to PowerShell Start-Process
+                        resp_err = {"type": "rpc_response", "req_id": req["req_id"], "ok": False, "error": "not found"}
+                        await nb.handle_encrypted_packet(sess, cc.encrypt(MSG_JSON, json.dumps(resp_err).encode()))
+                        continue
+                    else:
+                        data = {"ok": True, "stdout": "chrome: Google Chrome - YouTube\n"}
+                    resp = {"type": "rpc_response", "req_id": req["req_id"], "ok": True, "data": data}
+                    await nb.handle_encrypted_packet(sess, cc.encrypt(MSG_JSON, json.dumps(resp).encode()))
+                else:
+                    await asyncio.sleep(0.005)
+
+        worker = asyncio.create_task(_laptop_responder())
+        try:
+            # Move, double-click via vision, scroll, press key
+            r_mv = await reg.execute("MOVE_MOUSE", {"x": 320, "y": 240})
+            assert r_mv.ok is True
+            r_clk = await reg.execute("CLICK_SCREEN", {"target": "search box", "button": "double"})
+            assert r_clk.ok is True and r_clk.data["x"] == 500 and r_clk.data["y"] == 200
+            r_scr = await reg.execute("SCROLL", {"direction": "down", "steps": 5})
+            assert r_scr.ok is True
+            r_key = await reg.execute("PRESS_KEY", {"keys": "Cmd+Return"})
+            assert r_key.ok is True
+
+            # Vision analysis uses laptop screen
+            r_vis = await reg.execute("VISION_ANALYSIS", {"question": "what is open?"})
+            assert r_vis.ok is True and "Chrome" in r_vis.summary and r_vis.data["device_id"] == "win-1"
+
+            # OPEN_APP chrome falls back cleanly to PowerShell Start-Process 'chrome.exe'
+            r_app = await reg.execute("OPEN_APP", {"app_name": "chrome"})
+            assert r_app.ok is True and "paired laptop" in r_app.summary
+
+            # OPEN_SYSTEM_SETTINGS wifi -> ms-settings:network-wifi
+            r_set = await reg.execute("OPEN_SYSTEM_SETTINGS", {"section": "wifi"})
+            assert r_set.ok is True
+
+            # APP_OPEN_TARGET & OPEN_URL
+            r_url = await reg.execute("OPEN_URL", {"url": "https://example.com"})
+            assert r_url.ok is True and "paired laptop" in r_url.summary
+
+            # APP_TYPE_INTO locates on laptop screenshot, clicks, types, presses Enter
+            r_type = await reg.execute("APP_TYPE_INTO", {"app_name": "Chrome", "element_name": "search", "text": "hello", "submit": True})
+            assert r_type.ok is True and r_type.data["backend"] == "laptop_vision"
+
+            # Clipboard & System info & Files
+            r_cbw = await reg.execute("CLIPBOARD_WRITE", {"text": "test-clip"})
+            assert r_cbw.ok is True
+            r_cbr = await reg.execute("CLIPBOARD_READ", {})
+            assert r_cbr.ok is True and r_cbr.data["text"] == "copied from laptop"
+            r_sys = await reg.execute("SYSTEM_INFO", {})
+            assert r_sys.ok is True and "windows" in r_sys.summary.lower() and "1920x1080" in r_sys.summary
+            r_rd = await reg.execute("READ_TEXT_FILE", {"path": "notes.txt", "start_line": 2, "end_line": 3})
+            assert r_rd.ok is True and "2: line2" in r_rd.data["content"]
+            r_ff = await reg.execute("FIND_FILE", {"query": "todo"})
+            assert r_ff.ok is True and r_ff.data["matches"] == ["todo.md"]
+            r_lw = await reg.execute("LIST_WINDOWS", {})
+            assert r_lw.ok is True and r_lw.data["windows"][0]["app"] == "chrome"
+
+            # Cloud-VM-only Linux tools refuse cleanly in laptop mode
+            assert (await reg.execute("APP_INSPECT_UI", {"app_name": "Chrome"})).ok is False
+            assert (await reg.execute("MEDIA_CONTROL", {"action": "status"})).ok is False
+            assert (await reg.execute("FOCUS_MODE", {"action": "on"})).ok is False
+        finally:
+            stop_evt.set()
+            await worker
+
+        actions_seen = [a for a, _ in recorded]
+        assert "move_mouse" in actions_seen
+        assert "click" in actions_seen
+        assert "scroll" in actions_seen
+        assert "clipboard_set" in actions_seen
+        assert "clipboard_get" in actions_seen
+        assert "platform_info" in actions_seen
+        assert "read_file" in actions_seen
+        assert "list_dir" in actions_seen
+        assert any(a == "click" and args.get("double") is True and args.get("button") == "left" for a, args in recorded)
+        assert any(a == "press_key" and args.get("chord") == "win+enter" for a, args in recorded)
+        assert any(a == "open_app" and args.get("target") == "https://example.com" for a, args in recorded)
+        assert any(a == "run_command" and "ms-settings:network-wifi" in str(args.get("cmd", "")) for a, args in recorded)
+        assert any(a == "run_command" and "Start-Process 'chrome.exe'" in str(args.get("cmd", "")) for a, args in recorded)
+
+        # Disconnect laptop (keep default_target='win-1') -> refuses cloud VM fallback!
+        nb.unregister_session("win-1", "sid-win")
+        assert nb.should_use_laptop() is True
+        assert nb.is_remote_target_active() is False
+        assert "DISCONNECTED" in nb.active_laptop_summary()
+        r_disc = await reg.execute("SCROLL", {"direction": "down", "steps": 2})
+        assert r_disc.ok is False and "not connected" in r_disc.summary.lower()
+        r_open_disc = await reg.execute("OPEN_APP", {"app_name": "chrome"})
+        assert r_open_disc.ok is False and "not connected" in r_open_disc.summary.lower()
 
     asyncio.run(_run())

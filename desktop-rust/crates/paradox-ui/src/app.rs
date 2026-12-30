@@ -134,7 +134,7 @@ impl ParadoxAppState {
             frames_skipped: 0,
             byte_savings_pct: 0.0,
             last_change_pct: 0.0,
-            target_local: false,
+            target_local: true,
             prompt_input: String::new(),
             deck_tab: DeckTab::Deck,
             logs: VecDeque::new(),
@@ -758,41 +758,13 @@ impl ParadoxApp {
 
                     ui.separator();
 
-                    // Target Toggle: This PC vs Cloud VM
-                    let pc_btn = egui::Button::new(
-                        RichText::new("This PC").color(if self.state.target_local {
-                            BG_OBSIDIAN
-                        } else {
-                            TEXT_PRIMARY
-                        }),
-                    )
-                    .fill(if self.state.target_local {
-                        ACCENT_CYAN
+                    // Laptop-only target badge (Cloud VM handles AI/planning; all desktop actions run on This PC).
+                    let target_label = if self.state.target_local {
+                        "Target: This PC"
                     } else {
-                        BG_ELEVATED
-                    });
-                    if ui.add(pc_btn).clicked() {
-                        self.worker.send(UiCommand::SetTarget {
-                            target: "local".into(),
-                        });
-                    }
-                    let cloud_btn = egui::Button::new(
-                        RichText::new("Cloud VM").color(if !self.state.target_local {
-                            BG_OBSIDIAN
-                        } else {
-                            TEXT_PRIMARY
-                        }),
-                    )
-                    .fill(if !self.state.target_local {
-                        ACCENT_CYAN
-                    } else {
-                        BG_ELEVATED
-                    });
-                    if ui.add(cloud_btn).clicked() {
-                        self.worker.send(UiCommand::SetTarget {
-                            target: "cloud".into(),
-                        });
-                    }
+                        "Target: Connecting..."
+                    };
+                    ui.colored_label(ACCENT_CYAN, RichText::new(target_label).strong());
 
                     // Right-aligned STOP / Esc×2 button
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {

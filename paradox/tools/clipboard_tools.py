@@ -140,10 +140,46 @@ def write_clipboard_sync(text: str) -> dict[str, Any]:
     return {"ok": False, "error": "No clipboard backend available."}
 
 
-def register_clipboard_tools(registry: ToolRegistry, *, history_path: Path = _CLIP_HISTORY_PATH) -> None:
-    """Register CLIPBOARD_READ, CLIPBOARD_WRITE, and CLIPBOARD_HISTORY tools."""
+def register_clipboard_tools(
+    registry: ToolRegistry,
+    *,
+    history_path: Path = _CLIP_HISTORY_PATH,
+    node_bridge: Any = None,
+) -> None:
+    """Register CLIPBOARD_READ, CLIPBOARD_WRITE, and CLIPBOARD_HISTORY tools (laptop-first when paired)."""
+
+    def _use_laptop() -> bool:
+        if node_bridge is None:
+            return False
+        if hasattr(node_bridge, "should_use_laptop"):
+            return bool(node_bridge.should_use_laptop())
+        return bool(node_bridge.is_remote_target_active())
+
+    def _require_laptop(tool_name: str) -> ToolResult | None:
+        if _use_laptop() and not node_bridge.is_remote_target_active():
+            msg = node_bridge.laptop_unavailable_error() if hasattr(node_bridge, "laptop_unavailable_error") else "Paired laptop is not connected."
+            return ToolResult(ok=False, tool=tool_name, summary=msg, error=msg)
+        return None
 
     async def clipboard_read() -> ToolResult:
+        if _use_laptop():
+            blocked = _require_laptop("CLIPBOARD_READ")
+            if blocked is not None:
+                return blocked
+            r = await node_bridge.call_tool(None, "clipboard_get", {})
+            if not r.get("ok"):
+                err = str(r.get("error") or "Remote clipboard read failed.")
+                return ToolResult(ok=False, tool="CLIPBOARD_READ", summary=err, error=err)
+            txt = str((r.get("data") or {}).get("text") or "")
+            if not txt.strip():
+                return ToolResult(ok=True, tool="CLIPBOARD_READ", summary="Paired laptop clipboard is currently empty.", data={"text": "", "backend": "node_bridge", "device_id": r.get("device_id", "")})
+            await asyncio.to_thread(_record_clipboard_entry, txt, history_path=history_path)
+            return ToolResult(
+                ok=True,
+                tool="CLIPBOARD_READ",
+                summary=f"Read {len(txt)} character(s) from paired laptop clipboard: {txt[:300]}" + ("..." if len(txt) > 300 else ""),
+                data={"text": txt[:8000], "chars": len(txt), "kind": _classify_clip(txt), "backend": "node_bridge", "device_id": r.get("device_id", "")},
+            )
         res = await asyncio.to_thread(read_clipboard_sync)
         if not res.get("ok"):
             return ToolResult(ok=False, tool="CLIPBOARD_READ", summary=str(res.get("error")), error=res.get("error"))
@@ -162,6 +198,21 @@ def register_clipboard_tools(registry: ToolRegistry, *, history_path: Path = _CL
         clean = text[:20000]
         if not clean.strip():
             return ToolResult(ok=False, tool="CLIPBOARD_WRITE", summary="Cannot copy empty text to clipboard.", error="Empty text.")
+        if _use_laptop():
+            blocked = _require_laptop("CLIPBOARD_WRITE")
+            if blocked is not None:
+                return blocked
+            r = await node_bridge.call_tool(None, "clipboard_set", {"text": clean})
+            if not r.get("ok"):
+                err = str(r.get("error") or "Remote clipboard write failed.")
+                return ToolResult(ok=False, tool="CLIPBOARD_WRITE", summary=err, error=err)
+            await asyncio.to_thread(_record_clipboard_entry, clean, history_path=history_path)
+            return ToolResult(
+                ok=True,
+                tool="CLIPBOARD_WRITE",
+                summary=f"Copied {len(clean)} character(s) to paired laptop clipboard.",
+                data={"ok": True, "chars": len(clean), "backend": "node_bridge", "device_id": r.get("device_id", "")},
+            )
         res = await asyncio.to_thread(write_clipboard_sync, clean)
         if not res.get("ok"):
             return ToolResult(ok=False, tool="CLIPBOARD_WRITE", summary=str(res.get("error")), error=res.get("error"))
@@ -196,9 +247,18 @@ def register_clipboard_tools(registry: ToolRegistry, *, history_path: Path = _CL
             if idx < 0 or idx >= len(filtered):
                 return ToolResult(ok=False, tool="CLIPBOARD_HISTORY", summary=f"Invalid restore_index {idx}.", error="Index out of range.")
             chosen = str(filtered[idx].get("text") or "")
-            res = await asyncio.to_thread(write_clipboard_sync, chosen)
-            if not res.get("ok"):
-                return ToolResult(ok=False, tool="CLIPBOARD_HISTORY", summary=str(res.get("error")), error=res.get("error"))
+            if _use_laptop():
+                blocked = _require_laptop("CLIPBOARD_HISTORY")
+                if blocked is not None:
+                    return blocked
+                r = await node_bridge.call_tool(None, "clipboard_set", {"text": chosen})
+                if not r.get("ok"):
+                    err = str(r.get("error") or "Remote clipboard restore failed.")
+                    return ToolResult(ok=False, tool="CLIPBOARD_HISTORY", summary=err, error=err)
+            else:
+                res = await asyncio.to_thread(write_clipboard_sync, chosen)
+                if not res.get("ok"):
+                    return ToolResult(ok=False, tool="CLIPBOARD_HISTORY", summary=str(res.get("error")), error=res.get("error"))
             return ToolResult(
                 ok=True,
                 tool="CLIPBOARD_HISTORY",

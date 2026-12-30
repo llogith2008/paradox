@@ -56,9 +56,54 @@ def register_deep_app_tools(
     input_ctrl: Any = None,
     router: Any = None,
     screen_mgr: Any = None,
+    node_bridge: Any = None,
 ) -> None:
-    """Register Phase 6 deep Linux desktop app & media automation tools."""
+    """Register deep desktop app & media automation tools (laptop vision routing when paired)."""
     discovery = AppDiscovery()
+    _json_block_re = re.compile(r"\{[\s\S]*\}")
+
+    def _use_laptop() -> bool:
+        if node_bridge is None:
+            return False
+        if hasattr(node_bridge, "should_use_laptop"):
+            return bool(node_bridge.should_use_laptop())
+        return bool(node_bridge.is_remote_target_active())
+
+    def _require_laptop(tool_name: str) -> ToolResult | None:
+        if _use_laptop() and not node_bridge.is_remote_target_active():
+            msg = node_bridge.laptop_unavailable_error() if hasattr(node_bridge, "laptop_unavailable_error") else "Paired laptop is not connected."
+            return ToolResult(ok=False, tool=tool_name, summary=msg, error=msg)
+        return None
+
+    async def _remote_vision_locate_and_click(target_desc: str) -> tuple[bool, int, int, str]:
+        import json as _json
+        if router is None:
+            return False, 0, 0, "Vision model unavailable."
+        ok_s, raw, w, h, _src, err = await node_bridge.screenshot_bytes()
+        if not ok_s:
+            return False, 0, 0, str(err or "Remote screenshot failed.")
+        prompt = (
+            f"Locate the UI element described as: '{target_desc}' on this {w}x{h} laptop screenshot.\n"
+            "Return ONLY a JSON object: "
+            '{"found": true/false, "confidence": 0.0-1.0, "x_norm": 0-1000, "y_norm": 0-1000, "element_label": "short", "reason": "brief"}. '
+            "If unsure, set found=false."
+        )
+        resp = await router.analyze_image(prompt=prompt, image_bytes=raw, mime_type="image/jpeg")
+        m = _json_block_re.search(resp.text or "")
+        if not m:
+            return False, 0, 0, "Vision model did not return coordinates."
+        try:
+            parsed = _json.loads(m.group(0))
+        except Exception:
+            return False, 0, 0, "Invalid JSON coordinates from vision model."
+        if not parsed.get("found") or float(parsed.get("confidence", 0.0)) < 0.65:
+            return False, 0, 0, str(parsed.get("reason") or "Element not confidently visible.")
+        vx = max(0, min(w - 1, round((float(parsed["x_norm"]) / 1000.0) * w)))
+        vy = max(0, min(h - 1, round((float(parsed["y_norm"]) / 1000.0) * h)))
+        c_res = await node_bridge.call_tool(None, "click", {"x": int(vx), "y": int(vy), "button": "left"})
+        if not c_res.get("ok"):
+            return False, vx, vy, str(c_res.get("error") or "Remote click failed.")
+        return True, vx, vy, ""
 
     async def _vision_locate_and_click(target_desc: str) -> tuple[bool, int, int, str]:
         if router is None or screen_mgr is None or input_ctrl is None:
@@ -78,6 +123,35 @@ def register_deep_app_tools(
         return True, vx, vy, ""
 
     async def app_windows() -> ToolResult:
+        if _use_laptop():
+            blocked = _require_laptop("APP_WINDOWS")
+            if blocked is not None:
+                return blocked
+            if node_bridge.active_device_os() == "windows":
+                cmd = (
+                    "powershell -NoProfile -Command \""
+                    "Get-Process | Where-Object {$_.MainWindowTitle} | "
+                    "Select-Object -First 20 ProcessName,MainWindowTitle | "
+                    "ForEach-Object { $_.ProcessName + ': ' + $_.MainWindowTitle }\""
+                )
+                res = await node_bridge.call_tool(None, "run_command", {"cmd": cmd, "timeout_ms": 10_000})
+                if not res.get("ok"):
+                    err = str(res.get("error") or "Failed listing laptop windows.")
+                    return ToolResult(ok=False, tool="APP_WINDOWS", summary=err, error=err, data=res)
+                raw_out = str((res.get("data") or {}).get("stdout") or "").strip()
+                lines = [ln.strip() for ln in raw_out.splitlines() if ln.strip()]
+                wins = [
+                    {"app": ln.split(": ", 1)[0].strip(), "title": ln.split(": ", 1)[1].strip()}
+                    if ": " in ln else {"app": "", "title": ln}
+                    for ln in lines
+                ]
+                return ToolResult(
+                    ok=True,
+                    tool="APP_WINDOWS",
+                    summary=f"Found {len(wins)} open window(s) on paired laptop: " + (" | ".join(lines[:10]) if lines else "none visible."),
+                    data={"windows": wins, "device_id": res.get("device_id", "")},
+                )
+            return ToolResult(ok=False, tool="APP_WINDOWS", summary="Use VISION_ANALYSIS to inspect open windows on the paired laptop.", error="Unsupported OS.")
         res = await list_desktop_windows()
         wins = res.get("windows") or []
         summary_lines = [
@@ -92,6 +166,13 @@ def register_deep_app_tools(
         )
 
     async def app_inspect_ui(app_name: str = "", max_nodes: int = 60) -> ToolResult:
+        if _use_laptop():
+            return ToolResult(
+                ok=False,
+                tool="APP_INSPECT_UI",
+                summary="Linux AT-SPI2 UI tree inspection is unavailable in paired-laptop mode. Use VISION_ANALYSIS or SCREENSHOT instead.",
+                error="AT-SPI2 unavailable on remote laptop.",
+            )
         res = await inspect_app_ui(app_query=app_name, max_nodes=int(max_nodes))
         if not res.get("ok"):
             return ToolResult(ok=False, tool="APP_INSPECT_UI", summary=str(res.get("error")), error=res.get("error"))
@@ -118,6 +199,24 @@ def register_deep_app_tools(
                 requires_confirmation=True,
                 confirmation_prompt=f"Click '{element_name}' inside '{app_name}'?",
                 data={"app_name": app_name, "element_name": element_name},
+            )
+        if _use_laptop():
+            blocked = _require_laptop("APP_CLICK_ELEMENT")
+            if blocked is not None:
+                return blocked
+            ok_v, vx, vy, v_err = await _remote_vision_locate_and_click(f"{element_name} in {app_name}".strip())
+            if not ok_v:
+                return ToolResult(
+                    ok=False,
+                    tool="APP_CLICK_ELEMENT",
+                    summary=f"Could not click '{element_name}' in {app_name} on paired laptop: {v_err}",
+                    error=v_err,
+                )
+            return ToolResult(
+                ok=True,
+                tool="APP_CLICK_ELEMENT",
+                summary=f"Clicked '{element_name}' visually at ({vx}, {vy}) inside {app_name} on paired laptop.",
+                data={"backend": "laptop_vision", "x": vx, "y": vy, "app": app_name, "element_name": element_name},
             )
         res = await click_app_element(
             app_query=app_name,
@@ -162,6 +261,32 @@ def register_deep_app_tools(
                 tool="APP_TYPE_INTO",
                 summary="Placeholder 'PASTE_FROM_CLIPBOARD' cannot be typed literally. Pass the actual URL/text or read the clipboard first with CLIPBOARD_READ.",
                 error="Invalid placeholder text.",
+            )
+        if _use_laptop():
+            blocked = _require_laptop("APP_TYPE_INTO")
+            if blocked is not None:
+                return blocked
+            desc = f"{element_name or 'search bar or text input box'} in {app_name}".strip()
+            ok_v, vx, vy, v_err = await _remote_vision_locate_and_click(desc)
+            if not ok_v:
+                return ToolResult(
+                    ok=False,
+                    tool="APP_TYPE_INTO",
+                    summary=f"Could not locate '{element_name or 'input field'}' in {app_name} on paired laptop ({v_err}). Try CLICK_SCREEN + TYPE_TEXT, or PRESS_KEY('ctrl+l') then TYPE_TEXT.",
+                    error=v_err,
+                )
+            await asyncio.sleep(0.15)
+            t_res = await node_bridge.call_tool(None, "type_text", {"text": text})
+            if not t_res.get("ok"):
+                err = str(t_res.get("error") or "Remote typing failed.")
+                return ToolResult(ok=False, tool="APP_TYPE_INTO", summary=f"Clicked ({vx}, {vy}) but typing failed: {err}", error=err)
+            if submit:
+                await node_bridge.call_tool(None, "press_key", {"keys": "enter"})
+            return ToolResult(
+                ok=True,
+                tool="APP_TYPE_INTO",
+                summary=f"Located '{element_name or 'input field'}' visually at ({vx}, {vy}) in {app_name} on paired laptop and entered text.",
+                data={"backend": "laptop_vision", "x": vx, "y": vy, "app": app_name, "submitted": bool(submit), "device_id": t_res.get("device_id", "")},
             )
         res = await type_into_app_element(
             app_query=app_name,
@@ -208,7 +333,23 @@ def register_deep_app_tools(
             data=res,
         )
 
-    def app_open_target(app_name: str, target: str = "") -> ToolResult:
+    async def app_open_target(app_name: str, target: str = "") -> ToolResult:
+        if _use_laptop():
+            blocked = _require_laptop("APP_OPEN_TARGET")
+            if blocked is not None:
+                return blocked
+            res = await node_bridge.open_target_on_node(app_name, target)
+            if not res.get("ok"):
+                err = str(res.get("error") or f"Failed opening '{app_name}' on paired laptop.")
+                return ToolResult(ok=False, tool="APP_OPEN_TARGET", summary=err, error=err, data=res)
+            if store and hasattr(store, "record_app_launch"):
+                store.record_app_launch(app_name.strip())
+            return ToolResult(
+                ok=True,
+                tool="APP_OPEN_TARGET",
+                summary=f"Opened '{app_name}'" + (f" with target '{target}'" if target.strip() else "") + f" on paired laptop '{res.get('device_id', node_bridge.default_target)}'.",
+                data={"app": app_name, "target": target, "device_id": res.get("device_id", ""), "remote": res},
+            )
         if is_headless_env():
             return ToolResult(
                 ok=False,
@@ -255,6 +396,13 @@ def register_deep_app_tools(
         )
 
     async def media_control_tool(action: str = "status", player: str = "") -> ToolResult:
+        if _use_laptop():
+            return ToolResult(
+                ok=False,
+                tool="MEDIA_CONTROL",
+                summary="Linux D-Bus MPRIS2 media control is disabled in paired-laptop mode. Use PRESS_KEY (e.g. 'playpause' or 'space') or CLICK_SCREEN on the media player.",
+                error="MPRIS2 unavailable in laptop mode.",
+            )
         res = await control_media(action=action, player_query=player)
         if not res.get("ok"):
             return ToolResult(ok=False, tool="MEDIA_CONTROL", summary=str(res.get("error")), error=res.get("error"))
@@ -273,6 +421,13 @@ def register_deep_app_tools(
         )
 
     async def window_action_tool(title: str, action: str = "focus", _confirmed: bool = False) -> ToolResult:
+        if _use_laptop():
+            return ToolResult(
+                ok=False,
+                tool="WINDOW_ACTION",
+                summary="Linux window management (wmctrl/AT-SPI2) is disabled in paired-laptop mode. Use SWITCH_WINDOW, CLOSE_APP, or PRESS_KEY ('alt+tab', 'win+up', 'win+down').",
+                error="wmctrl unavailable in laptop mode.",
+            )
         act = action.strip().lower()
         if act == "close" and not _confirmed:
             return ToolResult(
@@ -303,6 +458,13 @@ def register_deep_app_tools(
 
     async def workspace_tile_tool(left_app: str, right_app: str = "") -> ToolResult:
         """Snap one or two apps side-by-side (left 50% and right 50%) using GNOME tiling shortcuts."""
+        if _use_laptop():
+            return ToolResult(
+                ok=False,
+                tool="WORKSPACE_TILE",
+                summary="GNOME workspace tiling is disabled in paired-laptop mode. Use OPEN_APP + PRESS_KEY('win+left'/'win+right') on your paired laptop.",
+                error="GNOME tiling unavailable in laptop mode.",
+            )
         if input_ctrl is None:
             return ToolResult(ok=False, tool="WORKSPACE_TILE", summary="Input controller unavailable for workspace tiling.", error="No input_ctrl.")
 

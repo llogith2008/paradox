@@ -20,10 +20,46 @@ from paradox.tools.base import ToolRegistry, ToolResult, ToolSpec
 from paradox.voice.aec import configure_pipewire_aec, get_echo_filter_status
 
 
-def register_system_tools(registry: ToolRegistry, store: Any) -> None:
-    """Register Linux telemetry and reminder tools."""
+def register_system_tools(registry: ToolRegistry, store: Any, *, node_bridge: Any = None) -> None:
+    """Register system telemetry (laptop-first when paired) and reminder tools."""
 
-    def system_info() -> ToolResult:
+    def _use_laptop() -> bool:
+        if node_bridge is None:
+            return False
+        if hasattr(node_bridge, "should_use_laptop"):
+            return bool(node_bridge.should_use_laptop())
+        return bool(node_bridge.is_remote_target_active())
+
+    async def system_info() -> ToolResult:
+        if _use_laptop():
+            if not node_bridge.is_remote_target_active():
+                summary = node_bridge.active_laptop_summary()
+                return ToolResult(ok=False, tool="SYSTEM_INFO", summary=summary, error=summary)
+            r = await node_bridge.call_tool(None, "platform_info", {})
+            if not r.get("ok"):
+                err = str(r.get("error") or "Failed fetching paired laptop info.")
+                return ToolResult(ok=False, tool="SYSTEM_INFO", summary=err, error=err)
+            info = r.get("data") or {}
+            os_name = str(info.get("os") or "unknown")
+            arch = str(info.get("arch") or "")
+            w = int(info.get("screen_width") or 0)
+            h = int(info.get("screen_height") or 0)
+            backend = str(info.get("display_backend") or "")
+            caps = ", ".join(str(c) for c in (info.get("capabilities") or []))
+            cloud_tel = collect_telemetry()
+            online_str = "online" if cloud_tel.get("online", True) else "offline"
+            res_part = f", {w}x{h}" if w > 0 and h > 0 else ""
+            summary = (
+                f"Paired laptop '{r.get('device_id', node_bridge.default_target)}': "
+                f"{os_name} {arch}{res_part} ({backend}) [capabilities: {caps}] | "
+                f"Cloud brain: {online_str}."
+            )
+            return ToolResult(
+                ok=True,
+                tool="SYSTEM_INFO",
+                summary=summary,
+                data={"laptop": info, "device_id": r.get("device_id", ""), "cloud_brain_online": bool(cloud_tel.get("online", True))},
+            )
         tel = collect_telemetry()
         summary = format_telemetry_summary(tel)
         current_user = os.environ.get("USER", "")
@@ -70,6 +106,8 @@ def register_system_tools(registry: ToolRegistry, store: Any) -> None:
         )
 
     async def audio_echo_filter(action: str = "status", _confirmed: bool = False) -> ToolResult:
+        if _use_laptop():
+            return ToolResult(ok=False, tool="AUDIO_ECHO_FILTER", summary="PipeWire AEC is a Linux-only host setting and disabled in paired-laptop mode.", error="Disabled in laptop mode.")
         act = action.strip().lower()
         if act == "status":
             st = await asyncio.to_thread(get_echo_filter_status)
@@ -93,6 +131,8 @@ def register_system_tools(registry: ToolRegistry, store: Any) -> None:
         return ToolResult(ok=True, tool="AUDIO_ECHO_FILTER", summary=res["note"], data=res)
 
     async def hotkey_setup(shortcut: str = "<Super>j", _confirmed: bool = False) -> ToolResult:
+        if _use_laptop():
+            return ToolResult(ok=False, tool="HOTKEY_SETUP", summary="GNOME global hotkey setup is Linux-only and disabled in paired-laptop mode.", error="Disabled in laptop mode.")
         if not _confirmed:
             return ToolResult(
                 ok=False,
@@ -112,6 +152,8 @@ def register_system_tools(registry: ToolRegistry, store: Any) -> None:
         )
 
     async def tray_launch() -> ToolResult:
+        if _use_laptop():
+            return ToolResult(ok=False, tool="TRAY_LAUNCH", summary="The Linux GTK3 Mini-Dock is disabled in paired-laptop mode (use the native desktop companion app on your laptop).", error="Disabled in laptop mode.")
         res = await asyncio.to_thread(launch_tray_dock, 8765)
         if not res.get("ok"):
             return ToolResult(ok=False, tool="TRAY_LAUNCH", summary=str(res.get("error")), error=res.get("error"))
@@ -188,6 +230,8 @@ def register_system_tools(registry: ToolRegistry, store: Any) -> None:
     }
 
     async def focus_mode(action: str = "status", minutes: int = 45) -> ToolResult:
+        if _use_laptop():
+            return ToolResult(ok=False, tool="FOCUS_MODE", summary="GNOME Do-Not-Disturb is disabled in paired-laptop mode. Use Windows Focus Assist on your laptop.", error="Disabled in laptop mode.")
         act = (action or "status").strip().lower()
         gsettings = shutil.which("gsettings")
         if act in {"on", "enable", "start"}:
@@ -218,6 +262,8 @@ def register_system_tools(registry: ToolRegistry, store: Any) -> None:
         return ToolResult(ok=True, tool="FOCUS_MODE", summary=f"Focus mode is {'ON' if cur.get('active') else 'OFF'}.", data=cur)
 
     async def workspace_profile(profile: str = "list", apps: Any = None, urls: Any = None) -> ToolResult:
+        if _use_laptop():
+            return ToolResult(ok=False, tool="WORKSPACE_PROFILE", summary="Linux workspace profiles are disabled in paired-laptop mode. Use OPEN_APP / OPEN_URL directly for your laptop.", error="Disabled in laptop mode.")
         profiles = dict(_DEFAULT_PROFILES)
         if _PROFILES_PATH.is_file():
             try:

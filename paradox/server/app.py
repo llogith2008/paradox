@@ -295,6 +295,30 @@ def create_app(
             sp_hit = await specialist_grounder.locate(target, image_bytes)
             if sp_hit and sp_hit.get("found"):
                 return sp_hit
+        if node_bridge.should_use_laptop() and image_bytes:
+            import io as _io
+            import re as _re
+            from PIL import Image as _Image
+            try:
+                with _Image.open(_io.BytesIO(image_bytes)) as _im:
+                    lw, lh = _im.size
+                    fmt = (_im.format or "JPEG").lower()
+                mime = "image/png" if fmt == "png" else "image/jpeg"
+                prompt = (
+                    f"Locate the UI element described as: '{target}' on this {lw}x{lh} laptop screenshot. "
+                    'Return ONLY JSON: {"found": true/false, "confidence": 0.0-1.0, "x_norm": 0-1000, "y_norm": 0-1000}.'
+                )
+                resp = await router.analyze_image(prompt=prompt, image_bytes=image_bytes, mime_type=mime)
+                m = _re.search(r"\{[\s\S]*\}", resp.text or "")
+                if m:
+                    parsed = json.loads(m.group(0))
+                    if parsed.get("found") and float(parsed.get("confidence", 0.0)) >= 0.65:
+                        lx = max(0, min(lw - 1, round((float(parsed["x_norm"]) / 1000.0) * lw)))
+                        ly = max(0, min(lh - 1, round((float(parsed["y_norm"]) / 1000.0) * lh)))
+                        return {"found": True, "x": lx, "y": ly, "label": target}
+            except Exception:
+                pass
+            return None
         from paradox.vision.screen import VisionScreenAnalyzer
 
         analyzer = VisionScreenAnalyzer(capture=screen_mgr, router=router)
@@ -302,6 +326,11 @@ def create_app(
         if ident.get("found"):
             return {"found": True, "x": int(ident["x"]), "y": int(ident["y"]), "label": target}
         return None
+
+    def _runtime_system_summary(tel: dict[str, Any]) -> str:
+        if node_bridge.should_use_laptop():
+            return node_bridge.active_laptop_summary()
+        return format_telemetry_summary(tel)
 
     grounder = HybridGrounder(atspi_lookup=_atspi_ground_lookup, vlm_lookup=_vlm_ground_lookup)
     duplex = DuplexRuntime(delta_stream=screen_mgr.delta_stream, on_event=hub.broadcast)
@@ -358,7 +387,7 @@ def create_app(
                                     await convo.process_turn(
                                         str(rt["task_prompt"]),
                                         source="routine",
-                                        system_summary=format_telemetry_summary(tel_rt),
+                                        system_summary=_runtime_system_summary(tel_rt),
                                         on_event=hub.broadcast,
                                     )
                                 except Exception:
@@ -782,7 +811,7 @@ def create_app(
             result = await convo.process_turn(
                 req.message,
                 source=req.source,
-                system_summary=format_telemetry_summary(tel),
+                system_summary=_runtime_system_summary(tel),
                 on_event=hub.broadcast,
             )
             voice_state.set_state("idle")
@@ -860,7 +889,7 @@ def create_app(
                         async for evt in convo.process_turn_stream(
                             req.message,
                             source=req.source,
-                            system_summary=format_telemetry_summary(tel),
+                            system_summary=_runtime_system_summary(tel),
                             on_event=hub.broadcast,
                         ):
                             if evt["type"] == "sentence" and settings.voice.enabled:
@@ -1280,7 +1309,7 @@ def create_app(
         tel = await asyncio.to_thread(get_cached_telemetry)
         res = await convo.resolve_pending_task(
             approved=req.approved,
-            system_summary=format_telemetry_summary(tel),
+            system_summary=_runtime_system_summary(tel),
             on_event=hub.broadcast,
         )
         return res
