@@ -289,6 +289,8 @@ class ModelRouter:
         attempts = [
             (self.settings.vision_provider, self.settings.vision_model, False),
             (self.settings.vision_fallback_provider, self.settings.vision_fallback_model, True),
+            ("gemini", "gemini-3.1-flash-lite", True),
+            ("nvidia", "nvidia/nemotron-3.5-super-vl-120b-a12b", True),
         ]
         errors: list[str] = []
         seen: set[tuple[str, str]] = set()

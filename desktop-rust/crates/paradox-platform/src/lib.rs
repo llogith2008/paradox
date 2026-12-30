@@ -6,6 +6,7 @@ pub mod delta;
 pub mod dispatch;
 pub mod fs_safe;
 pub mod mock;
+pub mod terminal;
 
 #[cfg(target_os = "linux")]
 pub mod linux;
@@ -24,6 +25,7 @@ pub use delta::{
 pub use dispatch::dispatch_action;
 pub use fs_safe::{default_allowed_roots, is_sensitive_path, validate_safe_path};
 pub use mock::{MockPlatform, RecordedAction};
+pub use terminal::{TerminalExecOutput, TerminalManager, TerminalSessionInfo};
 
 #[cfg(target_os = "linux")]
 pub use linux::LinuxPlatform;
@@ -214,6 +216,56 @@ pub trait PlatformBackend: Send + Sync {
         Err(PlatformError::Unsupported(
             "list_apps is not supported on this backend".into(),
         ))
+    }
+
+    /// Low-latency click (skips redundant hover/down settle sleeps when `fast=true`).
+    fn click_fast(
+        &self,
+        x: i32,
+        y: i32,
+        button: MouseButton,
+        double: bool,
+        _fast: bool,
+    ) -> Result<(), PlatformError> {
+        self.click(x, y, button, double)
+    }
+
+    /// Type text with optional clipboard-paste fast path for long/multi-line input.
+    fn type_text_opts(&self, text: &str, paste_fast: bool) -> Result<(), PlatformError> {
+        if paste_fast && text.len() >= 32 {
+            let prev = self.clipboard_get().ok();
+            if self.clipboard_set(text).is_ok() {
+                let pasted = self.press_key("ctrl+v");
+                if let Some(old) = prev {
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                    let _ = self.clipboard_set(&old);
+                }
+                if pasted.is_ok() {
+                    return Ok(());
+                }
+            }
+        }
+        self.type_text(text)
+    }
+
+    /// Execute a command inside a persistent working-directory-aware terminal session.
+    fn terminal_exec(
+        &self,
+        session_id: Option<&str>,
+        cmd: &str,
+        cwd: Option<&str>,
+        shell: Option<&str>,
+        timeout_ms: u64,
+    ) -> Result<TerminalExecOutput, PlatformError> {
+        TerminalManager::global().exec(session_id, cmd, cwd, shell, timeout_ms, None)
+    }
+
+    fn terminal_list(&self) -> Result<Vec<TerminalSessionInfo>, PlatformError> {
+        Ok(TerminalManager::global().list())
+    }
+
+    fn terminal_close(&self, session_id: Option<&str>) -> Result<bool, PlatformError> {
+        TerminalManager::global().close(session_id)
     }
 }
 

@@ -89,7 +89,7 @@ def build_default_registry(
     register_clipboard_tools(registry, node_bridge=node_bridge)
     register_routine_tools(registry, store)
     register_calendar_tools(registry, ics_path=calendar_ics_path)
-    register_dev_tools(registry, plugins_dir=plugins_dir, router=router)
+    register_dev_tools(registry, plugins_dir=plugins_dir, router=router, node_bridge=node_bridge)
     register_web_tools(registry, web_state if web_state is not None else WebSessionState(), screenshots_dir=screenshots_dir, node_bridge=node_bridge)
     register_whatsapp_tools(registry, store, wa_bridge=wa_bridge)
     register_email_tools(registry)

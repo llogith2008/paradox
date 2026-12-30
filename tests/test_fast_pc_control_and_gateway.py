@@ -1,0 +1,238 @@
+"""Tests for full-speed cursor batching, persistent terminal routing, tiered safety, and /api/pc MCP gateway."""
+
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+from fastapi.testclient import TestClient
+
+from paradox.server.app import create_app
+from paradox.planner.engine import TaskPlanner
+from paradox.tools.base import ToolRegistry
+from paradox.tools.dev_tools import register_dev_tools
+from paradox.tools.node_tools import register_node_tools
+from paradox.tools.safety_probe import DEFAULT_SAFETY_PROBE, classify_terminal_command
+from paradox.tools.vision_tools import register_vision_tools
+
+
+class _StubNodeBridge:
+    def __init__(self, caps: list[str] | None = None) -> None:
+        self.default_target = "dev-win11"
+        self.safety_probe = DEFAULT_SAFETY_PROBE
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+        self.terminal_calls: list[dict[str, Any]] = []
+        self.batch_calls: list[list[dict[str, Any]]] = []
+        self.vis_calls: list[bool] = []
+        self._caps = caps if caps is not None else ["batch_actions", "persistent_terminal", "exclude_from_capture", "local_overlay"]
+
+    def should_use_laptop(self) -> bool:
+        return True
+
+    def is_remote_target_active(self) -> bool:
+        return True
+
+    def get_session(self) -> Any:
+        return SimpleNamespace(device_id=self.default_target, metadata={"capabilities": self._caps})
+
+    def session_has_capability(self, cap: str, device_id: str | None = None) -> bool:
+        return cap in self._caps
+
+    def list_sessions(self) -> list[dict[str, Any]]:
+        return [{"device_id": self.default_target, "connected": True, "capabilities": self._caps}]
+
+    async def send_window_visibility(self, visible: bool, reason: str = "") -> bool:
+        self.vis_calls.append(bool(visible))
+        return True
+
+    async def call_tool(self, device_id: str | None, action: str, args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+        self.calls.append((action, dict(args)))
+        return {"ok": True, "device_id": self.default_target, "data": {"ok": True, "action": action, **args}}
+
+    async def call_batch(self, steps: list[dict[str, Any]], **kwargs: Any) -> dict[str, Any]:
+        self.batch_calls.append(list(steps))
+        return {
+            "ok": True,
+            "device_id": self.default_target,
+            "data": {"ok": True, "executed": len(steps), "total": len(steps), "elapsed_ms": 14, "results": []},
+        }
+
+    async def terminal_exec(self, command: str, **kwargs: Any) -> dict[str, Any]:
+        self.terminal_calls.append({"command": command, **kwargs})
+        return {
+            "ok": True,
+            "device_id": self.default_target,
+            "data": {
+                "session_id": kwargs.get("session_id", "default"),
+                "cwd": kwargs.get("cwd") or r"C:\Users\logit",
+                "exit_code": 0,
+                "stdout": f"ran: {command}\n",
+                "stderr": "",
+                "timed_out": False,
+                "elapsed_ms": 12,
+            },
+        }
+
+
+def test_safety_probe_windows_blocks_and_terminal_tiers() -> None:
+    assert classify_terminal_command("git status") == "read_only"
+    assert classify_terminal_command("dir") == "read_only"
+    assert classify_terminal_command("Get-ChildItem") == "read_only"
+    assert classify_terminal_command("pwd") == "read_only"
+
+    assert classify_terminal_command("mkdir new_folder") == "mutating"
+    assert classify_terminal_command("dir > out.txt") == "mutating"
+    assert classify_terminal_command("git status && del foo.txt") == "mutating"
+
+    assert classify_terminal_command("rm -rf /") == "blocked"
+    assert classify_terminal_command("diskpart") == "blocked"
+    assert classify_terminal_command("format c:") == "blocked"
+    assert classify_terminal_command(r"Remove-Item -Recurse -Force C:\*") == "blocked"
+    assert classify_terminal_command(r"reg delete HKLM\SOFTWARE\Test") == "blocked"
+
+
+def test_run_terminal_tiered_policy_and_code_exec_routing(monkeypatch: pytest.MonkeyPatch) -> None:
+    nb = _StubNodeBridge()
+    reg = ToolRegistry()
+    register_node_tools(reg, nb)
+    register_dev_tools(reg, node_bridge=nb)
+
+    async def _run() -> None:
+        monkeypatch.setenv("PARADOX_PC_TERMINAL_MODE", "tiered")
+        # Tier 0: read-only runs immediately without confirmation
+        r_ro = await reg.execute("RUN_TERMINAL", {"command": "git status"})
+        assert r_ro.ok is True and r_ro.requires_confirmation is False
+        assert len(nb.terminal_calls) == 1
+
+        # Tier 1: mutating requires confirmation
+        r_mut = await reg.execute("RUN_TERMINAL", {"command": "mkdir test_dir"})
+        assert r_mut.ok is False and r_mut.requires_confirmation is True
+
+        # Confirmed mutating executes cleanly
+        r_mut_ok = await reg.execute("RUN_TERMINAL", {"command": "mkdir test_dir"}, confirmed=True)
+        assert r_mut_ok.ok is True and len(nb.terminal_calls) == 2
+
+        # Tier 2: catastrophic is hard-blocked even before confirmation
+        r_blk = await reg.execute("RUN_TERMINAL", {"command": "diskpart"})
+        assert r_blk.ok is False and r_blk.requires_confirmation is False
+        assert r_blk.data.get("blocked") is True or (r_blk.data.get("safety_probe") or {}).get("action") == "block"
+
+        # Trusted session mode allows non-catastrophic commands directly
+        monkeypatch.setenv("PARADOX_PC_TERMINAL_MODE", "trusted_session")
+        r_trust = await reg.execute("RUN_TERMINAL", {"command": "mkdir trusted_dir"})
+        assert r_trust.ok is True
+
+        # CODE_EXEC routes to paired laptop when confirmed
+        r_code = await reg.execute("CODE_EXEC", {"code": "print(42)", "language": "python"}, confirmed=True)
+        assert r_code.ok is True and r_code.data.get("remote") is True
+
+    asyncio.run(_run())
+
+
+def test_fast_click_and_planner_auto_batching() -> None:
+    nb = _StubNodeBridge()
+    reg = ToolRegistry()
+    fake_router = SimpleNamespace()
+    fake_screen = SimpleNamespace(output_dir=Path("."))
+    fake_input = SimpleNamespace()
+    fake_cam = SimpleNamespace()
+    register_vision_tools(
+        reg,
+        router=fake_router,  # type: ignore[arg-type]
+        screen_mgr=fake_screen,  # type: ignore[arg-type]
+        input_ctrl=fake_input,  # type: ignore[arg-type]
+        camera_mgr=fake_cam,  # type: ignore[arg-type]
+        node_bridge=nb,
+    )
+
+    async def _run() -> None:
+        # 1. Fast coordinate click skips hide/unhide and screenshots
+        r_fast = await reg.execute("CLICK_SCREEN", {"x": 300, "y": 200, "fast": True})
+        assert r_fast.ok is True and r_fast.data["fast"] is True and r_fast.data["verified"] is False
+        assert nb.vis_calls == []
+        assert any(a == "click" and args.get("fast") is True for a, args in nb.calls)
+
+        # 2. TaskPlanner auto-coalesces consecutive input steps into ONE batch_actions call!
+        planner = TaskPlanner(registry=reg, router=fake_router)  # type: ignore[arg-type]
+        task, _reply = await planner.run_plan(
+            goal="Fast UI input",
+            raw_steps=[
+                {"tool": "CLICK_SCREEN", "args": {"x": 120, "y": 240}},
+                {"tool": "TYPE_TEXT", "args": {"text": "hello world"}},
+                {"tool": "PRESS_KEY", "args": {"keys": "enter"}},
+            ],
+            language="english",
+            source="text",
+            system_prompt="",
+            skip_llm_summary=True,
+        )
+        assert task.status == "completed"
+        assert len(nb.batch_calls) == 1
+        assert [s["action"] for s in nb.batch_calls[0]] == ["click", "type_text", "press_key"]
+
+    asyncio.run(_run())
+
+
+def test_pc_gateway_rest_and_mcp_endpoints(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PARADOX_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("PARADOX_API_TOKEN", "gw-secret-token")
+    monkeypatch.setenv("PARADOX_PC_TERMINAL_MODE", "tiered")
+
+    app = create_app(
+        db_path=tmp_path / "memory.db",
+        settings_path=tmp_path / "settings.json",
+        enable_telemetry_loop=False,
+    )
+    stub = _StubNodeBridge()
+    # Swap app's node_bridge methods onto the live bridge instance for clean end-to-end HTTP testing
+    nb = app.state.paradox["node_bridge"]
+    nb.default_target = stub.default_target
+    nb.is_remote_target_active = stub.is_remote_target_active
+    nb.list_sessions = stub.list_sessions
+    nb.call_tool = stub.call_tool
+    nb.call_batch = stub.call_batch
+    nb.terminal_exec = stub.terminal_exec
+
+    with TestClient(app) as client:
+        # Unauthenticated request is rejected (strict auth on /api/pc/*)
+        assert client.get("/api/pc/status").status_code == 401
+
+        hdrs = {"Authorization": "Bearer gw-secret-token"}
+        st = client.get("/api/pc/status", headers=hdrs)
+        assert st.status_code == 200 and st.json()["connected"] is True
+
+        # Batch endpoint
+        b = client.post(
+            "/api/pc/batch",
+            headers=hdrs,
+            json={"steps": [{"action": "move_mouse", "args": {"x": 10, "y": 20}}, {"action": "press_key", "args": {"keys": "enter"}}]},
+        )
+        assert b.status_code == 200 and b.json()["ok"] is True
+
+        # Terminal tiered safety via REST
+        t_ro = client.post("/api/pc/terminal", headers=hdrs, json={"command": "git status"})
+        assert t_ro.status_code == 200 and t_ro.json()["ok"] is True
+
+        t_mut = client.post("/api/pc/terminal", headers=hdrs, json={"command": "mkdir foo"})
+        assert t_mut.status_code == 200 and t_mut.json()["requires_confirmation"] is True
+
+        t_blk = client.post("/api/pc/terminal", headers=hdrs, json={"command": "diskpart"})
+        assert t_blk.status_code == 200 and t_blk.json()["blocked"] is True
+
+        # MCP JSON-RPC 2.0 initialize + tools/list + tools/call
+        init_r = client.post("/api/pc/mcp", headers=hdrs, json={"jsonrpc": "2.0", "id": 1, "method": "initialize"})
+        assert init_r.status_code == 200 and init_r.json()["result"]["serverInfo"]["name"] == "paradox-pc-gateway"
+
+        list_r = client.post("/api/pc/mcp", headers=hdrs, json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+        tool_names = {t["name"] for t in list_r.json()["result"]["tools"]}
+        assert {"pc_status", "pc_click", "pc_type", "pc_key", "pc_batch", "pc_terminal"} <= tool_names
+
+        call_r = client.post(
+            "/api/pc/mcp",
+            headers=hdrs,
+            json={"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "pc_terminal", "arguments": {"command": "pwd"}}},
+        )
+        assert call_r.status_code == 200 and call_r.json()["result"]["isError"] is False

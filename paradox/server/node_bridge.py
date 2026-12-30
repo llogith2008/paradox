@@ -47,6 +47,10 @@ _ACTION_TO_TOOL: dict[str, str] = {
     "list_windows": "LIST_WINDOWS",
     "focus_window": "SWITCH_WINDOW",
     "list_apps": "DISCOVER_APPS",
+    "batch_actions": "BATCH_INPUT",
+    "terminal_exec": "RUN_TERMINAL",
+    "terminal_list": "TERMINAL_LIST",
+    "terminal_close": "TERMINAL_CLOSE",
 }
 
 HEARTBEAT_MS = 15_000
@@ -1039,6 +1043,134 @@ class NodeBridgeManager:
         if not out["ok"]:
             session.stats["rpc_errors"] += 1
         return out
+
+    def session_has_capability(self, cap: str, device_id: str | None = None) -> bool:
+        """Return True if the active target node advertised the given capability."""
+        target_id = device_id or self.default_target
+        if not target_id or target_id == "cloud":
+            return False
+        sess = self._sessions.get(target_id)
+        if sess is None or not isinstance(sess.metadata, dict):
+            return False
+        caps = sess.metadata.get("capabilities") or []
+        return cap in caps
+
+    async def call_batch(
+        self,
+        steps: list[dict[str, Any]],
+        *,
+        device_id: str | None = None,
+        stop_on_error: bool = True,
+        capture_after: bool = False,
+        timeout_s: float = 20.0,
+    ) -> dict[str, Any]:
+        """Execute a sequence of cursor/keyboard actions in one encrypted RPC (or sequential fallback)."""
+        if not steps:
+            return {"ok": True, "executed": 0, "total": 0, "results": []}
+        norm_steps: list[dict[str, Any]] = []
+        for raw in steps[:32]:
+            act = str(raw.get("action") or "").strip().lower()
+            raw_args = raw.get("args") if isinstance(raw.get("args"), dict) else {}
+            if act in {"sleep_ms", "wait_ms"}:
+                norm_steps.append({"action": "sleep_ms", "args": {"ms": int(raw_args.get("ms", 50))}})
+                continue
+            clean_act, clean_args = _normalize_node_action_args(act, raw_args)
+            mapped_tool = _ACTION_TO_TOOL.get(clean_act, clean_act.upper())
+            verdict = self.safety_probe.evaluate(mapped_tool, clean_args, confirmed=False)
+            if verdict.action == "block":
+                return {
+                    "ok": False,
+                    "blocked": True,
+                    "error": verdict.reason,
+                    "risk_tier": verdict.risk_tier,
+                    "rule": verdict.rule,
+                }
+            norm_steps.append({"action": clean_act, "args": clean_args})
+
+        if self.session_has_capability("batch_actions", device_id=device_id):
+            return await self.call_tool(
+                device_id,
+                "batch_actions",
+                {
+                    "steps": norm_steps,
+                    "stop_on_error": bool(stop_on_error),
+                    "capture_after": bool(capture_after),
+                },
+                timeout_s=timeout_s,
+                confirmed=True,
+            )
+
+        # Sequential fallback for older clients without batch_actions capability.
+        results: list[dict[str, Any]] = []
+        all_ok = True
+        for idx, st in enumerate(norm_steps):
+            act = st["action"]
+            if act == "sleep_ms":
+                await asyncio.sleep(max(0.0, min(5.0, float(st["args"].get("ms", 50)) / 1000.0)))
+                results.append({"index": idx, "action": act, "ok": True})
+                continue
+            r = await self.call_tool(device_id, act, st["args"], timeout_s=timeout_s, confirmed=True)
+            ok = bool(r.get("ok"))
+            results.append({"index": idx, "action": act, "ok": ok, "result": r.get("data"), "error": r.get("error")})
+            if not ok:
+                all_ok = False
+                if stop_on_error:
+                    break
+        return {
+            "ok": all_ok,
+            "device_id": device_id or self.default_target,
+            "data": {"ok": all_ok, "executed": len(results), "total": len(norm_steps), "results": results},
+        }
+
+    async def terminal_exec(
+        self,
+        command: str,
+        *,
+        session_id: str = "default",
+        cwd: str = "",
+        shell: str = "",
+        timeout_ms: int = 15_000,
+        device_id: str | None = None,
+        confirmed: bool = True,
+    ) -> dict[str, Any]:
+        """Run a command inside the paired laptop's persistent terminal (or fallback run_command)."""
+        timeout_s = max(2.0, min(float(timeout_ms) / 1000.0 + 5.0, 185.0))
+        if self.session_has_capability("persistent_terminal", device_id=device_id):
+            args: dict[str, Any] = {
+                "cmd": command,
+                "session_id": (session_id or "default").strip() or "default",
+                "timeout_ms": int(timeout_ms),
+            }
+            if cwd.strip():
+                args["cwd"] = cwd.strip()
+            if shell.strip():
+                args["shell"] = shell.strip()
+            res = await self.call_tool(
+                device_id,
+                "terminal_exec",
+                args,
+                timeout_s=timeout_s,
+                confirmed=confirmed,
+            )
+            return _check_command_ok(res)
+
+        # Fallback for older paired nodes without persistent_terminal.
+        effective_cmd = command
+        if cwd.strip():
+            os_name = self.active_device_os(device_id)
+            if os_name == "windows":
+                effective_cmd = f"Set-Location -LiteralPath {_ps_single_quote(cwd.strip())}; {command}"
+            else:
+                escaped = cwd.strip().replace("'", "'\\''")
+                effective_cmd = f"cd -- '{escaped}' && {command}"
+        res = await self.call_tool(
+            device_id,
+            "run_command",
+            {"command": effective_cmd, "timeout_ms": int(timeout_ms)},
+            timeout_s=timeout_s,
+            confirmed=confirmed,
+        )
+        return _check_command_ok(res)
 
     async def barge_in(self, device_id: str | None = None, reason: str = "user_interrupt") -> dict[str, Any]:
         """Cancel all matching pending RPC futures immediately and send encrypted barge_in frames."""

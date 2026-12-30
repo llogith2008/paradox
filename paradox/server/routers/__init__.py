@@ -6,6 +6,7 @@ from paradox.server.routers.evals import build_evals_router
 from paradox.server.routers.flashcua import build_flashcua_router
 from paradox.server.routers.node import build_node_router
 from paradox.server.routers.orchestrator import build_orchestrator_router
+from paradox.server.routers.pc_gateway import build_pc_gateway_router
 from paradox.server.routers.vision_stream import build_vision_stream_router
 
 __all__ = [
@@ -15,5 +16,6 @@ __all__ = [
     "build_flashcua_router",
     "build_node_router",
     "build_orchestrator_router",
+    "build_pc_gateway_router",
     "build_vision_stream_router",
 ]

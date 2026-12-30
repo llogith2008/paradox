@@ -31,13 +31,13 @@ use windows_sys::Win32::System::Threading::{
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, VkKeyScanW, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
-    KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
-    MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
-    MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
-    MOUSEEVENTF_WHEEL, MOUSEINPUT, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END,
-    VK_ESCAPE, VK_F1, VK_F10, VK_F11, VK_F12, VK_F2, VK_F3, VK_F4, VK_F5, VK_F6, VK_F7, VK_F8,
-    VK_F9, VK_HOME, VK_INSERT, VK_LEFT, VK_LWIN, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT,
-    VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE,
+    MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
+    MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
+    MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, VIRTUAL_KEY, VK_BACK, VK_CONTROL,
+    VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F10, VK_F11, VK_F12, VK_F2, VK_F3, VK_F4,
+    VK_F5, VK_F6, VK_F7, VK_F8, VK_F9, VK_HOME, VK_INSERT, VK_LEFT, VK_LWIN, VK_MENU, VK_NEXT,
+    VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -50,6 +50,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use crate::command::{run_shell_command, safe_list_dir, safe_read_file, safe_write_file};
 use crate::delta::encode_jpeg_rgb;
+use crate::terminal::{TerminalExecOutput, TerminalManager};
 use crate::{
     filter_and_sort_apps, interpolate_segment, match_text_score, AppEntry, CapturedFrame,
     CommandOutput, DirEntryInfo, MouseButton, PlatformBackend, PlatformError, PlatformInfo,
@@ -63,6 +64,10 @@ const START_MENU_MAX_ENTRIES: usize = 2_000;
 const APP_CACHE_TTL: Duration = Duration::from_secs(60);
 const CLICK_HOVER_SETTLE: Duration = Duration::from_millis(25);
 const CLICK_DOWN_SETTLE: Duration = Duration::from_millis(25);
+const FAST_CLICK_HOVER_SETTLE: Duration = Duration::from_millis(5);
+const FAST_CLICK_DOWN_SETTLE: Duration = Duration::from_millis(8);
+const MODIFIER_SETTLE: Duration = Duration::from_millis(5);
+const TYPE_CHUNK_EVENTS: usize = 128;
 const DOUBLE_CLICK_GAP: Duration = Duration::from_millis(40);
 const DRAG_PRE_SETTLE: Duration = Duration::from_millis(25);
 const DRAG_STEP_DELAY: Duration = Duration::from_millis(12);
@@ -732,17 +737,38 @@ impl PlatformBackend for WindowsPlatform {
         button: MouseButton,
         double: bool,
     ) -> Result<(), PlatformError> {
+        self.click_fast(x, y, button, double, false)
+    }
+
+    fn click_fast(
+        &self,
+        x: i32,
+        y: i32,
+        button: MouseButton,
+        double: bool,
+        fast: bool,
+    ) -> Result<(), PlatformError> {
         let (down, up) = mouse_button_flags(button);
+        let hover_settle = if fast {
+            FAST_CLICK_HOVER_SETTLE
+        } else {
+            CLICK_HOVER_SETTLE
+        };
+        let down_settle = if fast {
+            FAST_CLICK_DOWN_SETTLE
+        } else {
+            CLICK_DOWN_SETTLE
+        };
         // Move and settle first so WinUI3/UWP, Electron, and browser hit-testing registers hover.
         move_mouse_abs(x, y)?;
-        thread::sleep(CLICK_HOVER_SETTLE);
+        thread::sleep(hover_settle);
         let guard = MouseButtonGuard::press(down, up)?;
-        thread::sleep(CLICK_DOWN_SETTLE);
+        thread::sleep(down_settle);
         guard.release()?;
         if double {
             thread::sleep(DOUBLE_CLICK_GAP);
             let guard2 = MouseButtonGuard::press(down, up)?;
-            thread::sleep(CLICK_DOWN_SETTLE);
+            thread::sleep(down_settle);
             guard2.release()?;
         }
         Ok(())
@@ -768,12 +794,37 @@ impl PlatformBackend for WindowsPlatform {
         if text.is_empty() {
             return Ok(());
         }
-        let mut events = Vec::with_capacity(text.len() * 2);
-        for unit in text.encode_utf16() {
-            events.push(key_input(0, unit, KEYEVENTF_UNICODE));
-            events.push(key_input(0, unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP));
+        let mut events = Vec::with_capacity(TYPE_CHUNK_EVENTS);
+        let mut chars = text.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '\r' {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                events.push(key_input(VK_RETURN, 0, 0));
+                events.push(key_input(VK_RETURN, 0, KEYEVENTF_KEYUP));
+            } else if ch == '\n' {
+                events.push(key_input(VK_RETURN, 0, 0));
+                events.push(key_input(VK_RETURN, 0, KEYEVENTF_KEYUP));
+            } else if ch == '\t' {
+                events.push(key_input(VK_TAB, 0, 0));
+                events.push(key_input(VK_TAB, 0, KEYEVENTF_KEYUP));
+            } else {
+                let mut buf = [0u16; 2];
+                for &unit in ch.encode_utf16(&mut buf) {
+                    events.push(key_input(0, unit, KEYEVENTF_UNICODE));
+                    events.push(key_input(0, unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP));
+                }
+            }
+            if events.len() >= TYPE_CHUNK_EVENTS {
+                send_inputs(&events)?;
+                events.clear();
+            }
         }
-        send_inputs(&events)
+        if !events.is_empty() {
+            send_inputs(&events)?;
+        }
+        Ok(())
     }
 
     fn press_key(&self, chord: &str) -> Result<(), PlatformError> {
@@ -796,14 +847,54 @@ impl PlatformBackend for WindowsPlatform {
             vks.push(vk);
         }
 
-        let mut events = Vec::with_capacity(vks.len() * 2);
-        for &vk in &vks {
-            events.push(key_input(vk, 0, 0));
+        let ext_flag = |vk: VIRTUAL_KEY| -> u32 {
+            if matches!(
+                vk,
+                VK_LEFT
+                    | VK_RIGHT
+                    | VK_UP
+                    | VK_DOWN
+                    | VK_HOME
+                    | VK_END
+                    | VK_PRIOR
+                    | VK_NEXT
+                    | VK_INSERT
+                    | VK_DELETE
+                    | VK_LWIN
+            ) {
+                KEYEVENTF_EXTENDEDKEY
+            } else {
+                0
+            }
+        };
+
+        if vks.len() > 1 {
+            // Press modifiers first with a short settle so OS/terminal chords (Win+R, Alt+Tab, Ctrl+C) register reliably.
+            let mod_downs: Vec<INPUT> = vks[..vks.len() - 1]
+                .iter()
+                .map(|&vk| key_input(vk, 0, ext_flag(vk)))
+                .collect();
+            send_inputs(&mod_downs)?;
+            thread::sleep(MODIFIER_SETTLE);
+            let last_vk = vks[vks.len() - 1];
+            send_inputs(&[
+                key_input(last_vk, 0, ext_flag(last_vk)),
+                key_input(last_vk, 0, ext_flag(last_vk) | KEYEVENTF_KEYUP),
+            ])?;
+            thread::sleep(MODIFIER_SETTLE);
+            let mod_ups: Vec<INPUT> = vks[..vks.len() - 1]
+                .iter()
+                .rev()
+                .map(|&vk| key_input(vk, 0, ext_flag(vk) | KEYEVENTF_KEYUP))
+                .collect();
+            send_inputs(&mod_ups)
+        } else {
+            let vk = vks[0];
+            send_inputs(&[
+                key_input(vk, 0, ext_flag(vk)),
+                key_input(vk, 0, ext_flag(vk) | KEYEVENTF_KEYUP),
+            ])
         }
-        for &vk in vks.iter().rev() {
-            events.push(key_input(vk, 0, KEYEVENTF_KEYUP));
-        }
-        send_inputs(&events)
     }
 
     fn open_app(&self, target: &str) -> Result<String, PlatformError> {
@@ -834,6 +925,24 @@ impl PlatformBackend for WindowsPlatform {
 
     fn run_command(&self, cmd: &str, timeout_ms: u64) -> Result<CommandOutput, PlatformError> {
         run_shell_command(cmd, timeout_ms)
+    }
+
+    fn terminal_exec(
+        &self,
+        session_id: Option<&str>,
+        cmd: &str,
+        cwd: Option<&str>,
+        shell: Option<&str>,
+        timeout_ms: u64,
+    ) -> Result<TerminalExecOutput, PlatformError> {
+        TerminalManager::global().exec(
+            session_id,
+            cmd,
+            cwd,
+            shell,
+            timeout_ms,
+            self.allowed_roots.as_deref(),
+        )
     }
 
     fn read_file(&self, path: &str, max_bytes: usize) -> Result<String, PlatformError> {

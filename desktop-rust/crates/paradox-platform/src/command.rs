@@ -12,6 +12,7 @@ use crate::{CommandOutput, DirEntryInfo, PlatformError};
 
 pub const DEFAULT_CMD_TIMEOUT_MS: u64 = 15_000;
 pub const MAX_CMD_TIMEOUT_MS: u64 = 60_000;
+pub const MAX_TERMINAL_TIMEOUT_MS: u64 = 180_000;
 const MAX_CMD_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
 const DEFAULT_READ_MAX_BYTES: usize = 262_144;
 const MAX_READ_BYTES: usize = 10 * 1024 * 1024;
@@ -127,7 +128,7 @@ fn read_bounded<R: Read>(reader: Option<R>, limit: usize) -> String {
     String::from_utf8_lossy(&buf).into_owned()
 }
 
-fn kill_process_tree(pid: u32) {
+pub(crate) fn kill_process_tree(pid: u32) {
     #[cfg(unix)]
     {
         let _ = Command::new("kill")

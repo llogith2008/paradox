@@ -67,6 +67,7 @@ from paradox.server.routers import (
     build_flashcua_router,
     build_node_router,
     build_orchestrator_router,
+    build_pc_gateway_router,
     build_vision_stream_router,
 )
 from paradox.tools.safety_probe import SafetyProbe
@@ -663,6 +664,8 @@ def create_app(
             or path.startswith("/api/devices/")
             or path == "/api/nodes"
             or path.startswith("/api/nodes/")
+            or path == "/api/pc"
+            or path.startswith("/api/pc/")
         )
 
     def _is_loopback_client(client_host: str | None) -> bool:
@@ -726,6 +729,13 @@ def create_app(
 
     app.include_router(
         build_node_router(
+            auth_store,
+            node_bridge=node_bridge,
+            is_authorized_fn=_is_authorized_request,
+        )
+    )
+    app.include_router(
+        build_pc_gateway_router(
             auth_store,
             node_bridge=node_bridge,
             is_authorized_fn=_is_authorized_request,

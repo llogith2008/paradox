@@ -52,6 +52,7 @@ def register_dev_tools(
     *,
     plugins_dir: Path = PLUGINS_DIR,
     router: Any = None,
+    node_bridge: Any | None = None,
 ) -> None:
     """Register developer, multi-file project, and GitHub plugin tools."""
 
@@ -182,12 +183,55 @@ def register_dev_tools(
         )
 
     async def code_exec(code: str, language: str = "python", project_dir: str = "", _confirmed: bool = False) -> ToolResult:
+        if not code.strip():
+            return ToolResult(ok=False, tool="CODE_EXEC", summary="Code snippet cannot be empty.", error="Empty code.")
+        use_laptop = bool(
+            node_bridge is not None
+            and (node_bridge.should_use_laptop() if hasattr(node_bridge, "should_use_laptop") else node_bridge.is_remote_target_active())
+        )
+        if use_laptop:
+            if not node_bridge.is_remote_target_active():
+                msg = node_bridge.laptop_unavailable_error() if hasattr(node_bridge, "laptop_unavailable_error") else "Paired laptop is not connected."
+                return ToolResult(ok=False, tool="CODE_EXEC", summary=msg, error=msg)
+            if not _confirmed:
+                return ToolResult(
+                    ok=False,
+                    tool="CODE_EXEC",
+                    summary=f"Confirmation required before executing {language} snippet on paired laptop.",
+                    requires_confirmation=True,
+                    confirmation_prompt=f"Execute {language} code on paired laptop?",
+                    data={"language": language, "preview": code[:160]},
+                )
+            lang_l = language.strip().lower()
+            if lang_l in {"bash", "sh", "powershell", "ps", "shell", "cmd"}:
+                cmd_str = code
+                shell_hint = "powershell" if lang_l in {"powershell", "ps"} else ("bash" if lang_l in {"bash", "sh"} else "")
+            else:
+                escaped_py = code.replace('"', '\\"')
+                cmd_str = f'python -c "{escaped_py}"'
+                shell_hint = ""
+            res = await node_bridge.terminal_exec(
+                cmd_str,
+                session_id="code_exec",
+                cwd=project_dir.strip(),
+                shell=shell_hint,
+                timeout_ms=30_000,
+                confirmed=True,
+            )
+            data = res.get("data") if isinstance(res.get("data"), dict) else {}
+            out = ((str(data.get("stdout") or "")) + ("\n" + str(data.get("stderr") or "") if data.get("stderr") else "")).strip()[:2000]
+            ok = bool(res.get("ok"))
+            return ToolResult(
+                ok=ok,
+                tool="CODE_EXEC",
+                summary=f"Paired laptop {language} exited ({data.get('exit_code', 0 if ok else 1)}):\n{out}" if out else f"Paired laptop {language} exited ({data.get('exit_code', 0 if ok else 1)}).",
+                error=None if ok else (str(res.get("error") or out or "Execution failed.")),
+                data={"device_id": res.get("device_id", ""), "returncode": data.get("exit_code"), "output": out, "remote": True},
+            )
         try:
             proj = _resolve_project_dir(project_dir)
         except ValueError as exc:
             return ToolResult(ok=False, tool="CODE_EXEC", summary=str(exc), error=str(exc))
-        if not code.strip():
-            return ToolResult(ok=False, tool="CODE_EXEC", summary="Code snippet cannot be empty.", error="Empty code.")
         if not _confirmed:
             return ToolResult(
                 ok=False,

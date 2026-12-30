@@ -34,6 +34,20 @@ _BLOCK_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         re.compile(r"\b(?:mkfs(?:\.[a-z0-9]+)?\b|dd\b[^\n;&|]*\bof=/dev/)", re.IGNORECASE),
     ),
     ("system_dir_write", re.compile(r"(?:>\s*|tee\s+)/(?:etc|usr|boot|sbin|bin|lib)/", re.IGNORECASE)),
+    (
+        "windows_disk_or_boot_wipe",
+        re.compile(
+            r"\b(?:diskpart\b|bcdedit\b|cipher\s+/w|format\s+[a-z]:|reg\s+delete\s+hklm\\)",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "windows_root_rm",
+        re.compile(
+            r"\b(?:remove-item|ri|rm|del|rd|rmdir)\b[^\n;&|]*(?:-recurse|-r|/s)[^\n;&|]*['\"]?[a-z]:\\(?:\*|\s|$|;|&&|\|\||['\"])",
+            re.IGNORECASE,
+        ),
+    ),
 )
 
 # Require explicit user confirmation on high-impact operations
@@ -50,6 +64,9 @@ _INSPECTED_TOOLS = frozenset(
     {
         "CODE_EXEC",
         "RUN_COMMAND",
+        "RUN_TERMINAL",
+        "NODE_RUN_COMMAND",
+        "TERMINAL_EXEC",
         "CLI_APP_RUN",
         "DEV_SERVER",
         "TYPE_TEXT",
@@ -57,6 +74,39 @@ _INSPECTED_TOOLS = frozenset(
         "SCREEN_TYPE_ANSWER",
     }
 )
+
+_SHELL_CHAIN_OR_REDIR_RE = re.compile(r"[;&|`<>]|\$\(|\r|\n")
+_READ_ONLY_CMD_RE = re.compile(
+    r"^\s*(?:"
+    r"pwd|ls|dir|whoami|hostname|uname|date|uptime|id|ver|echo|printf|"
+    r"cat|head|tail|wc|type|more|tree|stat|file|which|where|where\.exe|"
+    r"ps|df|du|free|env|printenv|ipconfig|ifconfig|ss|netstat|tasklist|"
+    r"rg|grep|findstr|"
+    r"get-location|get-childitem|get-content|get-process|get-date|get-item|write-output|"
+    r"git\s+(?:status|log|diff|branch|show|rev-parse|remote|tag)\b|"
+    r"(?:python|python3|py|node|npm|pnpm|yarn|cargo|rustc|go|java|git|docker|uv)\s+(?:--version|-v|-V|version)\b|"
+    r"docker\s+(?:ps|images|version|info)\b|"
+    r"pytest\b|python3?\s+-m\s+pytest\b"
+    r")(?:\s|$)",
+    re.IGNORECASE,
+)
+
+
+def classify_terminal_command(command: str) -> str:
+    """Classify a terminal command into 'blocked', 'read_only', or 'mutating'."""
+    raw = (command or "").strip()
+    if not raw:
+        return "blocked"
+    probe = DEFAULT_SAFETY_PROBE.evaluate("RUN_TERMINAL", {"command": raw}, confirmed=False)
+    if probe.action == "block":
+        return "blocked"
+    if probe.action == "confirm":
+        return "mutating"
+    if _SHELL_CHAIN_OR_REDIR_RE.search(raw):
+        return "mutating"
+    if _READ_ONLY_CMD_RE.match(raw):
+        return "read_only"
+    return "mutating"
 
 
 @dataclass(frozen=True)

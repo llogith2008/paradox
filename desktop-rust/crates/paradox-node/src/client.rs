@@ -337,7 +337,16 @@ impl NodeClient {
         // Step 2: Send encrypted NodeRegister (MSG_JSON).
         let plat_info = platform.info();
         let mut capabilities = plat_info.capabilities;
-        for cap in ["drag", "draw", "windows", "apps", "voice_audio", "local_overlay"] {
+        for cap in [
+            "drag",
+            "draw",
+            "windows",
+            "apps",
+            "voice_audio",
+            "local_overlay",
+            "batch_actions",
+            "persistent_terminal",
+        ] {
             if !capabilities.iter().any(|c| c == cap) {
                 capabilities.push(cap.to_string());
             }

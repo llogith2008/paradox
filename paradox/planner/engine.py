@@ -47,6 +47,7 @@ class PlannedStep:
 _STEP_REF_RE = re.compile(r"\$([a-zA-Z_][a-zA-Z0-9_]*)(?:\.([a-zA-Z0-9_\[\].-]+))?")
 _SERIAL_TOOLS = {
     "CLICK_SCREEN",
+    "BATCH_INPUT",
     "DRAG_MOUSE",
     "DRAW_PATH",
     "TYPE_TEXT",
@@ -59,6 +60,42 @@ _SERIAL_TOOLS = {
     "APP_CLICK_ELEMENT",
     "APP_TYPE_INTO",
 }
+
+
+def _step_to_batch_action(step: PlannedStep, resolved_args: dict[str, Any]) -> dict[str, Any] | None:
+    """Convert a pure coordinate/keyboard step into a batch_actions entry when eligible."""
+    t = (step.tool or "").upper()
+    if t == "MOVE_MOUSE" and "x" in resolved_args and "y" in resolved_args:
+        return {"action": "move_mouse", "args": {"x": int(resolved_args["x"]), "y": int(resolved_args["y"])}}
+    if t == "CLICK_SCREEN" and not str(resolved_args.get("target") or "").strip() and "x" in resolved_args and "y" in resolved_args:
+        btn = str(resolved_args.get("button") or "left").strip().lower()
+        return {
+            "action": "click",
+            "args": {
+                "x": int(resolved_args["x"]),
+                "y": int(resolved_args["y"]),
+                "button": "left" if btn == "double" else btn,
+                "double": btn == "double",
+                "fast": True,
+            },
+        }
+    if t == "TYPE_TEXT" and isinstance(resolved_args.get("text"), str):
+        txt = resolved_args["text"]
+        return {"action": "type_text", "args": {"text": txt, "paste_fast": len(txt) >= 128 and "\n" in txt}}
+    if t == "PRESS_KEY" and (resolved_args.get("keys") or resolved_args.get("chord")):
+        k = str(resolved_args.get("keys") or resolved_args.get("chord"))
+        return {"action": "press_key", "args": {"keys": k, "repeat": int(resolved_args.get("repeat", 1))}}
+    if t == "SCROLL":
+        return {
+            "action": "scroll",
+            "args": {
+                "direction": str(resolved_args.get("direction") or "down"),
+                "amount": int(resolved_args.get("steps", resolved_args.get("amount", 3))),
+            },
+        }
+    if t == "WAIT_SETTLE":
+        return {"action": "sleep_ms", "args": {"ms": max(0, min(5000, int(resolved_args.get("ms", 100))))}}
+    return None
 
 
 def _extract_step_ref(step: PlannedStep, path: str | None) -> Any:
@@ -348,7 +385,8 @@ def planner_instructions() -> str:
         "- Split compound desktop requests into clean atomic steps — NEVER pass a full sentence as app_name! For example:\n"
         "  * 'open chrome and search youtube' -> OPEN_APP(app_name='chrome'), WAIT_SETTLE(ms=800), OPEN_URL(url='https://www.youtube.com') (or YOUTUBE_SEARCH).\n"
         "  * 'open whatsapp and send hi logith' -> OPEN_APP(app_name='whatsapp'), WAIT_SETTLE(ms=1200), VISION_ANALYSIS, then CLICK_SCREEN/TYPE_TEXT + PRESS_KEY('enter').\n"
-        "- Use MOVE_MOUSE(x, y) to move the cursor directly, CLICK_SCREEN(target=..., or x/y, button='left'|'right'|'double'), SCROLL(direction, steps), TYPE_TEXT(text), and PRESS_KEY(keys).\n"
+        "- Use MOVE_MOUSE(x, y) to move the cursor directly, CLICK_SCREEN(target=..., or x/y, button='left'|'right'|'double', fast=true), BATCH_INPUT(steps=[...]) for multi-step cursor/keyboard sequences in one round-trip, SCROLL(direction, steps), TYPE_TEXT(text), and PRESS_KEY(keys).\n"
+        "- Use RUN_TERMINAL(command=..., session_id='default', cwd=...) to run shell/PowerShell/bash commands directly on the paired target PC (persistent working directory; read-only commands execute immediately, mutating commands ask confirmation, catastrophic commands are blocked).\n"
         "- Use DRAG_MOUSE / DRAW_PATH for drawing, painting, sliders, or canvas shapes (NEVER use TYPE_TEXT to pretend to draw, and NEVER call BLENDER_LIVE/BLENDER_CREATE for 2D Paint drawings — only for explicit Blender/3D requests!). For Paint/canvas tasks, FIRST call VISION_ANALYSIS and read the exact `canvas_bounds` ([x_min, y_min, x_max, y_max]) returned in its output — keep ALL draw/click coordinates strictly inside those measured canvas bounds with at least 20px margin from every edge (never guess coordinates!).\n"
         "- For SWITCH_WINDOW, always pass `title_query` (e.g. `{\"title_query\": \"Paint\"}`).\n"
         "- When opening a URL in the user's active browser on a paired laptop, use OPEN_APP(app_name='chrome', target='https://...') OR focus browser (SWITCH_WINDOW), press ctrl+l, then TYPE_TEXT + PRESS_KEY('enter') — do NOT use BROWSER_INTERACT (cloud VM Playwright) unless the user asks to scrape/research data.\n"
@@ -521,6 +559,52 @@ class TaskPlanner:
                     batch.append(st)
 
             completed_by_id = {s.id: s for s in task.steps if s.status in {"done", "recovered"} and s.id}
+
+            # Auto-coalesce consecutive pure cursor/keyboard steps into one BATCH_INPUT RPC when available.
+            if (
+                len(batch) == 1
+                and self.registry.get("BATCH_INPUT") is not None
+                and _step_to_batch_action(batch[0], resolve_step_args(batch[0].args, completed_by_id)) is not None
+            ):
+                coalesced_steps: list[PlannedStep] = [batch[0]]
+                coalesced_actions: list[dict[str, Any]] = [
+                    _step_to_batch_action(batch[0], resolve_step_args(batch[0].args, completed_by_id))  # type: ignore[list-item]
+                ]
+                start_idx = batch[0].index
+                for nxt in task.steps[start_idx + 1 :]:
+                    if nxt.status != "pending":
+                        break
+                    if any(dep not in done_ids for dep in nxt.depends_on):
+                        break
+                    act_item = _step_to_batch_action(nxt, resolve_step_args(nxt.args, completed_by_id))
+                    if act_item is None:
+                        break
+                    coalesced_steps.append(nxt)
+                    coalesced_actions.append(act_item)
+                    if len(coalesced_steps) >= 16:
+                        break
+                if len(coalesced_steps) >= 2:
+                    for st in coalesced_steps:
+                        st.status = "running"
+                    task.current_index = coalesced_steps[0].index
+                    await self._emit(on_event, "task_update", task.to_dict())
+                    b_res = await self.registry.execute(
+                        "BATCH_INPUT",
+                        {"steps": coalesced_actions, "stop_on_error": True, "capture_after": False},
+                        confirmed=True,
+                    )
+                    if b_res.ok:
+                        for st in coalesced_steps:
+                            st.status = "done"
+                            st.summary = b_res.summary
+                            st.data = b_res.data
+                        task.current_index = coalesced_steps[-1].index + 1
+                        await self._emit(on_event, "task_update", task.to_dict())
+                        continue
+                    # Fall back to normal per-step execution if BATCH_INPUT is unavailable (e.g., local cloud mode).
+                    for st in coalesced_steps:
+                        st.status = "pending"
+
             for st in batch:
                 st.status = "running"
             task.current_index = batch[0].index

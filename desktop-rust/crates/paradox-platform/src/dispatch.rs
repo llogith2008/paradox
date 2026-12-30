@@ -4,11 +4,14 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use serde_json::{json, Value};
 
-use crate::command::{DEFAULT_CMD_TIMEOUT_MS, MAX_CMD_TIMEOUT_MS};
+use crate::command::{DEFAULT_CMD_TIMEOUT_MS, MAX_CMD_TIMEOUT_MS, MAX_TERMINAL_TIMEOUT_MS};
 use crate::{MouseButton, PlatformBackend, PlatformError, ScrollDir};
 
 const MAX_COORD: i64 = 32_767;
 const MAX_STEPS: i64 = 200;
+const MAX_BATCH_STEPS: usize = 32;
+const MAX_SLEEP_MS: u64 = 5_000;
+const MAX_REPEAT: u32 = 25;
 const MIN_PATH_POINTS: usize = 2;
 const MAX_PATH_POINTS: usize = 500;
 const DEFAULT_DRAG_STEPS: u32 = 20;
@@ -55,19 +58,21 @@ pub fn dispatch_action(
                 "jpeg_b64": jpeg_b64,
             }))
         }
-        "click_screen" => {
+        "click_screen" | "click" => {
             let obj = require_obj(args)?;
             let x = require_coord(obj, "x")?;
             let y = require_coord(obj, "y")?;
             let button = parse_button(obj.get("button"))?;
             let double = optional_bool(obj, "double", false)?;
-            backend.click(x, y, button, double)?;
+            let fast = optional_bool(obj, "fast", false)?;
+            backend.click_fast(x, y, button, double, fast)?;
             Ok(json!({
                 "ok": true,
                 "x": x,
                 "y": y,
                 "button": button,
                 "double": double,
+                "fast": fast,
             }))
         }
         "move_mouse" => {
@@ -115,10 +120,12 @@ pub fn dispatch_action(
             if text.contains('\0') {
                 return Err(PlatformError::InvalidArg("text contains null byte".into()));
             }
-            backend.type_text(text)?;
+            let paste_fast = optional_bool(obj, "paste_fast", false)?;
+            backend.type_text_opts(text, paste_fast)?;
             Ok(json!({
                 "ok": true,
                 "chars": text.chars().count(),
+                "paste_fast": paste_fast,
             }))
         }
         "press_key" => {
@@ -126,13 +133,31 @@ pub fn dispatch_action(
             let chord = obj
                 .get("chord")
                 .or_else(|| obj.get("key"))
+                .or_else(|| obj.get("keys"))
                 .and_then(Value::as_str)
                 .ok_or_else(|| PlatformError::InvalidArg("missing 'chord' string".into()))?;
             validate_bounded_nonempty(chord, "chord", MAX_KEY_BYTES)?;
-            backend.press_key(chord)?;
+            let repeat = match obj.get("repeat") {
+                None | Some(Value::Null) => 1u32,
+                Some(v) => {
+                    let n = v.as_i64().ok_or_else(|| {
+                        PlatformError::InvalidArg("'repeat' must be an integer".into())
+                    })?;
+                    if n <= 0 || n > MAX_REPEAT as i64 {
+                        return Err(PlatformError::InvalidArg(format!(
+                            "'repeat' must be in 1..={MAX_REPEAT}, got {n}"
+                        )));
+                    }
+                    n as u32
+                }
+            };
+            for _ in 0..repeat {
+                backend.press_key(chord)?;
+            }
             Ok(json!({
                 "ok": true,
                 "chord": chord,
+                "repeat": repeat,
             }))
         }
         "open_app" => {
@@ -316,6 +341,140 @@ pub fn dispatch_action(
             };
             let apps = backend.list_apps(query)?;
             Ok(json!({ "apps": apps }))
+        }
+        "batch_actions" => {
+            let obj = require_obj(args)?;
+            let steps = obj
+                .get("steps")
+                .and_then(Value::as_array)
+                .ok_or_else(|| PlatformError::InvalidArg("missing 'steps' array".into()))?;
+            if steps.is_empty() || steps.len() > MAX_BATCH_STEPS {
+                return Err(PlatformError::InvalidArg(format!(
+                    "'steps' must contain 1..={MAX_BATCH_STEPS} entries, got {}",
+                    steps.len()
+                )));
+            }
+            let stop_on_error = optional_bool(obj, "stop_on_error", true)?;
+            let capture_after = optional_bool(obj, "capture_after", false)?;
+            let started = std::time::Instant::now();
+            let mut results = Vec::with_capacity(steps.len());
+            let mut all_ok = true;
+
+            for (idx, step_val) in steps.iter().enumerate() {
+                let step_obj = step_val.as_object().ok_or_else(|| {
+                    PlatformError::InvalidArg(format!("batch step {idx} must be a JSON object"))
+                })?;
+                let sub_action = step_obj
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        PlatformError::InvalidArg(format!("batch step {idx} missing 'action'"))
+                    })?;
+                let sub_args = step_obj.get("args").cloned().unwrap_or(Value::Null);
+                let step_res = match sub_action {
+                    "sleep_ms" | "wait_ms" => {
+                        let ms = sub_args
+                            .get("ms")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(50)
+                            .min(MAX_SLEEP_MS);
+                        std::thread::sleep(std::time::Duration::from_millis(ms));
+                        Ok(json!({ "ok": true, "ms": ms }))
+                    }
+                    "move_mouse" | "click_screen" | "click" | "drag_mouse" | "draw_path"
+                    | "scroll" | "type_text" | "press_key" | "focus_window" | "clipboard_set" => {
+                        dispatch_action(backend, sub_action, &sub_args)
+                    }
+                    other => Err(PlatformError::InvalidArg(format!(
+                        "action '{other}' is not allowed inside batch_actions"
+                    ))),
+                };
+                match step_res {
+                    Ok(val) => {
+                        results.push(json!({
+                            "index": idx,
+                            "action": sub_action,
+                            "ok": true,
+                            "result": val,
+                        }));
+                    }
+                    Err(err) => {
+                        all_ok = false;
+                        results.push(json!({
+                            "index": idx,
+                            "action": sub_action,
+                            "ok": false,
+                            "error": err.to_string(),
+                        }));
+                        if stop_on_error {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            let mut out = json!({
+                "ok": all_ok,
+                "executed": results.len(),
+                "total": steps.len(),
+                "elapsed_ms": started.elapsed().as_millis() as u64,
+                "results": results,
+            });
+            if capture_after {
+                if let Ok(frame) = backend.capture_screen() {
+                    out["screenshot"] = json!({
+                        "width": frame.width,
+                        "height": frame.height,
+                        "source": frame.source,
+                        "jpeg_len": frame.jpeg_bytes.len(),
+                        "jpeg_b64": BASE64.encode(&frame.jpeg_bytes),
+                    });
+                }
+            }
+            Ok(out)
+        }
+        "terminal_exec" => {
+            let obj = require_obj(args)?;
+            let cmd = obj
+                .get("cmd")
+                .or_else(|| obj.get("command"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| PlatformError::InvalidArg("missing 'cmd' string".into()))?;
+            validate_bounded_nonempty(cmd, "cmd", MAX_TEXT_BYTES)?;
+            let session_id = obj.get("session_id").and_then(Value::as_str);
+            let cwd = obj.get("cwd").and_then(Value::as_str);
+            let shell = obj.get("shell").and_then(Value::as_str);
+            let timeout_ms = match obj.get("timeout_ms") {
+                None | Some(Value::Null) => DEFAULT_CMD_TIMEOUT_MS,
+                Some(v) => {
+                    let raw = v.as_i64().ok_or_else(|| {
+                        PlatformError::InvalidArg("'timeout_ms' must be an integer".into())
+                    })?;
+                    if raw < 0 {
+                        return Err(PlatformError::InvalidArg(
+                            "'timeout_ms' must not be negative".into(),
+                        ));
+                    }
+                    if raw == 0 {
+                        DEFAULT_CMD_TIMEOUT_MS
+                    } else {
+                        (raw as u64).min(MAX_TERMINAL_TIMEOUT_MS)
+                    }
+                }
+            };
+            let output = backend.terminal_exec(session_id, cmd, cwd, shell, timeout_ms)?;
+            Ok(serde_json::to_value(output)?)
+        }
+        "terminal_list" => {
+            ensure_obj_or_null(args)?;
+            let sessions = backend.terminal_list()?;
+            Ok(json!({ "sessions": sessions }))
+        }
+        "terminal_close" => {
+            ensure_obj_or_null(args)?;
+            let session_id = args.get("session_id").and_then(Value::as_str);
+            let closed = backend.terminal_close(session_id)?;
+            Ok(json!({ "ok": true, "closed": closed }))
         }
         other => Err(PlatformError::UnknownAction(other.to_string())),
     }

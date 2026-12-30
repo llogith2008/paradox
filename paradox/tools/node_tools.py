@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import os
 from typing import Any
 
 from paradox.tools.base import ToolRegistry, ToolResult, ToolSpec
+from paradox.tools.safety_probe import classify_terminal_command
 
 _SENSITIVE_SEGMENTS = frozenset(
     {
@@ -229,6 +231,78 @@ def register_node_tools(registry: ToolRegistry, node_bridge: Any) -> None:
         res = await node_bridge.call_tool(device_id.strip() or None, "list_dir", {"path": path})
         return _result_from_rpc("NODE_FILE_LIST", "list_dir", res)
 
+    async def run_terminal(
+        command: str,
+        session_id: str = "default",
+        cwd: str = "",
+        shell: str = "",
+        timeout_ms: int = 15_000,
+        device_id: str = "",
+        _confirmed: bool = False,
+    ) -> ToolResult:
+        tier = classify_terminal_command(command)
+        if tier == "blocked":
+            probe = node_bridge.safety_probe.evaluate("RUN_TERMINAL", {"command": command}, confirmed=False)
+            reason = probe.reason if probe.action == "block" else "Command blocked by safety policy."
+            return ToolResult(
+                ok=False,
+                tool="RUN_TERMINAL",
+                summary=reason,
+                error=reason,
+                data={"blocked": True, "risk_tier": "critical", "rule": probe.rule},
+            )
+
+        mode = os.environ.get("PARADOX_PC_TERMINAL_MODE", "tiered").strip().lower()
+        needs_confirm = False
+        if not _confirmed:
+            if mode == "confirm_all":
+                needs_confirm = True
+            elif mode == "trusted_session":
+                needs_confirm = False
+            else:  # default: "tiered" (auto-allow safe read-only, confirm mutating)
+                needs_confirm = tier != "read_only"
+
+        if needs_confirm:
+            return ToolResult(
+                ok=False,
+                tool="RUN_TERMINAL",
+                summary="Confirmation required before running mutating terminal command on target PC.",
+                requires_confirmation=True,
+                confirmation_prompt=f"Run terminal command on target PC ({session_id}): {command}?",
+                data={"command": command, "session_id": session_id, "cwd": cwd, "tier": tier, "device_id": device_id.strip() or node_bridge.default_target},
+            )
+
+        res = await node_bridge.terminal_exec(
+            command,
+            session_id=session_id,
+            cwd=cwd,
+            shell=shell,
+            timeout_ms=int(timeout_ms),
+            device_id=device_id.strip() or None,
+            confirmed=True,
+        )
+        data = res.get("data") if isinstance(res.get("data"), dict) else {}
+        if res.get("ok"):
+            stdout = str(data.get("stdout") or "").strip()
+            stderr = str(data.get("stderr") or "").strip()
+            cwd_out = str(data.get("cwd") or cwd or "")
+            preview = (stdout or stderr or "(no output)")[:1600]
+            return ToolResult(
+                ok=True,
+                tool="RUN_TERMINAL",
+                summary=f"[{cwd_out or 'terminal'}] exit={data.get('exit_code', 0)}:\n{preview}",
+                data={"device_id": res.get("device_id", ""), "tier": tier, **data},
+            )
+        return _result_from_rpc("RUN_TERMINAL", "terminal_exec", res)
+
+    async def terminal_list(device_id: str = "") -> ToolResult:
+        res = await node_bridge.call_tool(device_id.strip() or None, "terminal_list", {})
+        return _result_from_rpc("TERMINAL_LIST", "terminal_list", res)
+
+    async def terminal_close(session_id: str = "default", device_id: str = "") -> ToolResult:
+        res = await node_bridge.call_tool(device_id.strip() or None, "terminal_close", {"session_id": session_id})
+        return _result_from_rpc("TERMINAL_CLOSE", "terminal_close", res)
+
     registry.register(
         ToolSpec(
             name="NODE_LIST",
@@ -336,5 +410,40 @@ def register_node_tools(registry: ToolRegistry, node_bridge: Any) -> None:
             description="List directory entries on a paired remote desktop node",
             parameters={"path": "remote directory path (default '.')", "device_id": "optional paired device_id"},
             handler=node_file_list,
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="RUN_TERMINAL",
+            category="node",
+            description="Run a shell command in a persistent working-directory-aware terminal on the paired target PC (tiered safety: read-only auto-runs, mutating confirms, catastrophic blocked)",
+            parameters={
+                "command": "shell command to execute",
+                "session_id": "persistent session name (default 'default')",
+                "cwd": "optional working directory",
+                "shell": "optional shell ('powershell' or 'bash')",
+                "timeout_ms": "timeout in milliseconds (default 15000, max 180000)",
+                "device_id": "optional paired device_id",
+            },
+            required_params=("command",),
+            handler=run_terminal,
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="TERMINAL_LIST",
+            category="node",
+            description="List active persistent terminal sessions on the paired target PC",
+            parameters={"device_id": "optional paired device_id"},
+            handler=terminal_list,
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="TERMINAL_CLOSE",
+            category="node",
+            description="Close a persistent terminal session on the paired target PC",
+            parameters={"session_id": "session name (default 'default')", "device_id": "optional paired device_id"},
+            handler=terminal_close,
         )
     )

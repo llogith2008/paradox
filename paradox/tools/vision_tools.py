@@ -196,6 +196,11 @@ def register_vision_tools(
     async def _hide_companion_during(reason: str = "action"):
         """Keep the desktop companion minimized across before-capture -> action -> settle -> after-capture."""
         sess = node_bridge.get_session() if hasattr(node_bridge, "get_session") else None
+        caps = (sess.metadata.get("capabilities") or []) if (sess is not None and isinstance(sess.metadata, dict)) else []
+        # Skip hide/unhide flicker when the companion window is already excluded from screen capture.
+        if "exclude_from_capture" in caps:
+            yield
+            return
         can_hide = bool(sess is not None and sess.metadata and hasattr(node_bridge, "send_window_visibility"))
         hid = False
         if can_hide:
@@ -287,7 +292,8 @@ def register_vision_tools(
         refined = False
 
         # Pass 2: Clean 2x zoomed crop refined with VLM-native normalized 0..1000 coordinates.
-        if w >= 640 and h >= 480:
+        # Skip Pass 2 when Pass 1 already returned high confidence (>= 0.88) to cut latency in half.
+        if w >= 640 and h >= 480 and confidence < 0.88:
             try:
                 crop_w = min(w, max(440, int(w * 0.24)))
                 crop_h = min(h, max(240, int(h * 0.24)))
@@ -497,6 +503,8 @@ def register_vision_tools(
         x: int | None = None,
         y: int | None = None,
         button: str = "left",
+        fast: bool = False,
+        verify: bool = True,
     ) -> ToolResult:
         # Capture -> Analyze -> Identify -> Validate -> Execute -> Verify
         if _use_laptop():
@@ -536,6 +544,32 @@ def register_vision_tools(
 
         if _use_laptop():
             btn = (button or "left").strip().lower()
+            do_verify = bool(verify) and not (bool(fast) and not target.strip())
+            if not do_verify:
+                click_label = f"clicking {identified.get('element_label', target) or f'({chosen_x}, {chosen_y})'}"
+                await _emit_cursor(int(chosen_x), int(chosen_y), label=click_label, action="click")
+                res = await node_bridge.call_tool(
+                    None,
+                    "click",
+                    {"x": int(chosen_x), "y": int(chosen_y), "button": btn, "double": btn == "double", "fast": True},
+                )
+                if not res.get("ok"):
+                    err = str(res.get("error") or "Remote click failed.")
+                    return ToolResult(ok=False, tool="CLICK_SCREEN", summary=err, error=err, data=res)
+                return ToolResult(
+                    ok=True,
+                    tool="CLICK_SCREEN",
+                    summary=f"Performed fast {btn} click at ({chosen_x}, {chosen_y}) on paired laptop '{res.get('device_id', '')}'.",
+                    data={
+                        "x": chosen_x,
+                        "y": chosen_y,
+                        "button": btn,
+                        "fast": True,
+                        "verified": False,
+                        "device_id": res.get("device_id", ""),
+                        "remote": res,
+                    },
+                )
             async with _hide_companion_during("click_action"):
                 if not before_raw:
                     b_ok, b_bytes, _bw, _bh, _bsrc, _berr = await node_bridge.screenshot_bytes()
@@ -546,7 +580,7 @@ def register_vision_tools(
                 res = await node_bridge.call_tool(
                     None,
                     "click",
-                    {"x": int(chosen_x), "y": int(chosen_y), "button": btn, "double": btn == "double"},
+                    {"x": int(chosen_x), "y": int(chosen_y), "button": btn, "double": btn == "double", "fast": bool(fast)},
                 )
                 if not res.get("ok"):
                     err = str(res.get("error") or "Remote click failed.")
@@ -867,12 +901,13 @@ def register_vision_tools(
             data={"points_count": len(clean_pts), "button": btn, "screen_changed": screen_changed},
         )
 
-    async def type_text(text: str, auto_indent_editor: bool = False) -> ToolResult:
+    async def type_text(text: str, auto_indent_editor: bool = False, paste_fast: bool = False) -> ToolResult:
         if _use_laptop():
             blocked = _require_laptop("TYPE_TEXT")
             if blocked is not None:
                 return blocked
-            res = await node_bridge.call_tool(None, "type_text", {"text": text})
+            use_paste = bool(paste_fast) or (len(text) >= 128 and "\n" in text)
+            res = await node_bridge.call_tool(None, "type_text", {"text": text, "paste_fast": use_paste})
             if not res.get("ok"):
                 err = str(res.get("error") or "Remote type failed.")
                 return ToolResult(ok=False, tool="TYPE_TEXT", summary=err, error=err, data=res)
@@ -880,7 +915,7 @@ def register_vision_tools(
                 ok=True,
                 tool="TYPE_TEXT",
                 summary=f"Typed {len(text)} character(s) on paired laptop '{res.get('device_id', '')}'.",
-                data={"length": len(text), "device_id": res.get("device_id", ""), "remote": res},
+                data={"length": len(text), "paste_fast": use_paste, "device_id": res.get("device_id", ""), "remote": res},
             )
         ok, err = await asyncio.to_thread(input_ctrl.type_code_text, text, auto_indent_editor=bool(auto_indent_editor))
         if not ok:
@@ -1040,25 +1075,57 @@ def register_vision_tools(
             },
         )
 
-    async def press_key(keys: str) -> ToolResult:
+    async def press_key(keys: str, repeat: int = 1) -> ToolResult:
+        rep = max(1, min(25, int(repeat)))
         if _use_laptop():
             blocked = _require_laptop("PRESS_KEY")
             if blocked is not None:
                 return blocked
-            res = await node_bridge.call_tool(None, "press_key", {"keys": keys})
+            payload: dict[str, Any] = {"keys": keys}
+            if rep > 1:
+                payload["repeat"] = rep
+            res = await node_bridge.call_tool(None, "press_key", payload)
             if not res.get("ok"):
                 err = str(res.get("error") or "Remote key press failed.")
                 return ToolResult(ok=False, tool="PRESS_KEY", summary=err, error=err, data=res)
             return ToolResult(
                 ok=True,
                 tool="PRESS_KEY",
-                summary=f"Pressed '{keys}' on paired laptop '{res.get('device_id', '')}'.",
-                data={"keys": keys, "device_id": res.get("device_id", ""), "remote": res},
+                summary=f"Pressed '{keys}'{f' x{rep}' if rep > 1 else ''} on paired laptop '{res.get('device_id', '')}'.",
+                data={"keys": keys, "repeat": rep, "device_id": res.get("device_id", ""), "remote": res},
             )
-        ok, err = await asyncio.to_thread(input_ctrl.press_key, keys)
-        if not ok:
-            return ToolResult(ok=False, tool="PRESS_KEY", summary=f"Key press failed: {err}", error=err)
-        return ToolResult(ok=True, tool="PRESS_KEY", summary=f"Pressed key combination '{keys}'.", data={"keys": keys})
+        for _ in range(rep):
+            ok, err = await asyncio.to_thread(input_ctrl.press_key, keys)
+            if not ok:
+                return ToolResult(ok=False, tool="PRESS_KEY", summary=f"Key press failed: {err}", error=err)
+        return ToolResult(ok=True, tool="PRESS_KEY", summary=f"Pressed key combination '{keys}'{f' x{rep}' if rep > 1 else ''}.", data={"keys": keys, "repeat": rep})
+
+    async def batch_input(
+        steps: list[dict[str, Any]],
+        stop_on_error: bool = True,
+        capture_after: bool = False,
+    ) -> ToolResult:
+        if not isinstance(steps, list) or not steps:
+            return ToolResult(ok=False, tool="BATCH_INPUT", summary="BATCH_INPUT requires a non-empty 'steps' list.", error="Empty steps.")
+        if not _use_laptop():
+            return ToolResult(ok=False, tool="BATCH_INPUT", summary="BATCH_INPUT requires a connected paired laptop.", error="No paired laptop connected.")
+        blocked = _require_laptop("BATCH_INPUT")
+        if blocked is not None:
+            return blocked
+        res = await node_bridge.call_batch(steps, stop_on_error=bool(stop_on_error), capture_after=bool(capture_after))
+        if not res.get("ok"):
+            err = str(res.get("error") or "Batch input failed.")
+            return ToolResult(ok=False, tool="BATCH_INPUT", summary=err, error=err, data=res)
+        data = res.get("data") if isinstance(res.get("data"), dict) else {}
+        executed = data.get("executed", len(steps))
+        elapsed = data.get("elapsed_ms")
+        t_note = f" in {elapsed}ms" if elapsed is not None else ""
+        return ToolResult(
+            ok=True,
+            tool="BATCH_INPUT",
+            summary=f"Executed {executed}/{len(steps)} input action(s) in one batch{t_note} on paired laptop '{res.get('device_id', '')}'.",
+            data={"device_id": res.get("device_id", ""), **data},
+        )
 
     async def scroll_screen(direction: str = "down", steps: int = 3) -> ToolResult:
         if _use_laptop():
@@ -1330,9 +1397,19 @@ def register_vision_tools(
         ToolSpec(
             name="CLICK_SCREEN",
             category="input",
-            description="Click on screen using Capture->Analyze->Identify->Validate->Execute->Verify (never clicks blindly)",
-            parameters={"target": "visual description of button/field to locate and click", "x": "optional x pixel", "y": "optional y pixel", "button": "'left', 'double', or 'right'"},
+            description="Click on screen (supports visual 'target' or fast direct (x, y) coordinates)",
+            parameters={"target": "visual description of button/field to locate and click", "x": "optional x pixel", "y": "optional y pixel", "button": "'left', 'double', or 'right'", "fast": "true/false skip settle & verification for max speed on (x,y)", "verify": "true/false capture after-screenshot"},
             handler=click_screen,
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="BATCH_INPUT",
+            category="input",
+            description="Execute up to 32 cursor/keyboard steps (click, move_mouse, type_text, press_key, scroll, focus_window, sleep_ms) in ONE encrypted round-trip at full speed",
+            parameters={"steps": "list of {action, args} objects", "stop_on_error": "true/false (default true)", "capture_after": "true/false capture final screenshot"},
+            required_params=("steps",),
+            handler=batch_input,
         )
     )
     registry.register(
