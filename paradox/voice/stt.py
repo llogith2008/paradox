@@ -4,12 +4,34 @@ from __future__ import annotations
 
 import io
 import os
+import re
 import tempfile
 import wave
 from pathlib import Path
 from typing import Any
 
 import numpy as np
+
+_DOT_LOOP_RE = re.compile(r"([A-Za-z]\.)(?:\s*\1){3,}")
+_WORD_LOOP_RE = re.compile(r"\b(\w+)(?:\s+\1){4,}\b", re.IGNORECASE)
+
+
+def _clean_whisper_hallucinations(text: str) -> str:
+    cleaned = _DOT_LOOP_RE.sub(r"\1", text or "")
+    cleaned = _WORD_LOOP_RE.sub(r"\1", cleaned)
+    return " ".join(cleaned.split()).strip()
+
+
+def _normalize_quiet_pcm(audio_np: np.ndarray) -> np.ndarray:
+    """Boost very quiet laptop microphones slightly without amplifying pure silence."""
+    if audio_np.size == 0:
+        return audio_np
+    peak = float(np.max(np.abs(audio_np)))
+    rms = float(np.sqrt(np.mean(audio_np * audio_np)))
+    if 0.002 < rms and 0.005 < peak < 0.30:
+        gain = min(12.0, 0.70 / peak)
+        return np.clip(audio_np * gain, -1.0, 1.0).astype(np.float32)
+    return audio_np
 
 
 def _decode_audio_to_f32_16k(audio_bytes: bytes, suffix: str) -> np.ndarray | None:
@@ -92,16 +114,21 @@ class OfflineSTTEngine:
             if audio_np is not None:
                 if audio_np.size == 0:
                     return {"ok": True, "text": "", "language": lang_hint or "en", "model": self.model_size}
-                source: Any = audio_np
+                source: Any = _normalize_quiet_pcm(audio_np)
             else:
                 source = str(tmp_path)
             segments, info = model.transcribe(
                 source,
                 language=lang_hint,
                 vad_filter=False,
-                beam_size=1,
+                beam_size=3,
+                temperature=0.0,
+                condition_on_previous_text=False,
+                no_speech_threshold=0.5,
+                compression_ratio_threshold=2.2,
             )
-            text = " ".join(seg.text.strip() for seg in segments if seg.text.strip()).strip()
+            raw_text = " ".join(seg.text.strip() for seg in segments if seg.text.strip()).strip()
+            text = _clean_whisper_hallucinations(raw_text)
             return {
                 "ok": True,
                 "text": text,

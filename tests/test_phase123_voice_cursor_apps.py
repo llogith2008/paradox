@@ -596,7 +596,47 @@ def test_planner_prompt_guidance_rules() -> None:
     prompt = planner_instructions()
     assert "DRAG_MOUSE / DRAW_PATH" in prompt
     assert "NEVER use TYPE_TEXT to pretend to draw" in prompt
+    assert "NEVER call BLENDER_LIVE/BLENDER_CREATE for 2D Paint" in prompt
     assert "OPEN_APP(app_name='chrome', target='https://...')" in prompt
     assert "SWITCH_WINDOW" in prompt
     assert "screen_changed is false" in prompt
     assert "DRAG_MOUSE" in _SERIAL_TOOLS and "DRAW_PATH" in _SERIAL_TOOLS
+
+
+def test_stt_hallucination_cleanup_and_quiet_mic_gain() -> None:
+    import numpy as np
+    from paradox.voice.stt import _clean_whisper_hallucinations, _normalize_quiet_pcm
+
+    assert _clean_whisper_hallucinations("Open M.A.S.A.D.D.D.D.D.D.D.D.") == "Open M.A.S.A.D."
+    assert _clean_whisper_hallucinations("hello hello hello hello hello hello") == "hello"
+    assert _clean_whisper_hallucinations("open paint") == "open paint"
+
+    silence = np.full(1600, 0.0005, dtype=np.float32)
+    assert np.allclose(_normalize_quiet_pcm(silence), silence)
+
+    quiet = np.full(1600, 0.02, dtype=np.float32)
+    boosted = _normalize_quiet_pcm(quiet)
+    assert float(np.max(np.abs(boosted))) > float(np.max(np.abs(quiet))) * 5.0
+
+
+def test_tool_shortlist_picks_draw_tools_not_blender() -> None:
+    from paradox.tools.base import ToolRegistry, ToolResult, ToolSpec
+
+    reg = ToolRegistry()
+
+    def _noop() -> ToolResult:
+        return ToolResult(ok=True, tool="NOOP", summary="ok")
+
+    for name, cat, desc in (
+        ("OPEN_APP", "app", "Open desktop app"),
+        ("DRAG_MOUSE", "input", "Drag mouse on canvas"),
+        ("DRAW_PATH", "input", "Draw path strokes on Paint canvas"),
+        ("CLICK_SCREEN", "input", "Click on screen"),
+        ("SWITCH_WINDOW", "app", "Focus window"),
+        ("BLENDER_LIVE", "blender", "Send live 3D edits to Blender GUI"),
+    ):
+        reg.register(ToolSpec(name=name, category=cat, description=desc, parameters={}, handler=_noop))
+
+    selected = {s.name for s in reg._select_specs("open ms paint and draw a house", max_tools=5)}
+    assert {"OPEN_APP", "DRAG_MOUSE", "DRAW_PATH", "SWITCH_WINDOW"}.issubset(selected)
+    assert "BLENDER_LIVE" not in selected

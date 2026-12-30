@@ -469,6 +469,8 @@ class NodeBridgeManager:
         focus_query = _WINDOWS_FOCUS_TITLES.get(app_query.strip().lower(), raw_q)
         deadline = time.monotonic() + max(0.3, float(timeout_s))
         attempts = 0
+        # Give UWP / WinUI3 apps (e.g. Windows 11 Paint) time to create a top-level window before polling.
+        await asyncio.sleep(0.45)
         while attempts < 5 and time.monotonic() < deadline:
             attempts += 1
             remaining = max(0.5, min(1.0, deadline - time.monotonic()))
@@ -496,7 +498,7 @@ class NodeBridgeManager:
                 )
             ):
                 return False
-            await asyncio.sleep(0.25)
+            await asyncio.sleep(0.45)
         return False
 
     async def _fuzzy_open_via_list_apps(

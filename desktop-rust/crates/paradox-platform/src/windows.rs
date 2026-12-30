@@ -939,7 +939,15 @@ impl PlatformBackend for WindowsPlatform {
         let q = trimmed.to_ascii_lowercase();
         let mut best: Option<(u8, String, HWND, WindowInfo)> = None;
         for (hwnd, info) in enumerate_windows_with_hwnds()? {
-            if let Some(score) = match_text_score(&info.title, &q) {
+            let title_score = match_text_score(&info.title, &q);
+            let app_score = match_text_score(&info.app, &q).map(|s| s.saturating_add(1));
+            let score = match (title_score, app_score) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+            if let Some(score) = score {
                 let title_lower = info.title.to_ascii_lowercase();
                 let replace = match best.as_ref() {
                     None => true,
@@ -971,11 +979,22 @@ impl PlatformBackend for WindowsPlatform {
             let attached =
                 fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, 1) != 0;
             BringWindowToTop(hwnd);
-            let focused = SetForegroundWindow(hwnd);
+            let mut focused = SetForegroundWindow(hwnd);
+            if focused == 0 {
+                // Retry once after an empty Alt press/release (Win32 foreground-lock idiom).
+                let alt_unlock = [key_input(VK_MENU, 0, 0), key_input(VK_MENU, 0, KEYEVENTF_KEYUP)];
+                let _ = SendInput(
+                    alt_unlock.len() as u32,
+                    alt_unlock.as_ptr(),
+                    size_of::<INPUT>() as i32,
+                );
+                BringWindowToTop(hwnd);
+                focused = SetForegroundWindow(hwnd);
+            }
             if attached {
                 AttachThreadInput(cur_tid, fg_tid, 0);
             }
-            if focused == 0 {
+            if focused == 0 && GetForegroundWindow() != hwnd {
                 return Err(PlatformError::Input(format!(
                     "SetForegroundWindow failed for '{}'",
                     info.title

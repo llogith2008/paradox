@@ -560,8 +560,8 @@ def register_app_tools(
                 return ToolResult(
                     ok=False,
                     tool="SWITCH_WINDOW",
-                    summary=f"Could not focus window '{clean_q}' on paired laptop. Try PRESS_KEY('alt+tab') or CLICK_SCREEN on the taskbar icon.",
-                    error=str(res.get("error") or "Window not found."),
+                    summary=f"Could not focus window '{clean_q}' on paired laptop ({native.get('error') or res.get('error')}). Try PRESS_KEY('alt+tab') or CLICK_SCREEN on the taskbar icon.",
+                    error=str(res.get("error") or native.get("error") or "Window not found."),
                 )
             return ToolResult(
                 ok=False,

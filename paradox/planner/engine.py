@@ -296,7 +296,7 @@ def planner_instructions() -> str:
         "  * 'open chrome and search youtube' -> OPEN_APP(app_name='chrome'), WAIT_SETTLE(ms=800), OPEN_URL(url='https://www.youtube.com') (or YOUTUBE_SEARCH).\n"
         "  * 'open whatsapp and send hi logith' -> OPEN_APP(app_name='whatsapp'), WAIT_SETTLE(ms=1200), VISION_ANALYSIS, then CLICK_SCREEN/TYPE_TEXT + PRESS_KEY('enter').\n"
         "- Use MOVE_MOUSE(x, y) to move the cursor directly, CLICK_SCREEN(target=..., or x/y, button='left'|'right'|'double'), SCROLL(direction, steps), TYPE_TEXT(text), and PRESS_KEY(keys).\n"
-        "- Use DRAG_MOUSE / DRAW_PATH for drawing, painting, sliders, or canvas shapes (NEVER use TYPE_TEXT to pretend to draw!).\n"
+        "- Use DRAG_MOUSE / DRAW_PATH for drawing, painting, sliders, or canvas shapes (NEVER use TYPE_TEXT to pretend to draw, and NEVER call BLENDER_LIVE/BLENDER_CREATE for 2D Paint drawings — only for explicit Blender/3D requests!).\n"
         "- When opening a URL in the user's active browser on a paired laptop, use OPEN_APP(app_name='chrome', target='https://...') OR focus browser (SWITCH_WINDOW), press ctrl+l, then TYPE_TEXT + PRESS_KEY('enter') — do NOT use BROWSER_INTERACT (cloud VM Playwright) unless the user asks to scrape/research data.\n"
         "- If SCREENSHOT or CLICK_SCREEN shows the PARADOX companion window or wrong app covering the target, call SWITCH_WINDOW (e.g. 'Paint') before retrying.\n"
         "- Never claim a drawing or visual UI change succeeded if screen_changed is false or without verifying via VISION_ANALYSIS!\n"
