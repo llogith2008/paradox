@@ -358,7 +358,7 @@ def test_flashcua_ril_streaming_and_device_reuse(tmp_path: Any, monkeypatch: pyt
     assert len(progress_events) == 2
 
     # 4. Device pairing reuses device_id for same (device_name, os, arch) but rejects stolen pubkey
-    store = AuthStore(tmp_path)
+    store = AuthStore(tmp_path / "auth.db", tmp_path)
     k1 = base64.b64encode(bytes(range(32))).decode("ascii")
     k2 = base64.b64encode(bytes(range(32, 64))).decode("ascii")
     d1 = store.pair_device("LOGITH-PC", "windows", "x86_64", k1, ["batch_actions"])
