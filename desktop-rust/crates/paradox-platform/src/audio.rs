@@ -17,7 +17,7 @@ const MAX_WAV_BYTES: usize = 64 * 1024 * 1024;
 /// Noise floor returned for empty or silent buffers (dBFS).
 const SILENCE_FLOOR_DBFS: f32 = -96.0;
 /// Default RMS energy threshold for hands-free utterance detection (dBFS).
-pub const DEFAULT_VAD_SPEECH_DBFS: f32 = -38.0;
+pub const DEFAULT_VAD_SPEECH_DBFS: f32 = -30.0;
 /// Minimum sustained speech required before trailing silence can end an utterance (ms).
 pub const DEFAULT_VAD_MIN_SPEECH_MS: u32 = 250;
 /// Trailing silence duration that marks a hands-free utterance complete (ms).

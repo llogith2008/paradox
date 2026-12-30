@@ -87,6 +87,7 @@ pub enum UiCommand {
     CancelVoiceRecord,
     SetAutoSpeak(bool),
     SetAlwaysOnMic(bool),
+    SetTypingActive(bool),
     RefreshDevices,
     RevokeDevice {
         device_id: String,
@@ -127,6 +128,11 @@ pub enum UiEvent {
         text: String,
         language: String,
     },
+    AgentProgress {
+        text: String,
+        step: u32,
+        max_steps: u32,
+    },
     AudioStatus(String),
     AlwaysOnMicChanged(bool),
     OverlayHidden(bool),
@@ -146,6 +152,7 @@ struct VoiceRuntime {
     player: Arc<AudioPlayer>,
     auto_speak: Arc<AtomicBool>,
     always_on_mic: Arc<AtomicBool>,
+    typing_active: Arc<AtomicBool>,
     manual_recording: Arc<AtomicBool>,
     vad_recording: Arc<AtomicBool>,
     vad_starting: Arc<AtomicBool>,
@@ -162,7 +169,8 @@ impl VoiceRuntime {
         Self {
             player: Arc::new(AudioPlayer::new()),
             auto_speak: Arc::new(AtomicBool::new(true)),
-            always_on_mic: Arc::new(AtomicBool::new(true)),
+            always_on_mic: Arc::new(AtomicBool::new(false)),
+            typing_active: Arc::new(AtomicBool::new(false)),
             manual_recording: Arc::new(AtomicBool::new(false)),
             vad_recording: Arc::new(AtomicBool::new(false)),
             vad_starting: Arc::new(AtomicBool::new(false)),
@@ -755,6 +763,13 @@ async fn worker_loop(
                 );
             }
 
+            UiCommand::SetTypingActive(active) => {
+                voice.typing_active.store(active, Ordering::Release);
+                if active {
+                    voice.cancel_vad_recorder_async();
+                }
+            }
+
             UiCommand::SetAlwaysOnMic(enabled) => {
                 if enabled && !AudioRecorder::supports_live_vad() {
                     voice.always_on_mic.store(false, Ordering::Release);
@@ -1076,6 +1091,7 @@ async fn poll_always_on_vad(
 ) {
     if !voice.always_on_mic.load(Ordering::Acquire)
         || !voice.node_connected.load(Ordering::Acquire)
+        || voice.typing_active.load(Ordering::Acquire)
     {
         voice.cancel_vad_recorder_async();
         return;
@@ -1173,6 +1189,7 @@ async fn poll_always_on_vad(
                 let encoded = tokio::task::spawn_blocking(move || rec.stop_and_encode_wav()).await;
                 if voice.audio_gen.load(Ordering::Acquire) != my_gen
                     || voice.player.is_playing()
+                    || voice.typing_active.load(Ordering::Acquire)
                     || !voice.always_on_mic.load(Ordering::Acquire)
                     || !voice.node_connected.load(Ordering::Acquire)
                 {
@@ -1408,6 +1425,21 @@ fn handle_node_event_side_effects(
                 voice.set_transcribing(false);
                 emit(tx, ctx, UiEvent::VoiceState(VoiceUiState::Idle));
             }
+        }
+        NodeEvent::AgentProgress {
+            text,
+            step,
+            max_steps,
+        } => {
+            emit(
+                tx,
+                ctx,
+                UiEvent::AgentProgress {
+                    text,
+                    step,
+                    max_steps,
+                },
+            );
         }
         NodeEvent::AudioReceived { meta, wav_bytes } => {
             voice.set_transcribing(false);

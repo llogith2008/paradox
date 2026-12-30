@@ -1,26 +1,47 @@
 """Skydive / FlashCUA-inspired continuous visual-motor cursor controller.
 
 Drives a paired target PC strictly through visible OS cursor & keyboard actions
-(move -> click -> drag -> scroll -> type -> key) in a tight closed-loop:
-    capture/cached frame -> Qwen4-35B-A3B (or Gemini/NVIDIA VL) -> normalized 0..1000
-    cursor action/batch -> smooth Win32/X11 execution -> ROI delta check -> repeat.
+(move -> click -> drag -> draw -> scroll -> type -> key) in a tight closed loop:
+
+    frame (live delta cache / fused capture_after) -> streaming VLM (Qwen4-35B-A3B)
+    -> compact PARADOX-RIL commands (<10 tokens each, normalized 0..1000)
+    -> pipelined Win32/X11 execution (action k dispatches while k+1 is still decoding)
+    -> adaptive visual settle (wake on pixel change) -> repeat.
+
+FlashCUA techniques implemented here:
+  * RIL output instead of verbose JSON (4-8x fewer output tokens per step)
+  * streaming dispatch: actions execute as soon as each ``«...»`` closes
+  * fused post-action capture (``batch_actions capture_after``) -> zero extra screenshot RPCs
+  * adaptive settle instead of a fixed sleep
+  * larger step budget with System-2 stall hints instead of early abort
 """
 
 from __future__ import annotations
 
 import asyncio
+import base64
+import contextlib
 import io
 import json
 import re
 import time
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from PIL import Image
 
-from paradox.ai.router import ModelRouter
+from paradox.planner.ril import StreamingRILParser, parse_ril_command
 from paradox.tools.vision_tools import compute_frame_diff_info
 
 _JSON_BLOCK_RE = re.compile(r"\{[\s\S]*\}")
+_RIL_CMD_RE = re.compile(r"«\s*([^«»]+?)\s*»")
+
+DEFAULT_MAX_STEPS = 16
+HARD_MAX_STEPS = 24
+SETTLE_MAX_SEC = 0.45
+SETTLE_POLL_SEC = 0.05
+
+StepCallback = Callable[[dict[str, Any]], Awaitable[None]]
 
 
 def _parse_cursor_response(raw_text: str) -> dict[str, Any] | None:
@@ -39,171 +60,492 @@ def _parse_cursor_response(raw_text: str) -> dict[str, Any] | None:
 
 def _norm_to_px(norm_val: Any, size: int) -> int:
     v = float(norm_val)
-    if v <= 1000.0 and v >= 0.0:
+    if 0.0 <= v <= 1000.0:
         return max(0, min(size - 1, round((v / 1000.0) * size)))
     return max(0, min(size - 1, round(v)))
+
+
+def ril_step_to_cursor_item(step: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Convert a parsed RIL planner step into a Skydive cursor item (normalized coords)."""
+    if not step:
+        return None
+    tool = str(step.get("tool") or "")
+    a = step.get("args") or {}
+    if tool == "CLICK_SCREEN":
+        return {
+            "action": "click",
+            "x": a.get("x"),
+            "y": a.get("y"),
+            "button": a.get("button", "left"),
+            "double": bool(a.get("double", False)),
+        }
+    if tool == "MOVE_MOUSE":
+        return {"action": "move", "x": a.get("x"), "y": a.get("y")}
+    if tool == "DRAG_MOUSE":
+        return {"action": "drag", "x1": a.get("x1"), "y1": a.get("y1"), "x2": a.get("x2"), "y2": a.get("y2")}
+    if tool == "DRAW_PATH":
+        return {"action": "draw", "points": a.get("points") or []}
+    if tool == "TYPE_TEXT":
+        return {"action": "type", "text": a.get("text", ""), "press_enter": bool(a.get("press_enter", False))}
+    if tool == "PRESS_KEY":
+        return {"action": "key", "keys": a.get("key") or a.get("keys") or ""}
+    if tool == "SCROLL":
+        return {"action": "scroll", "direction": a.get("direction", "down"), "amount": a.get("clicks", 3)}
+    if tool == "WAIT_SETTLE":
+        return {"action": "wait", "ms": a.get("ms", 250)}
+    if tool == "OPEN_APP":
+        return {"action": "launch", "name": a.get("app_name", "")}
+    if tool == "DONE":
+        return {"action": "done", "summary": a.get("summary", "")}
+    return None
+
+
+def parse_ril_items(text: str) -> list[dict[str, Any]]:
+    """Parse every ``«...»`` command in ``text`` into Skydive cursor items (keeps «done»)."""
+    out: list[dict[str, Any]] = []
+    for m in _RIL_CMD_RE.finditer(text or ""):
+        item = ril_step_to_cursor_item(parse_ril_command(m.group(1)))
+        if item is not None:
+            out.append(item)
+    return out
+
+
+def _item_label(item: dict[str, Any]) -> str:
+    act = str(item.get("action") or "")
+    if act in {"click", "move"}:
+        return f"{act} {item.get('x')},{item.get('y')}"
+    if act == "drag":
+        return f"drag {item.get('x1')},{item.get('y1')}→{item.get('x2')},{item.get('y2')}"
+    if act == "draw":
+        return f"draw {len(item.get('points') or [])} pts"
+    if act == "type":
+        txt = str(item.get("text") or "")
+        return f"type \"{txt[:40]}\"" + (" ⏎" if item.get("press_enter") else "")
+    if act == "key":
+        return f"key {item.get('keys')}"
+    if act == "launch":
+        return f"open {item.get('name')}"
+    if act == "batch":
+        return f"{len(item.get('actions') or [])} actions"
+    return str(item.get("label") or act)
 
 
 class SkydiveCursorAgent:
     """Closed-loop visual-motor cursor agent modeled after OpenAI Skydive & FlashCUA."""
 
-    def __init__(self, *, router: ModelRouter, node_bridge: Any) -> None:
+    def __init__(self, *, router: Any, node_bridge: Any) -> None:
         self.router = router
         self.node_bridge = node_bridge
 
+    # ------------------------------------------------------------------ frames
+    async def _grab_frame(
+        self, device_id: str | None, *, prefer_cached: bool
+    ) -> tuple[bool, bytes, int, int, str | None]:
+        ok, raw, w, h, _src, err = await self.node_bridge.screenshot_bytes(
+            device_id=device_id,
+            prefer_cached=prefer_cached,
+            max_age_sec=0.35,
+        )
+        if not ok or not raw:
+            return False, b"", 0, 0, err or "Remote screenshot failed."
+        if w <= 0 or h <= 0:
+            try:
+                with Image.open(io.BytesIO(raw)) as im:
+                    w, h = im.size
+            except Exception:
+                return False, b"", 0, 0, "Invalid frame dimensions."
+        return True, raw, int(w), int(h), None
+
+    def _live_frame_ts(self, device_id: str | None) -> float | None:
+        getter = getattr(self.node_bridge, "get_session", None)
+        if getter is None:
+            return None
+        try:
+            sess = getter(device_id) if device_id else getter()
+        except TypeError:
+            sess = getter()
+        ts = getattr(sess, "last_full_frame_ts", None) if sess is not None else None
+        return float(ts) if isinstance(ts, (int, float)) and ts > 0 else None
+
+    async def _settle_frame(
+        self,
+        device_id: str | None,
+        before_raw: bytes,
+        exec_res: dict[str, Any],
+        action_ts: float,
+    ) -> tuple[bytes, int, int, bool]:
+        """Return (after_frame, w, h, changed) using the fused capture, then adaptive settle."""
+        after_raw = b""
+        w = h = 0
+        data = exec_res.get("data") if isinstance(exec_res.get("data"), dict) else {}
+        shot = data.get("screenshot") if isinstance(data, dict) else None
+        if isinstance(shot, dict) and shot.get("jpeg_b64"):
+            try:
+                after_raw = base64.b64decode(str(shot["jpeg_b64"]))
+                w, h = int(shot.get("width") or 0), int(shot.get("height") or 0)
+            except Exception:
+                after_raw = b""
+        if after_raw and bool(compute_frame_diff_info(before_raw, after_raw).get("changed", False)):
+            return after_raw, w, h, True
+
+        # Adaptive settle: wake as soon as the live delta stream shows a newer, changed frame.
+        if self._live_frame_ts(device_id) is not None:
+            deadline = time.monotonic() + SETTLE_MAX_SEC
+            while time.monotonic() < deadline:
+                await asyncio.sleep(SETTLE_POLL_SEC)
+                ts = self._live_frame_ts(device_id)
+                if ts is None or ts <= action_ts:
+                    continue
+                ok, raw, fw, fh, _ = await self._grab_frame(device_id, prefer_cached=True)
+                if ok and bool(compute_frame_diff_info(before_raw, raw).get("changed", False)):
+                    return raw, fw, fh, True
+        if not after_raw:
+            await asyncio.sleep(0.12)
+            ok, raw, fw, fh, _ = await self._grab_frame(device_id, prefer_cached=False)
+            if ok:
+                changed = bool(compute_frame_diff_info(before_raw, raw).get("changed", True))
+                return raw, fw, fh, changed
+            return before_raw, 0, 0, True
+        return after_raw, w, h, False
+
+    # ------------------------------------------------------------------ prompt
+    def _build_prompt(
+        self,
+        goal: str,
+        *,
+        w: int,
+        h: int,
+        step_idx: int,
+        max_steps: int,
+        dt_ms: int,
+        history: list[dict[str, Any]],
+        no_change_streak: int,
+        os_name: str,
+    ) -> str:
+        hist_lines = [
+            f"{i + 1}. {it.get('detail', it.get('action'))} (changed={it.get('changed')})"
+            for i, it in enumerate(history[-6:])
+        ]
+        stall = ""
+        if no_change_streak >= 2:
+            stall = (
+                "\nSTALL: the last actions changed NOTHING on screen. Re-check: is the right window focused? "
+                "Is a popup/selection blocking (press «key esc»)? Is the right tool selected? Try a different target."
+            )
+        elif no_change_streak == 1:
+            stall = "\nNOTE: previous action produced no visible change; adjust coordinates."
+        launch_hint = (
+            "«open name» launches an app via visible Win+R (much faster than the Start menu)."
+            if os_name in {"", "windows"}
+            else "«open name» launches an app via the visible app launcher."
+        )
+        return (
+            "You are PARADOX Skydive, a real-time CURSOR-ONLY computer-use agent.\n"
+            f"Screen {w}x{h} | step {step_idx}/{max_steps} | Δt={dt_ms}ms\n"
+            f"Goal: {goal}\n"
+            "Done so far:\n" + ("\n".join(hist_lines) if hist_lines else "(nothing yet)") + stall + "\n\n"
+            "Reply ONLY with 1-4 PARADOX-RIL commands. Coordinates are normalized 0..1000 "
+            "(0,0 top-left; 1000,1000 bottom-right):\n"
+            "«click x,y» «dclick x,y» «rclick x,y» «move x,y» «drag x1,y1 x2,y2» "
+            "«draw x1,y1 x2,y2 x3,y3 ...» «type \"text\"» «type! \"text then Enter\"» «key ctrl+s» "
+            "«scroll down 3» «wait 300» «open mspaint» «done \"what is now visible\"»\n"
+            "Rules:\n"
+            f"- {launch_hint}\n"
+            "- Drawing apps: select the tool/shape first, then drag/draw INSIDE the white canvas. "
+            "Press «key esc» to commit a shape before picking the next tool. "
+            "Use one «draw» for multi-segment strokes (e.g. a roof: «draw 400,450 500,330 600,450 400,450»).\n"
+            "- Batch obvious sequences (click a field then type) in one reply.\n"
+            "- Say «done \"...\"» ONLY when the whole goal is visibly complete."
+        )
+
+    # ------------------------------------------------------------------ execution helpers
+    def _launch_steps(self, name: str, os_name: str) -> list[dict[str, Any]]:
+        clean = str(name or "").strip()[:80]
+        if not clean:
+            return []
+        opener = "win+r" if os_name in {"", "windows"} else "super"
+        return [
+            {"action": "press_key", "args": {"keys": opener}},
+            {"action": "sleep_ms", "args": {"ms": 450}},
+            {"action": "type_text", "args": {"text": clean, "paste_fast": False}},
+            {"action": "press_key", "args": {"keys": "enter"}},
+            {"action": "sleep_ms", "args": {"ms": 900}},
+        ]
+
+    async def _exec(
+        self, steps: list[dict[str, Any]], device_id: str | None, *, capture_after: bool
+    ) -> dict[str, Any]:
+        return await self.node_bridge.call_batch(
+            steps,
+            device_id=device_id,
+            stop_on_error=True,
+            capture_after=capture_after,
+        )
+
+    async def _emit(self, on_step: StepCallback | None, payload: dict[str, Any]) -> None:
+        if on_step is None:
+            return
+        try:
+            await on_step(payload)
+        except Exception:
+            pass
+
+    async def _decide_and_execute(
+        self,
+        prompt: str,
+        raw: bytes,
+        w: int,
+        h: int,
+        device_id: str | None,
+        os_name: str,
+    ) -> dict[str, Any]:
+        """Stream the VLM reply and dispatch each action while later ones are still decoding.
+
+        The most recent action is held back so the final batch can carry ``capture_after``.
+        """
+        t0 = time.perf_counter()
+        labels: list[str] = []
+        executed: list[list[dict[str, Any]]] = []
+        held: list[dict[str, Any]] | None = None
+        done_summary: str | None = None
+        full_text: list[str] = []
+        error: str | None = None
+        cancelled = False
+
+        async def _run(steps: list[dict[str, Any]], capture: bool) -> dict[str, Any]:
+            res = await self._exec(steps, device_id, capture_after=capture)
+            executed.append(steps)
+            return res
+
+        stream_fn = getattr(self.router, "stream_analyze_image", None)
+        last_res: dict[str, Any] = {}
+        provider = getattr(self.router, "last_vision_provider", "")
+
+        if stream_fn is not None:
+            parser = StreamingRILParser()
+            gen = stream_fn(prompt=prompt, image_bytes=raw, mime_type="image/jpeg", max_tokens=160)
+            async with contextlib.aclosing(gen):
+                async for piece in gen:
+                    full_text.append(piece)
+                    for ev in parser.feed(piece):
+                        if ev.kind != "action":
+                            continue
+                        item = ril_step_to_cursor_item(ev.step)
+                        if item is None:
+                            continue
+                        if item["action"] == "done":
+                            done_summary = str(item.get("summary") or "")
+                            break
+                        steps = self._to_batch_steps(item, w, h, os_name)
+                        if not steps:
+                            continue
+                        labels.append(_item_label(item))
+                        if held is not None:
+                            last_res = await _run(held, False)
+                            if not last_res.get("ok"):
+                                error = str(last_res.get("error") or "Remote cursor batch failed.")
+                                cancelled = bool(last_res.get("cancelled"))
+                                held = None
+                                break
+                        held = steps
+                    if done_summary is not None or error is not None:
+                        break
+            provider = getattr(self.router, "last_vision_provider", provider)
+            text = "".join(full_text)
+            if not labels and done_summary is None and error is None:
+                # No RIL in the stream: fall back to JSON parsing of the full reply.
+                items = self._items_from_text(text)
+                held, labels, done_summary = self._items_to_batch(items, w, h, os_name)
+        else:
+            resp = await self.router.analyze_image(prompt=prompt, image_bytes=raw, mime_type="image/jpeg")
+            provider = f"{getattr(resp, 'provider', '')}/{getattr(resp, 'model', '')}"
+            text = resp.text or ""
+            items = self._items_from_text(text)
+            held, labels, done_summary = self._items_to_batch(items, w, h, os_name)
+
+        vlm_ms = int((time.perf_counter() - t0) * 1000)
+        action_ts = time.monotonic()
+        if held and error is None:
+            last_res = await _run(held, True)
+            action_ts = time.monotonic()
+            if not last_res.get("ok"):
+                error = str(last_res.get("error") or "Remote cursor batch failed.")
+                cancelled = bool(last_res.get("cancelled"))
+        return {
+            "labels": labels,
+            "executed": executed,
+            "done_summary": done_summary,
+            "error": error,
+            "cancelled": cancelled,
+            "last_res": last_res,
+            "text": text,
+            "vlm_ms": vlm_ms,
+            "action_ts": action_ts,
+            "provider": provider,
+        }
+
+    def _items_from_text(self, text: str) -> list[dict[str, Any]]:
+        items = parse_ril_items(text)
+        if items:
+            return items
+        parsed = _parse_cursor_response(text)
+        if not parsed:
+            return []
+        return [parsed]
+
+    def _items_to_batch(
+        self, items: list[dict[str, Any]], w: int, h: int, os_name: str
+    ) -> tuple[list[dict[str, Any]] | None, list[str], str | None]:
+        steps: list[dict[str, Any]] = []
+        labels: list[str] = []
+        done_summary: str | None = None
+        for item in items:
+            act = str(item.get("action") or "").strip().lower()
+            if act == "done":
+                done_summary = str(item.get("summary") or "")
+                break
+            sub = self._to_batch_steps(item, w, h, os_name)
+            if sub:
+                steps.extend(sub)
+                labels.append(_item_label(item))
+        return (steps[:32] or None), labels, done_summary
+
+    # ------------------------------------------------------------------ main loop
     async def run_goal(
         self,
         goal: str,
         *,
-        max_steps: int = 8,
+        max_steps: int = DEFAULT_MAX_STEPS,
         device_id: str | None = None,
+        on_step: StepCallback | None = None,
     ) -> dict[str, Any]:
         """Execute a desktop goal strictly using visible cursor & keyboard actions."""
         if not self.node_bridge or not self.node_bridge.is_remote_target_active():
-            return {
-                "ok": False,
-                "goal": goal,
-                "error": "No paired target PC is connected.",
-                "steps": [],
-            }
+            return {"ok": False, "goal": goal, "error": "No paired target PC is connected.", "steps": []}
 
-        clamped_steps = max(1, min(16, int(max_steps)))
+        clamped_steps = max(1, min(HARD_MAX_STEPS, int(max_steps)))
+        os_fn = getattr(self.node_bridge, "active_device_os", None)
+        try:
+            os_name = str(os_fn(device_id) if os_fn else "").lower()
+        except Exception:
+            os_name = ""
         history: list[dict[str, Any]] = []
-        last_action_sig = ""
+        sig_counts: dict[str, int] = {}
         no_change_streak = 0
         last_action_ts = time.monotonic()
         t_start = time.perf_counter()
 
+        def _elapsed() -> int:
+            return int((time.perf_counter() - t_start) * 1000)
+
+        ok_f, raw, w, h, err = await self._grab_frame(device_id, prefer_cached=True)
+        if not ok_f:
+            return {"ok": False, "goal": goal, "error": err, "steps": history}
+
         for step_idx in range(1, clamped_steps + 1):
-            ok_s, raw, w, h, src, err = await self.node_bridge.screenshot_bytes(
-                device_id=device_id,
-                prefer_cached=(step_idx == 1),
-                max_age_sec=0.45,
+            dt_ms = int((time.monotonic() - last_action_ts) * 1000)
+            prompt = self._build_prompt(
+                goal,
+                w=w,
+                h=h,
+                step_idx=step_idx,
+                max_steps=clamped_steps,
+                dt_ms=dt_ms,
+                history=history,
+                no_change_streak=no_change_streak,
+                os_name=os_name,
             )
-            if not ok_s or not raw:
+            try:
+                out = await self._decide_and_execute(prompt, raw, w, h, device_id, os_name)
+            except Exception as exc:  # provider exhaustion etc.
+                return {"ok": False, "goal": goal, "error": str(exc), "steps": history, "elapsed_ms": _elapsed()}
+
+            labels = out["labels"]
+            if out["error"]:
+                history.append({"step": step_idx, "action": "error", "detail": out["error"], "changed": False})
+                await self._emit(on_step, {"step": step_idx, "max_steps": clamped_steps, "text": f"✖ {out['error']}"})
                 return {
                     "ok": False,
                     "goal": goal,
-                    "error": err or "Remote screenshot failed.",
+                    "error": "Stopped by user." if out["cancelled"] else out["error"],
                     "steps": history,
+                    "elapsed_ms": _elapsed(),
                 }
-            if w <= 0 or h <= 0:
-                try:
-                    with Image.open(io.BytesIO(raw)) as im:
-                        w, h = im.size
-                except Exception:
-                    return {"ok": False, "goal": goal, "error": "Invalid frame dimensions.", "steps": history}
 
-            dt_ms = int((time.monotonic() - last_action_ts) * 1000)
-            hist_lines = [
-                f"{i + 1}. {h_item.get('action')} {h_item.get('detail', '')} (changed={h_item.get('changed')})"
-                for i, h_item in enumerate(history[-6:])
-            ]
-            stall_note = (
-                "\nWARNING: Previous cursor action produced NO visible pixel change. "
-                "Adjust coordinates carefully or click a different visible control."
-                if no_change_streak >= 1
-                else ""
-            )
-            prompt = (
-                f"You are PARADOX Skydive, a real-time CURSOR-ONLY visual computer-use agent.\n"
-                f"Screen: {w}x{h} | Step {step_idx}/{clamped_steps} | Δt={dt_ms}ms\n"
-                f"Goal: {goal}\n"
-                f"Recent actions:\n" + ("\n".join(hist_lines) if hist_lines else "(none yet)") + stall_note + "\n\n"
-                "Rules:\n"
-                "- Drive the desktop ONLY with real cursor & keyboard actions (click visible taskbar/Start/app icons, search bars, buttons, menus).\n"
-                "- Use normalized coordinates (0..1000) where (0,0) is top-left and (1000,1000) is bottom-right.\n"
-                "- You may return ONE action OR a short 'actions' batch (e.g. click an input box then type then press enter).\n"
-                "- When the goal is visibly complete on screen, return action='done'.\n"
-                "Return ONLY valid JSON matching one of:\n"
-                '{"action": "click", "x": 0-1000, "y": 0-1000, "button": "left|right|middle", "double": false, "label": "what you click"}\n'
-                '{"action": "move", "x": 0-1000, "y": 0-1000, "label": "hover target"}\n'
-                '{"action": "drag", "x1": 0-1000, "y1": 0-1000, "x2": 0-1000, "y2": 0-1000, "label": "drag desc"}\n'
-                '{"action": "scroll", "direction": "up|down|left|right", "amount": 3}\n'
-                '{"action": "type", "text": "text to type", "press_enter": false}\n'
-                '{"action": "key", "keys": "enter|ctrl+l|win|alt+tab|..."}\n'
-                '{"action": "batch", "actions": [{"action": "click", "x": 500, "y": 500}, {"action": "type", "text": "hello"}, {"action": "key", "keys": "enter"}]}\n'
-                '{"action": "done", "summary": "concise confirmation of what is now visible on screen"}'
-            )
-
-            resp = await self.router.analyze_image(prompt=prompt, image_bytes=raw, mime_type="image/jpeg")
-            parsed = _parse_cursor_response(resp.text)
-            if not parsed:
-                history.append({"step": step_idx, "action": "parse_error", "detail": (resp.text or "")[:140], "changed": False})
-                no_change_streak += 1
-                if no_change_streak >= 2:
-                    break
-                continue
-
-            act = str(parsed.get("action") or "").strip().lower()
-            if act == "done":
+            if not labels and out["done_summary"] is not None:
+                summary = out["done_summary"] or f"Completed '{goal}' via cursor control."
+                await self._emit(on_step, {"step": step_idx, "max_steps": clamped_steps, "text": f"✔ {summary}"})
                 return {
                     "ok": True,
                     "goal": goal,
                     "done": True,
-                    "summary": str(parsed.get("summary") or f"Completed '{goal}' via cursor control."),
+                    "summary": summary,
                     "steps": history,
-                    "elapsed_ms": int((time.perf_counter() - t_start) * 1000),
-                    "provider": resp.provider,
-                    "model": resp.model,
+                    "elapsed_ms": _elapsed(),
+                    "provider": out["provider"],
                 }
 
-            batch_steps = self._to_batch_steps(parsed, w, h)
-            if not batch_steps:
-                history.append({"step": step_idx, "action": act or "unknown", "detail": "invalid args", "changed": False})
+            if not labels:
+                history.append({"step": step_idx, "action": "parse_error", "detail": out["text"][:140], "changed": False})
                 no_change_streak += 1
+                if no_change_streak >= 3:
+                    break
                 continue
 
-            sig = json.dumps(batch_steps, sort_keys=True)
-            if sig == last_action_sig and no_change_streak >= 2:
+            sig = json.dumps(out["executed"], sort_keys=True)
+            sig_counts[sig] = sig_counts.get(sig, 0) + 1
+
+            raw_after, aw, ah, changed = await self._settle_frame(device_id, raw, out["last_res"], out["action_ts"])
+            last_action_ts = time.monotonic()
+            if raw_after:
+                raw = raw_after
+                if aw > 0 and ah > 0:
+                    w, h = aw, ah
+            no_change_streak = 0 if changed else no_change_streak + 1
+            detail = "; ".join(labels)
+            history.append(
+                {
+                    "step": step_idx,
+                    "action": "actions",
+                    "detail": detail,
+                    "batch_len": sum(len(s) for s in out["executed"]),
+                    "changed": changed,
+                    "provider": out["provider"],
+                    "vlm_ms": out["vlm_ms"],
+                }
+            )
+            await self._emit(
+                on_step,
+                {
+                    "step": step_idx,
+                    "max_steps": clamped_steps,
+                    "text": f"Step {step_idx}/{clamped_steps}: {detail} ({out['vlm_ms']} ms)",
+                },
+            )
+
+            if out["done_summary"] is not None:
+                summary = out["done_summary"] or f"Completed '{goal}' via cursor control."
+                await self._emit(on_step, {"step": step_idx, "max_steps": clamped_steps, "text": f"✔ {summary}"})
+                return {
+                    "ok": True,
+                    "goal": goal,
+                    "done": True,
+                    "summary": summary,
+                    "steps": history,
+                    "elapsed_ms": _elapsed(),
+                    "provider": out["provider"],
+                }
+
+            if not changed and sig_counts[sig] >= 3:
                 return {
                     "ok": False,
                     "goal": goal,
                     "error": "Cursor loop stalled repeating the same action without visual change.",
                     "steps": history,
-                    "elapsed_ms": int((time.perf_counter() - t_start) * 1000),
+                    "elapsed_ms": _elapsed(),
                 }
-            last_action_sig = sig
-
-            exec_res = await self.node_bridge.call_batch(
-                batch_steps,
-                device_id=device_id,
-                stop_on_error=True,
-                capture_after=False,
-            )
-            last_action_ts = time.monotonic()
-            if not exec_res.get("ok"):
-                err_msg = str(exec_res.get("error") or "Remote cursor batch failed.")
-                history.append({"step": step_idx, "action": act, "detail": err_msg, "changed": False})
-                return {
-                    "ok": False,
-                    "goal": goal,
-                    "error": err_msg,
-                    "steps": history,
-                    "elapsed_ms": int((time.perf_counter() - t_start) * 1000),
-                }
-
-            await asyncio.sleep(0.18)
-            ok_after, after_raw, _, _, _, _ = await self.node_bridge.screenshot_bytes(
-                device_id=device_id,
-                prefer_cached=False,
-            )
-            diff = compute_frame_diff_info(raw, after_raw) if (ok_after and after_raw) else {"changed": True}
-            changed = bool(diff.get("changed", False))
-            no_change_streak = 0 if changed else (no_change_streak + 1)
-
-            history.append(
-                {
-                    "step": step_idx,
-                    "action": act,
-                    "detail": str(parsed.get("label") or parsed.get("text") or parsed.get("keys") or f"{len(batch_steps)} ops"),
-                    "batch_len": len(batch_steps),
-                    "changed": changed,
-                    "provider": resp.provider,
-                    "model": resp.model,
-                    "vlm_ms": resp.latency_ms,
-                }
-            )
+            if no_change_streak >= 4:
+                break
 
         return {
             "ok": True,
@@ -211,64 +553,78 @@ class SkydiveCursorAgent:
             "done": False,
             "summary": f"Executed {len(history)} cursor step(s) toward '{goal}'.",
             "steps": history,
-            "elapsed_ms": int((time.perf_counter() - t_start) * 1000),
+            "elapsed_ms": _elapsed(),
         }
 
-    def _to_batch_steps(self, item: dict[str, Any], w: int, h: int) -> list[dict[str, Any]]:
+    # ------------------------------------------------------------------ item -> batch
+    def _to_batch_steps(self, item: dict[str, Any], w: int, h: int, os_name: str = "") -> list[dict[str, Any]]:
         act = str(item.get("action") or "").strip().lower()
-        if act == "batch" and isinstance(item.get("actions"), list):
-            out: list[dict[str, Any]] = []
-            for sub in item["actions"][:16]:
-                if isinstance(sub, dict):
-                    out.extend(self._to_batch_steps(sub, w, h))
-            return out
-        if act in {"click", "double_click", "right_click"} and "x" in item and "y" in item:
-            px, py = _norm_to_px(item["x"], w), _norm_to_px(item["y"], h)
-            btn = "right" if act == "right_click" else str(item.get("button") or "left").lower()
-            dbl = (act == "double_click") or bool(item.get("double", False))
-            return [{"action": "click", "args": {"x": px, "y": py, "button": btn, "double": dbl, "fast": True}}]
-        if act == "move" and "x" in item and "y" in item:
-            px, py = _norm_to_px(item["x"], w), _norm_to_px(item["y"], h)
-            return [{"action": "move_mouse", "args": {"x": px, "y": py}}]
-        if act == "drag" and all(k in item for k in ("x1", "y1", "x2", "y2")):
-            return [
-                {
-                    "action": "drag_mouse",
-                    "args": {
-                        "x1": _norm_to_px(item["x1"], w),
-                        "y1": _norm_to_px(item["y1"], h),
-                        "x2": _norm_to_px(item["x2"], w),
-                        "y2": _norm_to_px(item["y2"], h),
-                        "button": str(item.get("button") or "left").lower(),
-                        "steps": int(item.get("steps", 12)),
-                    },
-                }
-            ]
-        if act == "scroll":
-            return [
-                {
-                    "action": "scroll",
-                    "args": {
-                        "direction": str(item.get("direction") or "down").lower(),
-                        "amount": max(1, min(20, int(item.get("amount", 3)))),
-                    },
-                }
-            ]
-        if act == "type" and isinstance(item.get("text"), str):
-            steps: list[dict[str, Any]] = [
-                {
-                    "action": "type_text",
-                    "args": {
-                        "text": item["text"],
-                        "paste_fast": len(item["text"]) >= 128 and "\n" in item["text"],
-                    },
-                }
-            ]
-            if item.get("press_enter"):
-                steps.append({"action": "press_key", "args": {"keys": "enter"}})
-            return steps
-        if act == "key" and (item.get("keys") or item.get("chord")):
-            return [{"action": "press_key", "args": {"keys": str(item.get("keys") or item.get("chord"))}}]
-        if act == "wait":
-            return [{"action": "sleep_ms", "args": {"ms": max(50, min(2000, int(item.get("ms", 300))))}}]
+        try:
+            if act == "batch" and isinstance(item.get("actions"), list):
+                out: list[dict[str, Any]] = []
+                for sub in item["actions"][:16]:
+                    if isinstance(sub, dict):
+                        out.extend(self._to_batch_steps(sub, w, h, os_name))
+                return out
+            if act in {"click", "double_click", "right_click"} and "x" in item and "y" in item:
+                px, py = _norm_to_px(item["x"], w), _norm_to_px(item["y"], h)
+                btn = "right" if act == "right_click" else str(item.get("button") or "left").lower()
+                dbl = (act == "double_click") or bool(item.get("double", False))
+                return [{"action": "click", "args": {"x": px, "y": py, "button": btn, "double": dbl, "fast": True}}]
+            if act == "move" and "x" in item and "y" in item:
+                return [{"action": "move_mouse", "args": {"x": _norm_to_px(item["x"], w), "y": _norm_to_px(item["y"], h)}}]
+            if act == "drag" and all(k in item for k in ("x1", "y1", "x2", "y2")):
+                return [
+                    {
+                        "action": "drag_mouse",
+                        "args": {
+                            "x1": _norm_to_px(item["x1"], w),
+                            "y1": _norm_to_px(item["y1"], h),
+                            "x2": _norm_to_px(item["x2"], w),
+                            "y2": _norm_to_px(item["y2"], h),
+                            "button": str(item.get("button") or "left").lower(),
+                            "steps": int(item.get("steps", 14)),
+                        },
+                    }
+                ]
+            if act == "draw" and isinstance(item.get("points"), list):
+                pts = [
+                    [_norm_to_px(p[0], w), _norm_to_px(p[1], h)]
+                    for p in item["points"][:256]
+                    if isinstance(p, (list, tuple)) and len(p) == 2
+                ]
+                if len(pts) < 2:
+                    return []
+                return [{"action": "draw_path", "args": {"points": pts, "button": "left", "steps_per_segment": 10}}]
+            if act == "scroll":
+                return [
+                    {
+                        "action": "scroll",
+                        "args": {
+                            "direction": str(item.get("direction") or "down").lower(),
+                            "amount": max(1, min(20, int(item.get("amount", 3)))),
+                        },
+                    }
+                ]
+            if act == "type" and isinstance(item.get("text"), str) and item["text"]:
+                steps: list[dict[str, Any]] = [
+                    {
+                        "action": "type_text",
+                        "args": {
+                            "text": item["text"],
+                            "paste_fast": len(item["text"]) >= 128 and "\n" in item["text"],
+                        },
+                    }
+                ]
+                if item.get("press_enter"):
+                    steps.append({"action": "press_key", "args": {"keys": "enter"}})
+                return steps
+            if act == "key" and (item.get("keys") or item.get("chord")):
+                return [{"action": "press_key", "args": {"keys": str(item.get("keys") or item.get("chord"))}}]
+            if act == "wait":
+                return [{"action": "sleep_ms", "args": {"ms": max(50, min(2000, int(item.get("ms", 300))))}}]
+            if act == "launch":
+                return self._launch_steps(str(item.get("name") or ""), os_name)
+        except (TypeError, ValueError):
+            return []
         return []

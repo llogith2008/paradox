@@ -1127,7 +1127,7 @@ def register_vision_tools(
             data={"device_id": res.get("device_id", ""), **data},
         )
 
-    async def skydive_cursor_task(goal: str, max_steps: int = 8) -> ToolResult:
+    async def skydive_cursor_task(goal: str, max_steps: int = 16) -> ToolResult:
         if not goal.strip():
             return ToolResult(ok=False, tool="SKYDIVE_CURSOR_TASK", summary="Goal cannot be empty.", error="Empty goal.")
         if not _use_laptop():
@@ -1143,7 +1143,23 @@ def register_vision_tools(
         from paradox.runtime.skydive_cursor import SkydiveCursorAgent
 
         agent = SkydiveCursorAgent(router=router, node_bridge=node_bridge)
-        res = await agent.run_goal(goal.strip(), max_steps=max(1, min(16, int(max_steps))))
+
+        async def _on_step(evt: dict[str, Any]) -> None:
+            # Live per-step progress to the desktop companion (floating bar + Control Deck).
+            await node_bridge.send_json_message(
+                {
+                    "type": "agent_progress",
+                    "text": str(evt.get("text") or "")[:300],
+                    "step": int(evt.get("step") or 0),
+                    "max_steps": int(evt.get("max_steps") or 0),
+                }
+            )
+
+        res = await agent.run_goal(
+            goal.strip(),
+            max_steps=max(1, min(24, int(max_steps))),
+            on_step=_on_step if hasattr(node_bridge, "send_json_message") else None,
+        )
         if not res.get("ok"):
             err = str(res.get("error") or "Skydive cursor task failed.")
             return ToolResult(ok=False, tool="SKYDIVE_CURSOR_TASK", summary=err, error=err, data=res)
@@ -1444,7 +1460,7 @@ def register_vision_tools(
             name="SKYDIVE_CURSOR_TASK",
             category="input",
             description="Skydive-style closed-loop CURSOR-ONLY visual desktop controller powered by Qwen4-35B-A3B / vision model (sees screen -> smoothly moves cursor -> clicks/drags/types/scrolls -> verifies until goal is complete)",
-            parameters={"goal": "desktop task to accomplish using visible cursor & keyboard actions", "max_steps": "maximum visual-motor iterations (default 8, max 16)"},
+            parameters={"goal": "desktop task to accomplish using visible cursor & keyboard actions", "max_steps": "maximum visual-motor iterations (default 16, max 24)"},
             required_params=("goal",),
             handler=skydive_cursor_task,
         )

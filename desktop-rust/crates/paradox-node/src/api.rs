@@ -14,6 +14,7 @@ use crate::error::{sanitize_error_text, NodeError};
 use crate::url_guard::{is_loopback_host, validate_transport_url_with_opts};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+const CHAT_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Public server Ed25519 key info returned by `GET /api/auth/server-key`.
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -530,6 +531,7 @@ impl AuthClient {
         let resp = self
             .http
             .post(url)
+            .timeout(CHAT_TIMEOUT)
             .bearer_auth(access_token)
             .json(&json!({ "message": message, "source": "desktop" }))
             .send()

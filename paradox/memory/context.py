@@ -136,7 +136,7 @@ def _match_fast_path_plan(text: str) -> dict[str, Any] | None:
         if os.environ.get("PARADOX_CURSOR_FIRST", "").strip() == "1":
             return {
                 "goal": q,
-                "steps": [{"tool": "SKYDIVE_CURSOR_TASK", "args": {"goal": q, "max_steps": 6}, "reason": "Cursor-first Skydive execution"}],
+                "steps": [{"tool": "SKYDIVE_CURSOR_TASK", "args": {"goal": q, "max_steps": 16}, "reason": "Cursor-first Skydive execution"}],
             }
         app_q = m_open.group(1).strip()
         app_low = app_q.lower()

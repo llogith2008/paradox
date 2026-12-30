@@ -310,6 +310,13 @@ async fn cmd_connect(
                 NodeEvent::ChatReply { text, language } => {
                     println!("[node] chat reply ({language}): {text}")
                 }
+                NodeEvent::AgentProgress {
+                    text,
+                    step,
+                    max_steps,
+                } => {
+                    println!("[node] agent progress ({step}/{max_steps}): {text}")
+                }
                 NodeEvent::AudioReceived { meta, wav_bytes } => println!(
                     "[node] audio received {} B ({} {}Hz)",
                     wav_bytes.len(),

@@ -115,6 +115,11 @@ pub enum NodeEvent {
         text: String,
         language: String,
     },
+    AgentProgress {
+        text: String,
+        step: u32,
+        max_steps: u32,
+    },
     AudioReceived {
         meta: VoiceAudioMeta,
         wav_bytes: Vec<u8>,
@@ -782,6 +787,17 @@ impl NodeClient {
                                 }
                                 NodeMessage::ChatReply { text, language } => {
                                     let _ = events.send(NodeEvent::ChatReply { text, language });
+                                }
+                                NodeMessage::AgentProgress {
+                                    text,
+                                    step,
+                                    max_steps,
+                                } => {
+                                    let _ = events.send(NodeEvent::AgentProgress {
+                                        text,
+                                        step,
+                                        max_steps,
+                                    });
                                 }
                                 NodeMessage::NodeRegister { .. }
                                 | NodeMessage::NodeReady { .. }

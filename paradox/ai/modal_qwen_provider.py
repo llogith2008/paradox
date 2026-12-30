@@ -250,6 +250,76 @@ class ModalQwenProvider(AIProvider):
         except httpx.HTTPError as exc:
             raise ProviderError(self.name, f"Stream network error: {exc}") from exc
 
+    async def stream_analyze_image(
+        self,
+        *,
+        model: str,
+        prompt: str,
+        image_bytes: bytes,
+        mime_type: str = "image/jpeg",
+        timeout_sec: float = 25.0,
+        max_tokens: int = 160,
+    ) -> AsyncIterator[str]:
+        """Stream vision tokens (non-thinking) so RIL cursor actions can dispatch before EOS."""
+        if not self.is_configured():
+            raise ProviderError(self.name, "MODAL_BASE_URL is missing.")
+        if not image_bytes:
+            raise ProviderError(self.name, "Empty image payload.")
+        target_model = (model or self.default_model or "qwen4-35b-a3b").strip()
+        b64 = base64.b64encode(image_bytes).decode("ascii")
+        payload: dict[str, Any] = {
+            "model": target_model,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": prompt},
+                        {"type": "image_url", "image_url": {"url": f"data:{mime_type};base64,{b64}"}},
+                    ],
+                }
+            ],
+            "temperature": 0.05,
+            "max_tokens": int(max_tokens),
+            "stream": True,
+            "chat_template_kwargs": {"enable_thinking": False},
+        }
+        try:
+            async with self._get_client().stream(
+                "POST",
+                self._chat_url(),
+                headers=self._headers(),
+                json=payload,
+                timeout=timeout_sec,
+            ) as resp:
+                if resp.status_code != 200:
+                    body = await resp.aread()
+                    raise ProviderError(
+                        self.name,
+                        f"HTTP {resp.status_code}: {body.decode('utf-8', 'replace')[:240]}",
+                        resp.status_code,
+                    )
+                async for line in resp.aiter_lines():
+                    s = line.strip()
+                    if not s.startswith("data:"):
+                        continue
+                    chunk = s[5:].strip()
+                    if not chunk or chunk == "[DONE]":
+                        break
+                    try:
+                        obj = json.loads(chunk)
+                    except json.JSONDecodeError:
+                        continue
+                    choices = obj.get("choices") or []
+                    if not choices:
+                        continue
+                    piece = (choices[0].get("delta") or {}).get("content")
+                    if piece:
+                        yield str(piece)
+        except httpx.TimeoutException as exc:
+            raise ProviderError(self.name, f"Vision stream timed out after {timeout_sec}s: {exc}") from exc
+        except httpx.HTTPError as exc:
+            raise ProviderError(self.name, f"Vision stream network error: {exc}") from exc
+
     async def analyze_image(
         self,
         *,

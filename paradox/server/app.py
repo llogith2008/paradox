@@ -365,6 +365,7 @@ def create_app(
     grounder = HybridGrounder(atspi_lookup=_atspi_ground_lookup, vlm_lookup=_vlm_ground_lookup)
     duplex = DuplexRuntime(delta_stream=screen_mgr.delta_stream, on_event=hub.broadcast)
     node_bridge.duplex = duplex
+    _stt_breaker: dict[str, float] = {"gemini_skip_until": 0.0}
 
     async def _handle_node_audio(session: Any, meta: dict[str, Any], audio_bytes: bytes) -> None:
         try:
@@ -403,7 +404,13 @@ def create_app(
             }
             stt_res: dict[str, Any] | None = None
             gemini_prov = router.providers.get("gemini") if hasattr(router, "providers") else None
-            if gemini_prov is not None and gemini_prov.is_configured() and hasattr(gemini_prov, "transcribe_audio"):
+            gemini_stt_ok = time.monotonic() >= _stt_breaker["gemini_skip_until"]
+            if (
+                gemini_stt_ok
+                and gemini_prov is not None
+                and gemini_prov.is_configured()
+                and hasattr(gemini_prov, "transcribe_audio")
+            ):
                 try:
                     stt_model = (
                         settings.primary_model
@@ -415,7 +422,7 @@ def create_app(
                         audio_bytes=audio_bytes,
                         mime_type=mime_map.get(raw_fmt, "audio/wav"),
                         language_hint=stt_lang,
-                        timeout_sec=12.0,
+                        timeout_sec=8.0,
                     )
                     stt_res = {
                         "ok": True,
@@ -425,6 +432,10 @@ def create_app(
                         "latency_ms": g_resp.latency_ms,
                     }
                 except Exception as exc:
+                    err_l = str(exc).lower()
+                    if any(tok in err_l for tok in ("503", "unavailable", "timed out", "timeout", "429")):
+                        # Circuit-breaker: stop paying a multi-second Gemini timeout on every utterance.
+                        _stt_breaker["gemini_skip_until"] = time.monotonic() + 60.0
                     logger.warning("Gemini native audio STT failed (falling back to faster-whisper): %s", exc)
             if stt_res is None:
                 stt_res = await asyncio.to_thread(

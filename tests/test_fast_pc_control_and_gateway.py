@@ -284,3 +284,87 @@ def test_modal_qwen_provider_and_skydive_cursor_loop(monkeypatch: pytest.MonkeyP
     assert len(nb.batch_calls) == 1
     assert [s["action"] for s in nb.batch_calls[0]] == ["click", "type_text", "press_key"]
 
+
+def test_flashcua_ril_streaming_and_device_reuse(tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    import base64
+    from paradox.memory.context import _match_fast_path_plan
+    from paradox.planner.ril import parse_ril_command
+    from paradox.runtime.skydive_cursor import SkydiveCursorAgent, parse_ril_items
+    from paradox.server.auth import AuthStore
+
+    # 1. RIL verbs: move, drag, draw, done
+    assert parse_ril_command("move 250,500")["tool"] == "MOVE_MOUSE"
+    assert parse_ril_command("drag 100,200 300,400")["tool"] == "DRAG_MOUSE"
+    draw_cmd = parse_ril_command("draw 400,450 500,330 600,450 400,450")
+    assert draw_cmd is not None and draw_cmd["tool"] == "DRAW_PATH" and len(draw_cmd["args"]["points"]) == 4
+    done_cmd = parse_ril_command('done "House drawn"')
+    assert done_cmd is not None and done_cmd["tool"] == "DONE" and done_cmd["args"]["summary"] == "House drawn"
+    assert len(parse_ril_items('«open mspaint» «done "opened"»')) == 2
+
+    # 2. Cursor-first fast path uses 16-step budget
+    monkeypatch.setenv("PARADOX_CURSOR_FIRST", "1")
+    fp = _match_fast_path_plan("open ms paint and draw a house")
+    assert fp is not None and fp["steps"][0]["args"]["max_steps"] == 16
+
+    # 3. Streaming RIL dispatch + fused capture_after + Win+R launch + draw_path + live progress
+    nb = _StubNodeBridge()
+    capture_flags: list[bool] = []
+    fake_jpg_b64 = base64.b64encode(b"\xff\xd8\xff\xe0\x00\x10JFIF\xff\xd9").decode("ascii")
+
+    async def _fake_shot(**kwargs: Any):
+        return (True, b"\xff\xd8\xff\xd9", 1000, 1000, "live_stream:test", None)
+
+    async def _fake_batch(steps: list[dict[str, Any]], **kwargs: Any):
+        nb.batch_calls.append(list(steps))
+        capture_flags.append(bool(kwargs.get("capture_after")))
+        return {
+            "ok": True,
+            "device_id": nb.default_target,
+            "data": {
+                "ok": True,
+                "executed": len(steps),
+                "total": len(steps),
+                "screenshot": {"width": 1000, "height": 1000, "jpeg_b64": fake_jpg_b64},
+            },
+        }
+
+    nb.screenshot_bytes = _fake_shot  # type: ignore[attr-defined]
+    nb.call_batch = _fake_batch  # type: ignore[method-assign]
+
+    stream_turns = iter([
+        ['«open ', 'mspaint» ', '«draw 400,450 500,330 600,450»'],
+        ['«done "House drawn"»'],
+    ])
+
+    class _StreamingRouter:
+        last_vision_provider = "modal_qwen/qwen4-35b-a3b"
+
+        async def stream_analyze_image(self, **kwargs: Any):
+            for chunk in next(stream_turns):
+                yield chunk
+
+    progress_events: list[dict[str, Any]] = []
+
+    async def _on_step(evt: dict[str, Any]) -> None:
+        progress_events.append(evt)
+
+    agent = SkydiveCursorAgent(router=_StreamingRouter(), node_bridge=nb)
+    res = asyncio.run(agent.run_goal("open ms paint and draw a house", on_step=_on_step))
+    assert res["ok"] is True and res["done"] is True
+    assert len(nb.batch_calls) == 2
+    assert nb.batch_calls[0][0] == {"action": "press_key", "args": {"keys": "win+r"}}
+    assert nb.batch_calls[1][0]["action"] == "draw_path"
+    assert capture_flags == [False, True]
+    assert len(progress_events) == 2
+
+    # 4. Device pairing reuses device_id for same (device_name, os, arch) but rejects stolen pubkey
+    store = AuthStore(db_path=tmp_path / "auth.db")
+    k1 = base64.b64encode(bytes(range(32))).decode("ascii")
+    k2 = base64.b64encode(bytes(range(32, 64))).decode("ascii")
+    d1 = store.pair_device("LOGITH-PC", "windows", "x86_64", k1, ["batch_actions"])
+    d2 = store.pair_device("LOGITH-PC", "windows", "x86_64", k2, ["batch_actions"])
+    assert d2["device_id"] == d1["device_id"]
+    with pytest.raises(ValueError, match="already paired"):
+        store.pair_device("OTHER-PC", "linux", "x86_64", k2, [])
+
+

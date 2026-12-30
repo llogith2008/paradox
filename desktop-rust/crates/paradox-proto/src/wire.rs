@@ -320,4 +320,11 @@ pub enum NodeMessage {
         #[serde(default)]
         language: String,
     },
+    AgentProgress {
+        text: String,
+        #[serde(default)]
+        step: u32,
+        #[serde(default)]
+        max_steps: u32,
+    },
 }

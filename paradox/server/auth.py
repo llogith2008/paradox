@@ -732,30 +732,77 @@ class AuthStore:
             raise ValueError(str(exc)) from exc
         canonical_pub_b64 = b64_encode(raw_pub)
         clean_caps = [str(c)[:64] for c in (capabilities or [])][:64]
-        device_id = str(uuid.uuid4())
+        clean_os = str(os_name or "unknown")[:64]
+        clean_arch = str(arch or "unknown")[:32]
         now = _now_s()
 
         with self._lock, self._connect() as conn:
-            try:
-                conn.execute(
-                    """
-                    INSERT INTO paired_devices (device_id, device_name, os, arch, ed25519_pub_b64, capabilities_json, created_at, last_seen_at, revoked_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL)
-                    """,
-                    (
-                        device_id,
-                        clean_name,
-                        str(os_name or "unknown")[:64],
-                        str(arch or "unknown")[:32],
-                        canonical_pub_b64,
-                        json.dumps(clean_caps),
-                        now,
-                    ),
+            # Reject if another device name already owns this public key.
+            key_owner = conn.execute(
+                "SELECT device_id, device_name, os, arch, revoked_at FROM paired_devices WHERE ed25519_pub_b64 = ?",
+                (canonical_pub_b64,),
+            ).fetchone()
+            if key_owner is not None:
+                same_host = (
+                    str(key_owner["device_name"]) == clean_name
+                    and str(key_owner["os"]) == clean_os
+                    and str(key_owner["arch"]) == clean_arch
+                    and key_owner["revoked_at"] is None
                 )
-            except sqlite3.IntegrityError as exc:
-                raise ValueError("Device public key is already paired.") from exc
-            self._audit(conn, "device_paired", clean_name, f"device_id={device_id}", client_ip)
-            conn.commit()
+                if not same_host:
+                    raise ValueError("Device public key is already paired.")
+                device_id = str(key_owner["device_id"])
+                conn.execute(
+                    "UPDATE paired_devices SET capabilities_json = ?, last_seen_at = ? WHERE device_id = ?",
+                    (json.dumps(clean_caps), now, device_id),
+                )
+                self._audit(conn, "device_repaired", clean_name, f"device_id={device_id}", client_ip)
+                conn.commit()
+            else:
+                # Reuse an existing active device_id for the same (device_name, os, arch) so re-login
+                # updates its key in-place instead of minting duplicate rows and breaking active targets.
+                existing = conn.execute(
+                    """
+                    SELECT device_id FROM paired_devices
+                    WHERE device_name = ? AND os = ? AND arch = ? AND revoked_at IS NULL
+                    ORDER BY created_at DESC LIMIT 1
+                    """,
+                    (clean_name, clean_os, clean_arch),
+                ).fetchone()
+                if existing is not None:
+                    device_id = str(existing["device_id"])
+                    conn.execute(
+                        """
+                        UPDATE paired_devices
+                        SET ed25519_pub_b64 = ?, capabilities_json = ?, last_seen_at = ?
+                        WHERE device_id = ?
+                        """,
+                        (canonical_pub_b64, json.dumps(clean_caps), now, device_id),
+                    )
+                    self._audit(conn, "device_repaired", clean_name, f"device_id={device_id}", client_ip)
+                    conn.commit()
+                else:
+                    device_id = str(uuid.uuid4())
+                    try:
+                        conn.execute(
+                            """
+                            INSERT INTO paired_devices (device_id, device_name, os, arch, ed25519_pub_b64, capabilities_json, created_at, last_seen_at, revoked_at)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL)
+                            """,
+                            (
+                                device_id,
+                                clean_name,
+                                clean_os,
+                                clean_arch,
+                                canonical_pub_b64,
+                                json.dumps(clean_caps),
+                                now,
+                            ),
+                        )
+                    except sqlite3.IntegrityError as exc:
+                        raise ValueError("Device public key is already paired.") from exc
+                    self._audit(conn, "device_paired", clean_name, f"device_id={device_id}", client_ip)
+                    conn.commit()
 
         return {
             "device_id": device_id,

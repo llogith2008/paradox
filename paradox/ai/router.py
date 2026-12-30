@@ -286,6 +286,68 @@ class ModelRouter:
                     return
         raise ProviderError("router", "All AI stream providers failed: " + " | ".join(errors))
 
+    def _vision_attempts(self) -> list[tuple[str, str, bool]]:
+        return [
+            (self.settings.vision_provider, self.settings.vision_model, False),
+            ("modal_qwen", os.environ.get("LLM_MODEL", "").strip() or "qwen4-35b-a3b", True),
+            (self.settings.vision_fallback_provider, self.settings.vision_fallback_model, True),
+            ("gemini", "gemini-3.1-flash-lite", True),
+            ("nvidia", "nvidia/nemotron-3.5-super-vl-120b-a12b", True),
+        ]
+
+    async def stream_analyze_image(
+        self,
+        *,
+        prompt: str,
+        image_bytes: bytes,
+        mime_type: str = "image/jpeg",
+        max_tokens: int = 160,
+    ) -> AsyncIterator[str]:
+        """Stream vision tokens from the first healthy provider (non-streaming providers yield one chunk)."""
+        timeout = float(max(self.settings.request_timeout_sec, 25))
+        errors: list[str] = []
+        seen: set[tuple[str, str]] = set()
+        for prov_name, model_id, _is_fallback in self._vision_attempts():
+            if (prov_name, model_id) in seen:
+                continue
+            seen.add((prov_name, model_id))
+            provider = self.providers.get(prov_name)
+            if provider is None or not provider.is_configured():
+                errors.append(f"{prov_name}/{model_id}: not configured")
+                continue
+            self.last_vision_provider = f"{prov_name}/{model_id}"
+            stream_fn = getattr(provider, "stream_analyze_image", None)
+            emitted = False
+            try:
+                if stream_fn is not None:
+                    async for piece in stream_fn(
+                        model=model_id,
+                        prompt=prompt,
+                        image_bytes=image_bytes,
+                        mime_type=mime_type,
+                        timeout_sec=timeout,
+                        max_tokens=max_tokens,
+                    ):
+                        emitted = True
+                        yield piece
+                else:
+                    resp = await provider.analyze_image(
+                        model=model_id,
+                        prompt=prompt,
+                        image_bytes=image_bytes,
+                        mime_type=mime_type,
+                        timeout_sec=timeout,
+                    )
+                    emitted = True
+                    yield resp.text
+                return
+            except ProviderError as exc:
+                logger.warning("Vision stream attempt failed (%s/%s): %s", prov_name, model_id, exc)
+                errors.append(str(exc))
+                if emitted:
+                    return
+        raise ProviderError("router", "All vision providers failed: " + " | ".join(errors))
+
     async def analyze_image(
         self,
         *,
@@ -295,13 +357,7 @@ class ModelRouter:
     ) -> ModelResponse:
         """Analyze an image using primary vision model with automatic fallback."""
         timeout = float(max(self.settings.request_timeout_sec, 30))
-        attempts = [
-            (self.settings.vision_provider, self.settings.vision_model, False),
-            ("modal_qwen", os.environ.get("LLM_MODEL", "").strip() or "qwen4-35b-a3b", True),
-            (self.settings.vision_fallback_provider, self.settings.vision_fallback_model, True),
-            ("gemini", "gemini-3.1-flash-lite", True),
-            ("nvidia", "nvidia/nemotron-3.5-super-vl-120b-a12b", True),
-        ]
+        attempts = self._vision_attempts()
         errors: list[str] = []
         seen: set[tuple[str, str]] = set()
         for prov_name, model_id, is_fallback in attempts:

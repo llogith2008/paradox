@@ -209,11 +209,25 @@ class VoiceSettings:
 class ParadoxSettings:
     """Persisted runtime settings for PARADOX."""
 
-    primary_provider: str = os.environ.get("PARADOX_DEFAULT_PROVIDER", "gemini")
-    primary_model: str = os.environ.get("PARADOX_DEFAULT_MODEL", "gemini-3.1-flash-lite")
-    fallback_provider: str = os.environ.get("PARADOX_FALLBACK_PROVIDER", "nvidia")
+    primary_provider: str = os.environ.get(
+        "PARADOX_DEFAULT_PROVIDER",
+        "modal_qwen" if os.environ.get("MODAL_BASE_URL", "").strip() else "gemini",
+    )
+    primary_model: str = os.environ.get(
+        "PARADOX_DEFAULT_MODEL",
+        (os.environ.get("LLM_MODEL", "").strip() or "qwen4-35b-a3b")
+        if os.environ.get("MODAL_BASE_URL", "").strip()
+        else "gemini-3.1-flash-lite",
+    )
+    fallback_provider: str = os.environ.get(
+        "PARADOX_FALLBACK_PROVIDER",
+        "gemini" if os.environ.get("MODAL_BASE_URL", "").strip() else "nvidia",
+    )
     fallback_model: str = os.environ.get(
-        "PARADOX_FALLBACK_MODEL", "nvidia/nemotron-3.5-super-vl-120b-a12b"
+        "PARADOX_FALLBACK_MODEL",
+        "gemini-3.1-flash-lite"
+        if os.environ.get("MODAL_BASE_URL", "").strip()
+        else "nvidia/nemotron-3.5-super-vl-120b-a12b",
     )
     vision_provider: str = os.environ.get(
         "PARADOX_VISION_PROVIDER",

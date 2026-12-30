@@ -125,6 +125,7 @@ pub struct ParadoxAppState {
     cursor_overlay_enabled: bool,
     auto_speak: bool,
     always_on_mic: bool,
+    prompt_focused: bool,
     capture_exclusion_attempts: u8,
     capture_excluded: bool,
     voice_state: VoiceUiState,
@@ -196,13 +197,14 @@ impl ParadoxAppState {
             chat_busy: false,
             cursor_overlay_enabled: true,
             auto_speak: true,
-            always_on_mic: true,
+            always_on_mic: false,
+            prompt_focused: false,
             capture_exclusion_attempts: 0,
             capture_excluded: false,
             voice_state: VoiceUiState::Idle,
             voice_lang: DEFAULT_VOICE_LANG.to_string(),
             audio_status: "Ready".to_string(),
-            last_caption: "Auto-mic ON — talk or type".to_string(),
+            last_caption: "Ready — type or press Ctrl+Space".to_string(),
             overlay_hidden_since: None,
             ptt_key_held: false,
             ptt_started_on_press: false,
@@ -503,6 +505,7 @@ impl ParadoxApp {
                     | NodeEvent::OverlayTrail { .. }
                     | NodeEvent::VoiceTranscript { .. }
                     | NodeEvent::ChatReply { .. }
+                    | NodeEvent::AgentProgress { .. }
                     | NodeEvent::AudioReceived { .. } => {}
                     NodeEvent::WindowVisibility { visible, reason } => {
                         let msg = if visible {
@@ -601,6 +604,16 @@ impl ParadoxApp {
                             format!("{text} ({language})")
                         };
                         self.state.push_log(LogLevel::Success, "CHAT", display);
+                    }
+                }
+                UiEvent::AgentProgress {
+                    text,
+                    step: _,
+                    max_steps: _,
+                } => {
+                    if !text.trim().is_empty() {
+                        self.state.last_caption = text.clone();
+                        self.state.push_log(LogLevel::Info, "STEP", text);
                     }
                 }
                 UiEvent::AudioStatus(msg) => {
@@ -1121,25 +1134,49 @@ impl ParadoxApp {
                 );
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let mic_btn = voice_mic_button(self.state.voice_state, ui.input(|i| i.time));
-                        if ui.add(mic_btn).clicked() {
-                            self.toggle_voice_record();
-                        }
-                        let send_clicked = ui.button("Send").clicked();
-                        let resp = ui.add(
-                            egui::TextEdit::singleline(&mut self.state.prompt_input)
-                                .desired_width(ui.available_width())
-                                .hint_text("Message Paradox…"),
-                        );
-                        let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                        if (enter || send_clicked) && !self.state.prompt_input.trim().is_empty() {
-                            let msg = std::mem::take(&mut self.state.prompt_input);
-                            self.state
-                                .push_log(LogLevel::Info, "You", msg.clone());
-                            self.worker.send(UiCommand::SendChat { message: msg });
-                        }
-                    });
+                    let row_w = ui.available_width();
+                    let spacing = ui.spacing().item_spacing.x;
+                    let mic_w = 96.0_f32;
+                    let send_w = 64.0_f32;
+                    let input_w = (row_w - mic_w - send_w - spacing * 2.0).max(120.0);
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.state.prompt_input)
+                            .desired_width(input_w)
+                            .hint_text("Message Paradox…"),
+                    );
+                    let focused = resp.has_focus();
+                    if focused != self.state.prompt_focused {
+                        self.state.prompt_focused = focused;
+                        self.worker.send(UiCommand::SetTypingActive(focused));
+                    }
+                    let send_btn = egui::Button::new(
+                        RichText::new(if self.state.chat_busy { "…" } else { "Send" })
+                            .strong()
+                            .color(Color32::WHITE),
+                    )
+                    .fill(ACCENT_CYAN)
+                    .corner_radius(CornerRadius::same(8))
+                    .min_size(egui::vec2(send_w, 27.0));
+                    let send_clicked = ui.add_enabled(!self.state.chat_busy, send_btn).clicked();
+                    let mic_btn = voice_mic_button_sized(
+                        self.state.voice_state,
+                        ui.input(|i| i.time),
+                        [mic_w, 27.0],
+                    );
+                    if ui.add(mic_btn).clicked() {
+                        self.toggle_voice_record();
+                    }
+                    let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                    if (enter || send_clicked)
+                        && !self.state.chat_busy
+                        && !self.state.prompt_input.trim().is_empty()
+                    {
+                        let msg = std::mem::take(&mut self.state.prompt_input);
+                        self.state.chat_busy = true;
+                        self.state.last_caption = msg.clone();
+                        self.state.push_log(LogLevel::Info, "You", msg.clone());
+                        self.worker.send(UiCommand::SendChat { message: msg });
+                    }
                 });
             });
 
@@ -1551,6 +1588,11 @@ impl ParadoxApp {
                                 .desired_width(ui.available_width())
                                 .hint_text("Ask or give a command (Enter to send)…"),
                         );
+                        let focused = resp.has_focus();
+                        if focused != self.state.prompt_focused {
+                            self.state.prompt_focused = focused;
+                            self.worker.send(UiCommand::SetTypingActive(focused));
+                        }
                         let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                         if (enter || send_clicked)
                             && !self.state.chat_busy

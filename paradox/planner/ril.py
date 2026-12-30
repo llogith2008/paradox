@@ -29,8 +29,18 @@ _SUPPORTED_VERBS = frozenset(
         "url",
         "shot",
         "wait",
+        "move",
+        "drag",
+        "draw",
+        "done",
     }
 )
+
+_POINT_RE = re.compile(r"(-?\d+)\s*,\s*(-?\d+)")
+
+
+def _parse_points(arg_str: str) -> list[list[int]]:
+    return [[int(m.group(1)), int(m.group(2))] for m in _POINT_RE.finditer(arg_str or "")]
 
 
 def _strip_quotes(raw: str) -> str:
@@ -111,6 +121,31 @@ def parse_ril_command(body: str) -> dict[str, Any] | None:
     if verb == "shot":
         return {"tool": "SCREENSHOT", "args": {}, "reason": "RIL screenshot"}
 
+    if verb == "move":
+        pts = _parse_points(arg_str)
+        if len(pts) != 1:
+            return None
+        return {"tool": "MOVE_MOUSE", "args": {"x": pts[0][0], "y": pts[0][1]}, "reason": "RIL move"}
+
+    if verb == "drag":
+        pts = _parse_points(arg_str)
+        if len(pts) != 2:
+            return None
+        return {
+            "tool": "DRAG_MOUSE",
+            "args": {"x1": pts[0][0], "y1": pts[0][1], "x2": pts[1][0], "y2": pts[1][1]},
+            "reason": "RIL drag",
+        }
+
+    if verb == "draw":
+        pts = _parse_points(arg_str)
+        if len(pts) < 2:
+            return None
+        return {"tool": "DRAW_PATH", "args": {"points": pts[:256]}, "reason": "RIL draw"}
+
+    if verb == "done":
+        return {"tool": "DONE", "args": {"summary": _strip_quotes(arg_str)}, "reason": "RIL done"}
+
     if verb == "wait":
         ms = 250
         if arg_str and re.fullmatch(r"\d+", arg_str):
@@ -128,7 +163,7 @@ def parse_ril_plan(text: str) -> dict[str, Any] | None:
     steps: list[dict[str, Any]] = []
     for m in _RIL_CMD_RE.finditer(raw):
         step = parse_ril_command(m.group(1))
-        if step is not None:
+        if step is not None and step["tool"] != "DONE":
             steps.append(step)
     if not steps:
         return None
@@ -146,7 +181,8 @@ def ril_instructions() -> str:
         "\n- For ultra-fast single-step desktop reflexes (when NOT headless), you may output bare PARADOX-RIL "
         "commands on the very first character (much shorter/faster than JSON):\n"
         "  «click 512,340» | «rclick 512,340» | «dclick 512,340» | «type \"hello\"» | «type! \"search\"» | "
-        "«key ctrl+l» | «scroll down 3» | «open chromium» | «url https://example.com» | «shot»\n"
+        "«key ctrl+l» | «scroll down 3» | «move 512,340» | «drag 100,200 300,400» | «open chromium» | "
+        "«url https://example.com» | «shot»\n"
         "  Use full ```paradox-plan``` JSON for complex multi-step DAGs or non-reflex tools."
     )
 
