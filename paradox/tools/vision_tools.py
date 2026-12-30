@@ -1127,6 +1127,33 @@ def register_vision_tools(
             data={"device_id": res.get("device_id", ""), **data},
         )
 
+    async def skydive_cursor_task(goal: str, max_steps: int = 8) -> ToolResult:
+        if not goal.strip():
+            return ToolResult(ok=False, tool="SKYDIVE_CURSOR_TASK", summary="Goal cannot be empty.", error="Empty goal.")
+        if not _use_laptop():
+            return ToolResult(
+                ok=False,
+                tool="SKYDIVE_CURSOR_TASK",
+                summary="SKYDIVE_CURSOR_TASK requires a connected paired target PC.",
+                error="No paired target PC connected.",
+            )
+        blocked = _require_laptop("SKYDIVE_CURSOR_TASK")
+        if blocked is not None:
+            return blocked
+        from paradox.runtime.skydive_cursor import SkydiveCursorAgent
+
+        agent = SkydiveCursorAgent(router=router, node_bridge=node_bridge)
+        res = await agent.run_goal(goal.strip(), max_steps=max(1, min(16, int(max_steps))))
+        if not res.get("ok"):
+            err = str(res.get("error") or "Skydive cursor task failed.")
+            return ToolResult(ok=False, tool="SKYDIVE_CURSOR_TASK", summary=err, error=err, data=res)
+        return ToolResult(
+            ok=True,
+            tool="SKYDIVE_CURSOR_TASK",
+            summary=str(res.get("summary") or f"Completed cursor task '{goal}'."),
+            data=res,
+        )
+
     async def scroll_screen(direction: str = "down", steps: int = 3) -> ToolResult:
         if _use_laptop():
             blocked = _require_laptop("SCROLL")
@@ -1410,6 +1437,16 @@ def register_vision_tools(
             parameters={"steps": "list of {action, args} objects", "stop_on_error": "true/false (default true)", "capture_after": "true/false capture final screenshot"},
             required_params=("steps",),
             handler=batch_input,
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="SKYDIVE_CURSOR_TASK",
+            category="input",
+            description="Skydive-style closed-loop CURSOR-ONLY visual desktop controller powered by Qwen4-35B-A3B / vision model (sees screen -> smoothly moves cursor -> clicks/drags/types/scrolls -> verifies until goal is complete)",
+            parameters={"goal": "desktop task to accomplish using visible cursor & keyboard actions", "max_steps": "maximum visual-motor iterations (default 8, max 16)"},
+            required_params=("goal",),
+            handler=skydive_cursor_task,
         )
     )
     registry.register(

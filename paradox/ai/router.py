@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import random
 import time
 from collections.abc import AsyncIterator
@@ -15,6 +16,7 @@ from paradox.ai.circuit_breaker import ProviderHealthTracker
 from paradox.ai.custom_provider import CustomEndpointProvider
 from paradox.ai.gemini_provider import GeminiProvider
 from paradox.ai.groq_provider import GroqProvider
+from paradox.ai.modal_qwen_provider import ModalQwenProvider
 from paradox.ai.nvidia_provider import NvidiaProvider
 from paradox.config import MODEL_CATALOG, ParadoxSettings, ModelSpec, get_api_keys
 
@@ -29,6 +31,13 @@ class ModelRouter:
         keys = get_api_keys()
         self.health = ProviderHealthTracker()
         self.providers: dict[str, AIProvider] = {
+            "modal_qwen": ModalQwenProvider(
+                base_url=keys.get("modal_base_url", ""),
+                api_key=keys.get("modal_api_key", ""),
+                proxy_token_id=keys.get("modal_proxy_token_id", ""),
+                proxy_token_secret=keys.get("modal_proxy_token_secret", ""),
+                default_model=keys.get("llm_model", "") or "qwen4-35b-a3b",
+            ),
             "gemini": GeminiProvider(keys["gemini"]),
             "nvidia": NvidiaProvider(keys["nvidia"]),
             "groq": GroqProvider(keys.get("groq", "")),
@@ -288,6 +297,7 @@ class ModelRouter:
         timeout = float(max(self.settings.request_timeout_sec, 30))
         attempts = [
             (self.settings.vision_provider, self.settings.vision_model, False),
+            ("modal_qwen", os.environ.get("LLM_MODEL", "").strip() or "qwen4-35b-a3b", True),
             (self.settings.vision_fallback_provider, self.settings.vision_fallback_model, True),
             ("gemini", "gemini-3.1-flash-lite", True),
             ("nvidia", "nvidia/nemotron-3.5-super-vl-120b-a12b", True),

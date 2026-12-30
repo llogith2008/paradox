@@ -336,6 +336,25 @@ fn move_mouse_abs(x: i32, y: i32) -> Result<(), PlatformError> {
     Ok(())
 }
 
+/// Smoothly glide the real Win32 cursor across the screen in ~24ms (Skydive-style visible motion)
+/// when moving across >40px, improving hover hit-testing and visual trackability.
+fn glide_mouse_abs(x: i32, y: i32) -> Result<(), PlatformError> {
+    let mut start = POINT { x, y };
+    if unsafe { GetCursorPos(&mut start) } != 0 {
+        let dx = (x - start.x).abs();
+        let dy = (y - start.y).abs();
+        if dx.max(dy) > 40 {
+            let steps = 6u32;
+            for (px, py) in interpolate_segment(start.x, start.y, x, y, steps) {
+                move_mouse_abs(px, py)?;
+                thread::sleep(Duration::from_millis(4));
+            }
+            return Ok(());
+        }
+    }
+    move_mouse_abs(x, y)
+}
+
 /// RAII guard guaranteeing a pressed mouse button is released even on intermediate error.
 struct MouseButtonGuard {
     up_flag: u32,
@@ -759,8 +778,8 @@ impl PlatformBackend for WindowsPlatform {
         } else {
             CLICK_DOWN_SETTLE
         };
-        // Move and settle first so WinUI3/UWP, Electron, and browser hit-testing registers hover.
-        move_mouse_abs(x, y)?;
+        // Smoothly glide cursor so hover hit-testing and visual Skydive tracking work cleanly.
+        glide_mouse_abs(x, y)?;
         thread::sleep(hover_settle);
         let guard = MouseButtonGuard::press(down, up)?;
         thread::sleep(down_settle);
@@ -775,7 +794,7 @@ impl PlatformBackend for WindowsPlatform {
     }
 
     fn move_mouse(&self, x: i32, y: i32) -> Result<(), PlatformError> {
-        move_mouse_abs(x, y)
+        glide_mouse_abs(x, y)
     }
 
     fn scroll(&self, dir: ScrollDir, amount: i32) -> Result<(), PlatformError> {

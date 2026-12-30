@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import time
 from collections.abc import AsyncIterator
@@ -132,6 +133,11 @@ def _match_fast_path_plan(text: str) -> dict[str, Any] | None:
         return {"goal": f"Calculate {m_calc.group(1).strip()}", "steps": [{"tool": "CALC_CONVERT", "args": {"expression": m_calc.group(1).strip()}, "reason": "Fast-path calculator"}]}
     m_open = _FAST_OPEN_APP_RE.match(q)
     if m_open:
+        if os.environ.get("PARADOX_CURSOR_FIRST", "").strip() == "1":
+            return {
+                "goal": q,
+                "steps": [{"tool": "SKYDIVE_CURSOR_TASK", "args": {"goal": q, "max_steps": 6}, "reason": "Cursor-first Skydive execution"}],
+            }
         app_q = m_open.group(1).strip()
         app_low = app_q.lower()
         words = app_low.split()

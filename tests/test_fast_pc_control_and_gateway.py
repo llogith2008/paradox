@@ -236,3 +236,51 @@ def test_pc_gateway_rest_and_mcp_endpoints(tmp_path: Path, monkeypatch: pytest.M
             json={"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "pc_terminal", "arguments": {"command": "pwd"}}},
         )
         assert call_r.status_code == 200 and call_r.json()["result"]["isError"] is False
+
+
+def test_modal_qwen_provider_and_skydive_cursor_loop(monkeypatch: pytest.MonkeyPatch) -> None:
+    from paradox.ai.base import ModelResponse
+    from paradox.ai.modal_qwen_provider import ModalQwenProvider
+    from paradox.memory.context import _match_fast_path_plan
+    from paradox.runtime.skydive_cursor import SkydiveCursorAgent
+
+    # 1. ModalQwenProvider sends Modal Proxy Auth headers & Bearer token
+    prov = ModalQwenProvider(
+        base_url="https://example.modal.direct",
+        api_key="mk-test",
+        proxy_token_id="wk-id",
+        proxy_token_secret="ws-sec",
+        default_model="qwen4-35b-a3b",
+    )
+    assert prov.is_configured() is True
+    hdrs = prov._headers()
+    assert hdrs["Authorization"] == "Bearer mk-test"
+    assert hdrs["Modal-Key"] == "wk-id"
+    assert hdrs["Modal-Secret"] == "ws-sec"
+
+    # 2. Cursor-first mode routes "open chrome" to SKYDIVE_CURSOR_TASK
+    monkeypatch.setenv("PARADOX_CURSOR_FIRST", "1")
+    fp = _match_fast_path_plan("open chrome")
+    assert fp is not None and fp["steps"][0]["tool"] == "SKYDIVE_CURSOR_TASK"
+
+    # 3. SkydiveCursorAgent runs closed-loop click/batch -> done
+    nb = _StubNodeBridge()
+    async def _fake_shot(**kwargs: Any):
+        return (True, b"\xff\xd8\xff\xd9", 1920, 1080, "live_stream:test", None)
+    nb.screenshot_bytes = _fake_shot  # type: ignore[attr-defined]
+
+    replies = iter([
+        ModelResponse(text='{"action":"batch","actions":[{"action":"click","x":500,"y":500},{"action":"type","text":"hi","press_enter":true}]}', provider="modal_qwen", model="qwen4-35b-a3b", latency_ms=120),
+        ModelResponse(text='{"action":"done","summary":"Clicked and typed hi"}', provider="modal_qwen", model="qwen4-35b-a3b", latency_ms=90),
+    ])
+
+    class _FakeRouter:
+        async def analyze_image(self, **kwargs: Any) -> ModelResponse:
+            return next(replies)
+
+    agent = SkydiveCursorAgent(router=_FakeRouter(), node_bridge=nb)  # type: ignore[arg-type]
+    res = asyncio.run(agent.run_goal("click box and type hi", max_steps=4))
+    assert res["ok"] is True and res["done"] is True
+    assert len(nb.batch_calls) == 1
+    assert [s["action"] for s in nb.batch_calls[0]] == ["click", "type_text", "press_key"]
+

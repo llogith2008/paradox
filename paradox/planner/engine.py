@@ -48,6 +48,7 @@ _STEP_REF_RE = re.compile(r"\$([a-zA-Z_][a-zA-Z0-9_]*)(?:\.([a-zA-Z0-9_\[\].-]+)
 _SERIAL_TOOLS = {
     "CLICK_SCREEN",
     "BATCH_INPUT",
+    "SKYDIVE_CURSOR_TASK",
     "DRAG_MOUSE",
     "DRAW_PATH",
     "TYPE_TEXT",
@@ -385,6 +386,7 @@ def planner_instructions() -> str:
         "- Split compound desktop requests into clean atomic steps — NEVER pass a full sentence as app_name! For example:\n"
         "  * 'open chrome and search youtube' -> OPEN_APP(app_name='chrome'), WAIT_SETTLE(ms=800), OPEN_URL(url='https://www.youtube.com') (or YOUTUBE_SEARCH).\n"
         "  * 'open whatsapp and send hi logith' -> OPEN_APP(app_name='whatsapp'), WAIT_SETTLE(ms=1200), VISION_ANALYSIS, then CLICK_SCREEN/TYPE_TEXT + PRESS_KEY('enter').\n"
+        "- CURSOR-FIRST POLICY (Skydive Mode): Whenever a paired target PC is connected and the user asks for ANY desktop/GUI action (opening apps from taskbar/Start/desktop, clicking buttons, searching in browser, filling forms, scrolling, switching tabs, interacting with apps), ALWAYS use SKYDIVE_CURSOR_TASK(goal=...) or explicit cursor actions (MOVE_MOUSE, CLICK_SCREEN, BATCH_INPUT, DRAG_MOUSE, TYPE_TEXT, PRESS_KEY, SCROLL) FIRST — do NOT bypass the cursor with hidden background shell launches unless cursor control fails or the user explicitly asks for a terminal command.\n"
         "- Use MOVE_MOUSE(x, y) to move the cursor directly, CLICK_SCREEN(target=..., or x/y, button='left'|'right'|'double', fast=true), BATCH_INPUT(steps=[...]) for multi-step cursor/keyboard sequences in one round-trip, SCROLL(direction, steps), TYPE_TEXT(text), and PRESS_KEY(keys).\n"
         "- Use RUN_TERMINAL(command=..., session_id='default', cwd=...) to run shell/PowerShell/bash commands directly on the paired target PC (persistent working directory; read-only commands execute immediately, mutating commands ask confirmation, catastrophic commands are blocked).\n"
         "- Use DRAG_MOUSE / DRAW_PATH for drawing, painting, sliders, or canvas shapes (NEVER use TYPE_TEXT to pretend to draw, and NEVER call BLENDER_LIVE/BLENDER_CREATE for 2D Paint drawings — only for explicit Blender/3D requests!). For Paint/canvas tasks, FIRST call VISION_ANALYSIS and read the exact `canvas_bounds` ([x_min, y_min, x_max, y_max]) returned in its output — keep ALL draw/click coordinates strictly inside those measured canvas bounds with at least 20px margin from every edge (never guess coordinates!).\n"

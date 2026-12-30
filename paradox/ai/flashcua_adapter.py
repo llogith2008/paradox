@@ -30,16 +30,33 @@ class FlashCUAWorkerConfig:
 
     base_url: str = ""
     api_key: str = ""
+    proxy_token_id: str = ""
+    proxy_token_secret: str = ""
     model: str = "qwen4-35b-a3b"
     timeout_sec: float = 10.0
     jpeg_quality: int = 80
 
     @classmethod
     def from_env(cls) -> "FlashCUAWorkerConfig":
+        base = (
+            os.environ.get("FLASHCUA_BASE_URL", "").strip()
+            or os.environ.get("MODAL_BASE_URL", "").strip()
+        ).rstrip("/")
+        key = (
+            os.environ.get("FLASHCUA_API_KEY", "").strip()
+            or os.environ.get("MODAL_API_KEY", "").strip()
+        )
+        model = (
+            os.environ.get("FLASHCUA_MODEL", "").strip()
+            or os.environ.get("LLM_MODEL", "").strip()
+            or "qwen4-35b-a3b"
+        )
         return cls(
-            base_url=os.environ.get("FLASHCUA_BASE_URL", "").strip().rstrip("/"),
-            api_key=os.environ.get("FLASHCUA_API_KEY", "").strip(),
-            model=os.environ.get("FLASHCUA_MODEL", "qwen4-35b-a3b").strip() or "qwen4-35b-a3b",
+            base_url=base,
+            api_key=key,
+            proxy_token_id=os.environ.get("MODAL_PROXY_TOKEN_ID", "").strip(),
+            proxy_token_secret=os.environ.get("MODAL_PROXY_TOKEN_SECRET", "").strip(),
+            model=model,
             timeout_sec=float(os.environ.get("FLASHCUA_TIMEOUT_SEC", "10.0") or 10.0),
             jpeg_quality=max(40, min(95, int(os.environ.get("FLASHCUA_JPEG_QUALITY", "80") or 80))),
         )
@@ -107,6 +124,10 @@ class FlashCUAWorker:
         hdrs = {"Content-Type": "application/json"}
         if self.config.api_key:
             hdrs["Authorization"] = f"Bearer {self.config.api_key}"
+        if self.config.proxy_token_id:
+            hdrs["Modal-Key"] = self.config.proxy_token_id
+        if self.config.proxy_token_secret:
+            hdrs["Modal-Secret"] = self.config.proxy_token_secret
         return hdrs
 
     async def check_health(self, timeout_sec: float = 4.0) -> dict[str, Any]:

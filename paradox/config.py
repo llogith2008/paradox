@@ -45,6 +45,13 @@ class ModelSpec:
 
 MODEL_CATALOG: list[ModelSpec] = [
     ModelSpec(
+        id="qwen4-35b-a3b",
+        provider="modal_qwen",
+        label="Qwen4 35B-A3B (Modal High-End Vision + Skydive Brain)",
+        role="vision",
+        description="Self-hosted multimodal Qwen4-35B-A3B on Modal (text + vision grounding + fast Skydive cursor control).",
+    ),
+    ModelSpec(
         id="gemini-helium-low",
         provider="antigravity",
         label="Antigravity · Gemini Helium (Low, Fast)",
@@ -208,10 +215,18 @@ class ParadoxSettings:
     fallback_model: str = os.environ.get(
         "PARADOX_FALLBACK_MODEL", "nvidia/nemotron-3.5-super-vl-120b-a12b"
     )
-    vision_provider: str = os.environ.get("PARADOX_VISION_PROVIDER", "gemini")
-    vision_model: str = os.environ.get("PARADOX_VISION_MODEL", "gemini-3.1-flash-lite")
-    vision_fallback_provider: str = "nvidia"
-    vision_fallback_model: str = "nvidia/nemotron-3.5-super-vl-120b-a12b"
+    vision_provider: str = os.environ.get(
+        "PARADOX_VISION_PROVIDER",
+        "modal_qwen" if os.environ.get("MODAL_BASE_URL", "").strip() else "gemini",
+    )
+    vision_model: str = os.environ.get(
+        "PARADOX_VISION_MODEL",
+        (os.environ.get("LLM_MODEL", "").strip() or "qwen4-35b-a3b")
+        if os.environ.get("MODAL_BASE_URL", "").strip()
+        else "gemini-3.1-flash-lite",
+    )
+    vision_fallback_provider: str = "gemini"
+    vision_fallback_model: str = "gemini-3.1-flash-lite"
     temperature: float = 0.65
     max_context_turns: int = 14
     request_timeout_sec: int = 25
@@ -248,6 +263,11 @@ def get_api_keys() -> dict[str, str]:
         "groq": os.environ.get("GROQ_API_KEY", "").strip(),
         "apex_mind": os.environ.get("APEX_MIND_API_KEY", "").strip(),
         "apex_mind_base_url": os.environ.get("APEX_MIND_BASE_URL", "").strip(),
+        "modal_base_url": os.environ.get("MODAL_BASE_URL", "").strip(),
+        "modal_api_key": os.environ.get("MODAL_API_KEY", "").strip(),
+        "modal_proxy_token_id": os.environ.get("MODAL_PROXY_TOKEN_ID", "").strip(),
+        "modal_proxy_token_secret": os.environ.get("MODAL_PROXY_TOKEN_SECRET", "").strip(),
+        "llm_model": os.environ.get("LLM_MODEL", "").strip(),
     }
 
 

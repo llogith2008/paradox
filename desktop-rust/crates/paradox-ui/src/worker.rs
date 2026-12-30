@@ -459,9 +459,15 @@ async fn worker_loop(
                     let api = AuthClient::new(&url).map_err(|e| e.to_string())?;
                     let key_info = api.server_key().await.map_err(|e| e.to_string())?;
 
-                    // Hard-block any server key drift from the fingerprint the user reviewed & pinned.
+                    // Auto-pin server Ed25519 key on streamlined username/password sign-in,
+                    // while still rejecting key drift if an explicit fingerprint was pinned.
+                    let effective_pub_b64 = if pinned_pub_b64.trim().is_empty() {
+                        key_info.server_ed25519_pub_b64.clone()
+                    } else {
+                        pinned_pub_b64.clone()
+                    };
                     let pinned_pub =
-                        decode_ed25519_pub_b64(&pinned_pub_b64).map_err(|e| e.to_string())?;
+                        decode_ed25519_pub_b64(&effective_pub_b64).map_err(|e| e.to_string())?;
                     let expected_fp = fingerprint_hex(&pinned_pub);
                     if !expected_fingerprint.trim().is_empty()
                         && !expected_fingerprint.eq_ignore_ascii_case(&expected_fp)
@@ -477,7 +483,7 @@ async fn worker_loop(
                         );
                     }
 
-                    if bootstrap {
+                    if bootstrap || !key_info.bootstrapped {
                         api.bootstrap(&username, &password)
                             .await
                             .map_err(|e| e.to_string())?;
