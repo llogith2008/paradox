@@ -47,6 +47,8 @@ class PlannedStep:
 _STEP_REF_RE = re.compile(r"\$([a-zA-Z_][a-zA-Z0-9_]*)(?:\.([a-zA-Z0-9_\[\].-]+))?")
 _SERIAL_TOOLS = {
     "CLICK_SCREEN",
+    "DRAG_MOUSE",
+    "DRAW_PATH",
     "TYPE_TEXT",
     "PRESS_KEY",
     "SCROLL",
@@ -294,6 +296,10 @@ def planner_instructions() -> str:
         "  * 'open chrome and search youtube' -> OPEN_APP(app_name='chrome'), WAIT_SETTLE(ms=800), OPEN_URL(url='https://www.youtube.com') (or YOUTUBE_SEARCH).\n"
         "  * 'open whatsapp and send hi logith' -> OPEN_APP(app_name='whatsapp'), WAIT_SETTLE(ms=1200), VISION_ANALYSIS, then CLICK_SCREEN/TYPE_TEXT + PRESS_KEY('enter').\n"
         "- Use MOVE_MOUSE(x, y) to move the cursor directly, CLICK_SCREEN(target=..., or x/y, button='left'|'right'|'double'), SCROLL(direction, steps), TYPE_TEXT(text), and PRESS_KEY(keys).\n"
+        "- Use DRAG_MOUSE / DRAW_PATH for drawing, painting, sliders, or canvas shapes (NEVER use TYPE_TEXT to pretend to draw!).\n"
+        "- When opening a URL in the user's active browser on a paired laptop, use OPEN_APP(app_name='chrome', target='https://...') OR focus browser (SWITCH_WINDOW), press ctrl+l, then TYPE_TEXT + PRESS_KEY('enter') — do NOT use BROWSER_INTERACT (cloud VM Playwright) unless the user asks to scrape/research data.\n"
+        "- If SCREENSHOT or CLICK_SCREEN shows the PARADOX companion window or wrong app covering the target, call SWITCH_WINDOW (e.g. 'Paint') before retrying.\n"
+        "- Never claim a drawing or visual UI change succeeded if screen_changed is false or without verifying via VISION_ANALYSIS!\n"
         "- When context says 'Architecture: Cloud Brain + Paired Laptop Body', ALL desktop/cursor/keyboard/app/URL/clipboard/file actions target ONLY the paired laptop — never emit cloud-VM-only Linux tools (APP_INSPECT_UI, MEDIA_CONTROL, TRAY_LAUNCH, HOTKEY_SETUP, AUDIO_ECHO_FILTER, FOCUS_MODE, WORKSPACE_PROFILE). If the laptop is DISCONNECTED, tell the user to reconnect the desktop companion instead of calling desktop tools.\n"
         "- Never call CLI_HUB_INSTALL to install Linux GUI desktop apps (Chromium, Chrome, Firefox, Files, VS Code, etc.) — CLI_HUB_INSTALL only installs HKUDS/CLI-Anything Python wrappers listed by CLI_HUB_SEARCH.\n"
         "- If system telemetry shows 'Mode: Headless (no GUI desktop)', do NOT emit GUI/desktop tools (OPEN_APP, APP_OPEN_TARGET, OPEN_SYSTEM_SETTINGS, OPEN_FILE, TYPE_TEXT, CLICK_SCREEN, SCREENSHOT); use headless tools instead (FIND_FILE, READ_TEXT_FILE, CREATE_DOCUMENT, CODE_EXEC with arg 'code', SYSTEM_INFO, WEB_SEARCH, READ_WEBPAGE, BROWSE_PAGE), and explain honestly when a desktop GUI action is unavailable in this container.\n"

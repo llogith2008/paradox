@@ -8,6 +8,12 @@ use crate::command::{DEFAULT_CMD_TIMEOUT_MS, MAX_CMD_TIMEOUT_MS};
 use crate::{MouseButton, PlatformBackend, PlatformError, ScrollDir};
 
 const MAX_COORD: i64 = 32_767;
+const MAX_STEPS: i64 = 200;
+const MIN_PATH_POINTS: usize = 2;
+const MAX_PATH_POINTS: usize = 500;
+const DEFAULT_DRAG_STEPS: u32 = 20;
+const DEFAULT_DRAW_STEPS: u32 = 8;
+const MAX_QUERY_BYTES: usize = 256;
 const MAX_SCROLL_AMOUNT: i64 = 100;
 const MAX_TEXT_BYTES: usize = 16_384;
 const MAX_KEY_BYTES: usize = 128;
@@ -235,6 +241,82 @@ pub fn dispatch_action(
                 "bytes": text.len(),
             }))
         }
+        "drag_mouse" => {
+            let obj = require_obj(args)?;
+            let x1 = require_coord(obj, "x1")?;
+            let y1 = require_coord(obj, "y1")?;
+            let x2 = require_coord(obj, "x2")?;
+            let y2 = require_coord(obj, "y2")?;
+            let button = parse_button(obj.get("button"))?;
+            let steps = parse_steps(obj.get("steps"), "steps", DEFAULT_DRAG_STEPS)?;
+            backend.drag_mouse(x1, y1, x2, y2, button, steps)?;
+            Ok(json!({
+                "ok": true,
+                "x1": x1,
+                "y1": y1,
+                "x2": x2,
+                "y2": y2,
+                "button": button,
+                "steps": steps,
+            }))
+        }
+        "draw_path" => {
+            let obj = require_obj(args)?;
+            let points = parse_points(obj.get("points"))?;
+            let button = parse_button(obj.get("button"))?;
+            let steps_per_segment = parse_steps(
+                obj.get("steps_per_segment"),
+                "steps_per_segment",
+                DEFAULT_DRAW_STEPS,
+            )?;
+            backend.draw_path(&points, button, steps_per_segment)?;
+            Ok(json!({
+                "ok": true,
+                "points": points.len(),
+                "button": button,
+                "steps_per_segment": steps_per_segment,
+            }))
+        }
+        "list_windows" => {
+            ensure_obj_or_null(args)?;
+            let windows = backend.list_windows()?;
+            Ok(json!({ "windows": windows }))
+        }
+        "focus_window" => {
+            let obj = require_obj(args)?;
+            let query = obj
+                .get("query")
+                .or_else(|| obj.get("title_query"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| PlatformError::InvalidArg("missing 'query' string".into()))?;
+            validate_bounded_nonempty(query, "query", MAX_QUERY_BYTES)?;
+            let win = backend.focus_window(query)?;
+            Ok(serde_json::to_value(win)?)
+        }
+        "list_apps" => {
+            ensure_obj_or_null(args)?;
+            let query = match args.get("query") {
+                None | Some(Value::Null) => "",
+                Some(v) => {
+                    let s = v.as_str().ok_or_else(|| {
+                        PlatformError::InvalidArg("'query' must be a string".into())
+                    })?;
+                    if s.contains('\0') {
+                        return Err(PlatformError::InvalidArg(
+                            "'query' contains null byte".into(),
+                        ));
+                    }
+                    if s.len() > MAX_QUERY_BYTES {
+                        return Err(PlatformError::InvalidArg(format!(
+                            "'query' exceeds max length ({MAX_QUERY_BYTES} bytes)"
+                        )));
+                    }
+                    s
+                }
+            };
+            let apps = backend.list_apps(query)?;
+            Ok(json!({ "apps": apps }))
+        }
         other => Err(PlatformError::UnknownAction(other.to_string())),
     }
 }
@@ -358,6 +440,59 @@ fn parse_scroll_dir(value: &Value) -> Result<ScrollDir, PlatformError> {
     }
 }
 
+fn parse_steps(value: Option<&Value>, key: &str, default: u32) -> Result<u32, PlatformError> {
+    match value {
+        None | Some(Value::Null) => Ok(default),
+        Some(v) => {
+            let n = v
+                .as_i64()
+                .ok_or_else(|| PlatformError::InvalidArg(format!("'{key}' must be an integer")))?;
+            if !(1..=MAX_STEPS).contains(&n) {
+                return Err(PlatformError::InvalidArg(format!(
+                    "'{key}' must be in 1..={MAX_STEPS}, got {n}"
+                )));
+            }
+            Ok(n as u32)
+        }
+    }
+}
+
+fn parse_points(value: Option<&Value>) -> Result<Vec<[i32; 2]>, PlatformError> {
+    let arr = value
+        .and_then(Value::as_array)
+        .ok_or_else(|| PlatformError::InvalidArg("missing 'points' array".into()))?;
+    if !(MIN_PATH_POINTS..=MAX_PATH_POINTS).contains(&arr.len()) {
+        return Err(PlatformError::InvalidArg(format!(
+            "'points' length must be in {MIN_PATH_POINTS}..={MAX_PATH_POINTS}, got {}",
+            arr.len()
+        )));
+    }
+    let mut out = Vec::with_capacity(arr.len());
+    for (idx, item) in arr.iter().enumerate() {
+        let pair = item.as_array().ok_or_else(|| {
+            PlatformError::InvalidArg(format!("'points[{idx}]' must be a [x, y] array"))
+        })?;
+        if pair.len() != 2 {
+            return Err(PlatformError::InvalidArg(format!(
+                "'points[{idx}]' must have exactly 2 elements"
+            )));
+        }
+        let x = pair[0].as_i64().ok_or_else(|| {
+            PlatformError::InvalidArg(format!("'points[{idx}][0]' must be an integer"))
+        })?;
+        let y = pair[1].as_i64().ok_or_else(|| {
+            PlatformError::InvalidArg(format!("'points[{idx}][1]' must be an integer"))
+        })?;
+        if !(0..=MAX_COORD).contains(&x) || !(0..=MAX_COORD).contains(&y) {
+            return Err(PlatformError::InvalidArg(format!(
+                "'points[{idx}]' coordinates must be in 0..={MAX_COORD}, got [{x}, {y}]"
+            )));
+        }
+        out.push([x as i32, y as i32]);
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -469,6 +604,166 @@ mod tests {
         assert!(matches!(
             dispatch_action(&mock, "read_file", &json!({"path": "/virtual/.env"})),
             Err(PlatformError::SensitivePathBlocked(_))
+        ));
+    }
+
+    #[test]
+    fn dispatches_drag_draw_windows_and_apps_on_mock() {
+        use crate::{AppEntry, WindowInfo};
+
+        let mock = MockPlatform::new(800, 600);
+        mock.set_windows(vec![
+            WindowInfo {
+                id: "101".into(),
+                title: "Untitled - Notepad".into(),
+                app: "notepad.exe".into(),
+                is_foreground: true,
+            },
+            WindowInfo {
+                id: "202".into(),
+                title: "Canvas - Paint".into(),
+                app: "mspaint.exe".into(),
+                is_foreground: false,
+            },
+        ]);
+        mock.set_apps(vec![
+            AppEntry {
+                name: "Paint".into(),
+                target: "mspaint".into(),
+                source: "builtin".into(),
+            },
+            AppEntry {
+                name: "Painter Pro".into(),
+                target: "C:\\Apps\\Painter.lnk".into(),
+                source: "start_menu".into(),
+            },
+        ]);
+
+        let drag = dispatch_action(
+            &mock,
+            "drag_mouse",
+            &json!({"x1": 10, "y1": 20, "x2": 300, "y2": 400, "button": "left", "steps": 15}),
+        )
+        .unwrap();
+        assert_eq!(drag["steps"], 15);
+
+        let draw = dispatch_action(
+            &mock,
+            "draw_path",
+            &json!({"points": [[0, 0], [100, 50], [200, 100]], "steps_per_segment": 6}),
+        )
+        .unwrap();
+        assert_eq!(draw["points"], 3);
+
+        let listed = dispatch_action(&mock, "list_windows", &json!({})).unwrap();
+        assert_eq!(listed["windows"].as_array().unwrap().len(), 2);
+
+        let focused =
+            dispatch_action(&mock, "focus_window", &json!({"title_query": "paint"})).unwrap();
+        assert_eq!(focused["id"], "202");
+        assert_eq!(focused["is_foreground"], true);
+
+        let apps = dispatch_action(&mock, "list_apps", &json!({"query": "paint"})).unwrap();
+        assert_eq!(apps["apps"][0]["name"], "Paint");
+        assert_eq!(apps["apps"][1]["name"], "Painter Pro");
+
+        let all_apps = dispatch_action(&mock, "list_apps", &json!({})).unwrap();
+        assert_eq!(all_apps["apps"].as_array().unwrap().len(), 2);
+
+        let recorded = mock.recorded_actions();
+        assert!(recorded.contains(&RecordedAction::DragMouse {
+            x1: 10,
+            y1: 20,
+            x2: 300,
+            y2: 400,
+            button: MouseButton::Left,
+            steps: 15,
+        }));
+        assert!(recorded.contains(&RecordedAction::DrawPath {
+            points: vec![[0, 0], [100, 50], [200, 100]],
+            button: MouseButton::Left,
+            steps_per_segment: 6,
+        }));
+    }
+
+    #[test]
+    fn rejects_invalid_drag_draw_window_and_app_args() {
+        let mock = MockPlatform::new(800, 600);
+
+        // Coords out of range
+        assert!(matches!(
+            dispatch_action(
+                &mock,
+                "drag_mouse",
+                &json!({"x1": -1, "y1": 0, "x2": 10, "y2": 10})
+            ),
+            Err(PlatformError::InvalidArg(_))
+        ));
+        assert!(matches!(
+            dispatch_action(
+                &mock,
+                "drag_mouse",
+                &json!({"x1": 0, "y1": 0, "x2": 32_768, "y2": 10})
+            ),
+            Err(PlatformError::InvalidArg(_))
+        ));
+        // Steps out of range
+        assert!(matches!(
+            dispatch_action(
+                &mock,
+                "drag_mouse",
+                &json!({"x1": 0, "y1": 0, "x2": 10, "y2": 10, "steps": 0})
+            ),
+            Err(PlatformError::InvalidArg(_))
+        ));
+        assert!(matches!(
+            dispatch_action(
+                &mock,
+                "drag_mouse",
+                &json!({"x1": 0, "y1": 0, "x2": 10, "y2": 10, "steps": 201})
+            ),
+            Err(PlatformError::InvalidArg(_))
+        ));
+        // Too few / too many points
+        assert!(matches!(
+            dispatch_action(&mock, "draw_path", &json!({"points": [[10, 10]]})),
+            Err(PlatformError::InvalidArg(_))
+        ));
+        let too_many: Vec<[i32; 2]> = (0..501).map(|i| [i, i]).collect();
+        assert!(matches!(
+            dispatch_action(&mock, "draw_path", &json!({"points": too_many})),
+            Err(PlatformError::InvalidArg(_))
+        ));
+        // Bad point coord & steps
+        assert!(matches!(
+            dispatch_action(
+                &mock,
+                "draw_path",
+                &json!({"points": [[0, 0], [40_000, 10]]})
+            ),
+            Err(PlatformError::InvalidArg(_))
+        ));
+        assert!(matches!(
+            dispatch_action(
+                &mock,
+                "draw_path",
+                &json!({"points": [[0, 0], [10, 10]], "steps_per_segment": 250})
+            ),
+            Err(PlatformError::InvalidArg(_))
+        ));
+        // Empty / missing focus_window query
+        assert!(matches!(
+            dispatch_action(&mock, "focus_window", &json!({"query": "   "})),
+            Err(PlatformError::InvalidArg(_))
+        ));
+        assert!(matches!(
+            dispatch_action(&mock, "focus_window", &json!({"query": "missing"})),
+            Err(PlatformError::InvalidArg(_))
+        ));
+        // Null byte in list_apps query
+        assert!(matches!(
+            dispatch_action(&mock, "list_apps", &json!({"query": "a\0b"})),
+            Err(PlatformError::InvalidArg(_))
         ));
     }
 }

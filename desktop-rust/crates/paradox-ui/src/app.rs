@@ -11,15 +11,22 @@ use paradox_node::{
 };
 use zeroize::Zeroize;
 
+use crate::overlay::CursorOverlayHandle;
 use crate::theme::{
     self, ACCENT_AMBER, ACCENT_CYAN, ACCENT_EMERALD, ACCENT_RED, BG_AMBER_TINT, BG_CYAN_TINT,
     BG_ELEVATED, BG_EMERALD_TINT, BG_OBSIDIAN, BG_RED_TINT, BG_SURFACE, BORDER_SLATE, TEXT_MUTED,
     TEXT_PRIMARY,
 };
-use crate::worker::{UiCommand, UiEvent, WorkerHandle};
+use crate::worker::{UiCommand, UiEvent, VoiceUiState, WorkerHandle};
 
 const MAX_LOG_ENTRIES: usize = 200;
 const DOUBLE_ESC_WINDOW: Duration = Duration::from_millis(450);
+const WINDOW_RESTORE_SAFETY_TIMEOUT: Duration = Duration::from_secs(4);
+const PTT_HOLD_THRESHOLD: Duration = Duration::from_millis(350);
+const ORB_SIZE: egui::Vec2 = egui::vec2(260.0, 128.0);
+const DECK_SIZE: egui::Vec2 = egui::vec2(980.0, 680.0);
+const DECK_MIN_SIZE: egui::Vec2 = egui::vec2(720.0, 520.0);
+const DEFAULT_VOICE_LANG: &str = "en-IN";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AuthTab {
@@ -101,6 +108,19 @@ pub struct ParadoxAppState {
     pending_approval: Option<ApprovalRequest>,
     approval_focus_set: bool,
     last_escape_at: Option<Instant>,
+
+    // Phase 2 & 3: Compact Orb, Cursor Overlay, Auto-Hide & Voice Commanding
+    orb_mode: bool,
+    cursor_overlay_enabled: bool,
+    auto_speak: bool,
+    voice_state: VoiceUiState,
+    voice_lang: String,
+    audio_status: String,
+    last_caption: String,
+    overlay_hidden_since: Option<Instant>,
+    ptt_key_held: bool,
+    ptt_started_on_press: bool,
+    ptt_pressed_at: Option<Instant>,
 }
 
 impl ParadoxAppState {
@@ -148,6 +168,18 @@ impl ParadoxAppState {
             pending_approval: None,
             approval_focus_set: false,
             last_escape_at: None,
+
+            orb_mode: false,
+            cursor_overlay_enabled: true,
+            auto_speak: true,
+            voice_state: VoiceUiState::Idle,
+            voice_lang: DEFAULT_VOICE_LANG.to_string(),
+            audio_status: "Ready".to_string(),
+            last_caption: "Ready — Ctrl+Space to talk".to_string(),
+            overlay_hidden_since: None,
+            ptt_key_held: false,
+            ptt_started_on_press: false,
+            ptt_pressed_at: None,
         }
     }
 
@@ -172,23 +204,123 @@ impl Drop for ParadoxAppState {
     }
 }
 
-/// Top-level `eframe::App` wrapping [`ParadoxAppState`] and [`WorkerHandle`].
+/// Top-level `eframe::App` wrapping [`ParadoxAppState`], [`CursorOverlayHandle`], and [`WorkerHandle`].
 pub struct ParadoxApp {
     state: ParadoxAppState,
+    overlay: CursorOverlayHandle,
     worker: WorkerHandle,
 }
 
 impl ParadoxApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         theme::apply_theme(&cc.egui_ctx);
-        let worker = WorkerHandle::spawn(cc.egui_ctx.clone());
+        let overlay = CursorOverlayHandle::new();
+        let worker = WorkerHandle::spawn(cc.egui_ctx.clone(), overlay.clone());
         Self {
             state: ParadoxAppState::new_default(),
+            overlay,
             worker,
         }
     }
 
-    fn drain_events(&mut self) {
+    fn set_orb_mode(&mut self, ctx: &egui::Context, enabled: bool) {
+        self.state.orb_mode = enabled;
+        if enabled {
+            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(240.0, 120.0)));
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(ORB_SIZE));
+            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+                egui::WindowLevel::AlwaysOnTop,
+            ));
+        } else {
+            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+                egui::WindowLevel::Normal,
+            ));
+            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(DECK_MIN_SIZE));
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(DECK_SIZE));
+        }
+    }
+
+    fn toggle_cursor_overlay(&mut self) {
+        self.state.cursor_overlay_enabled = !self.state.cursor_overlay_enabled;
+        self.overlay.set_enabled(self.state.cursor_overlay_enabled);
+        let label = if self.state.cursor_overlay_enabled {
+            "Cursor overlay enabled"
+        } else {
+            "Cursor overlay disabled"
+        };
+        self.state.push_log(LogLevel::Info, "OVERLAY", label.into());
+    }
+
+    fn toggle_auto_speak(&mut self) {
+        self.state.auto_speak = !self.state.auto_speak;
+        self.worker
+            .send(UiCommand::SetAutoSpeak(self.state.auto_speak));
+    }
+
+    fn toggle_voice_record(&mut self) {
+        if self.state.voice_state == VoiceUiState::Recording {
+            self.worker.send(UiCommand::StopVoiceRecordAndSend);
+        } else {
+            self.worker.send(UiCommand::StartVoiceRecord {
+                lang: self.state.voice_lang.clone(),
+            });
+        }
+    }
+
+    fn handle_ptt_shortcut(&mut self, ctx: &egui::Context) {
+        if self.state.profile.is_none() || self.state.pending_approval.is_some() {
+            self.state.ptt_key_held = false;
+            self.state.ptt_started_on_press = false;
+            self.state.ptt_pressed_at = None;
+            return;
+        }
+        let ctrl_space_down = ctx.input(|i| i.modifiers.ctrl && i.key_down(Key::Space));
+        if ctrl_space_down && !self.state.ptt_key_held {
+            self.state.ptt_key_held = true;
+            if self.state.voice_state == VoiceUiState::Recording {
+                self.state.ptt_started_on_press = false;
+                self.state.ptt_pressed_at = None;
+                self.worker.send(UiCommand::StopVoiceRecordAndSend);
+            } else {
+                self.state.ptt_started_on_press = true;
+                self.state.ptt_pressed_at = Some(Instant::now());
+                self.worker.send(UiCommand::StartVoiceRecord {
+                    lang: self.state.voice_lang.clone(),
+                });
+            }
+        } else if !ctrl_space_down && self.state.ptt_key_held {
+            self.state.ptt_key_held = false;
+            let held_long = self
+                .state
+                .ptt_pressed_at
+                .map(|t| t.elapsed() >= PTT_HOLD_THRESHOLD)
+                .unwrap_or(false);
+            let should_stop = self.state.ptt_started_on_press && held_long;
+            self.state.ptt_started_on_press = false;
+            self.state.ptt_pressed_at = None;
+            if should_stop && self.state.voice_state == VoiceUiState::Recording {
+                self.worker.send(UiCommand::StopVoiceRecordAndSend);
+            }
+        }
+    }
+
+    fn enforce_visibility_safety_timer(&mut self, ctx: &egui::Context) {
+        if let Some(since) = self.state.overlay_hidden_since {
+            if since.elapsed() >= WINDOW_RESTORE_SAFETY_TIMEOUT {
+                self.state.overlay_hidden_since = None;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                self.state.push_log(
+                    LogLevel::Warn,
+                    "WIN",
+                    "Auto-restored window after 4s safety timeout".into(),
+                );
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(250));
+            }
+        }
+    }
+
+    fn drain_events(&mut self, ctx: &egui::Context) {
         while let Ok(ev) = self.worker.ev_rx.try_recv() {
             match ev {
                 UiEvent::ServerKeyFetched(res) => {
@@ -322,11 +454,26 @@ impl ParadoxApp {
                         );
                     }
                     NodeEvent::BargeIn { reason } => {
+                        self.state.voice_state = VoiceUiState::Idle;
+                        self.state.last_caption = format!("Stopped: {reason}");
                         self.state.push_log(
                             LogLevel::Warn,
                             "STOP",
                             format!("Barge-in triggered: {reason}"),
                         );
+                    }
+                    NodeEvent::OverlayCursor { .. }
+                    | NodeEvent::OverlayTrail { .. }
+                    | NodeEvent::VoiceTranscript { .. }
+                    | NodeEvent::ChatReply { .. }
+                    | NodeEvent::AudioReceived { .. } => {}
+                    NodeEvent::WindowVisibility { visible, reason } => {
+                        let msg = if visible {
+                            format!("Window restored ({reason})")
+                        } else {
+                            format!("Window hidden for capture ({reason})")
+                        };
+                        self.state.push_log(LogLevel::Info, "WIN", msg);
                     }
                     NodeEvent::LatencyMs(ms) => {
                         self.state.rtt_ms = Some(ms);
@@ -366,10 +513,67 @@ impl ParadoxApp {
                         .state
                         .push_log(LogLevel::Error, "TARGET", format!("Switch failed: {e}")),
                 },
-                UiEvent::ChatReply(res) => match res {
-                    Ok(reply) => self.state.push_log(LogLevel::Success, "CHAT", reply),
+                UiEvent::ChatReplyResult(res) => match res {
+                    Ok(reply) => {
+                        self.state.last_caption = reply.clone();
+                        self.state.push_log(LogLevel::Success, "CHAT", reply);
+                    }
                     Err(e) => self.state.push_log(LogLevel::Error, "CHAT", e),
                 },
+                UiEvent::VoiceState(st) => {
+                    self.state.voice_state = st;
+                }
+                UiEvent::VoiceTranscript {
+                    text,
+                    language,
+                    stopped,
+                } => {
+                    if !text.trim().is_empty() {
+                        self.state.last_caption = text.clone();
+                        let display = if language.trim().is_empty() {
+                            text
+                        } else {
+                            format!("{text} ({language})")
+                        };
+                        self.state.push_log(
+                            if stopped { LogLevel::Warn } else { LogLevel::Info },
+                            "VOICE YOU",
+                            display,
+                        );
+                    }
+                    if stopped {
+                        self.state.push_log(
+                            LogLevel::Warn,
+                            "STOP",
+                            "Voice stop phrase detected".into(),
+                        );
+                    }
+                }
+                UiEvent::ChatReply { text, language } => {
+                    if !text.trim().is_empty() {
+                        self.state.last_caption = text.clone();
+                        let display = if language.trim().is_empty() {
+                            text
+                        } else {
+                            format!("{text} ({language})")
+                        };
+                        self.state.push_log(LogLevel::Success, "CHAT", display);
+                    }
+                }
+                UiEvent::AudioStatus(msg) => {
+                    if msg != "Ready" {
+                        self.state.last_caption = msg.clone();
+                    }
+                    self.state.audio_status = msg;
+                }
+                UiEvent::OverlayHidden(hidden) => {
+                    if hidden {
+                        self.state.overlay_hidden_since = Some(Instant::now());
+                        ctx.request_repaint_after(Duration::from_millis(250));
+                    } else {
+                        self.state.overlay_hidden_since = None;
+                    }
+                }
                 UiEvent::DevicesLoaded(res) => match res {
                     Ok(list) => {
                         self.state.devices = list;
@@ -412,6 +616,10 @@ impl ParadoxApp {
                     }
                 },
                 UiEvent::LoggedOut => {
+                    if self.state.orb_mode {
+                        self.set_orb_mode(ctx, false);
+                    }
+                    self.overlay.hide();
                     self.state.profile = None;
                     self.state.conn_state = ConnState::Disconnected;
                     self.state.pending_approval = None;
@@ -419,6 +627,10 @@ impl ParadoxApp {
                     self.state.totp_setup = None;
                     self.state.streaming = false;
                     self.state.rtt_ms = None;
+                    self.state.voice_state = VoiceUiState::Idle;
+                    self.state.audio_status = "Ready".to_string();
+                    self.state.last_caption = "Signed out".to_string();
+                    self.state.overlay_hidden_since = None;
                     self.state.clear_sensitive_inputs();
                 }
                 UiEvent::Info(msg) => {
@@ -444,8 +656,12 @@ impl ParadoxApp {
                 .push_log(LogLevel::Warn, "APPROVAL", format!("Denied '{}' via Esc", req.action));
             return;
         }
-        // Double-Escape triggers global barge-in STOP when signed in.
+        // Double-Escape triggers global barge-in STOP when signed in;
+        // a single Escape while recording cancels the active voice clip immediately.
         if self.state.profile.is_some() {
+            if self.state.voice_state == VoiceUiState::Recording {
+                self.worker.send(UiCommand::CancelVoiceRecord);
+            }
             let now = Instant::now();
             if let Some(prev) = self.state.last_escape_at {
                 if now.duration_since(prev) <= DOUBLE_ESC_WINDOW {
@@ -766,7 +982,7 @@ impl ParadoxApp {
                     };
                     ui.colored_label(ACCENT_CYAN, RichText::new(target_label).strong());
 
-                    // Right-aligned STOP / Esc×2 button
+                    // Right-aligned STOP / Esc×2 + Orb toggle
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let stop_btn = egui::Button::new(
                             RichText::new("STOP / Esc×2").strong().color(Color32::WHITE),
@@ -776,6 +992,9 @@ impl ParadoxApp {
                             self.worker.send(UiCommand::SendBargeIn {
                                 reason: "ui_stop_button".into(),
                             });
+                        }
+                        if ui.button("Orb").clicked() {
+                            self.set_orb_mode(ctx, true);
                         }
                     });
                 });
@@ -882,20 +1101,80 @@ impl ParadoxApp {
             );
         });
 
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            let ov_label = if self.state.cursor_overlay_enabled {
+                "Cursor Overlay: ON"
+            } else {
+                "Cursor Overlay: OFF"
+            };
+            let ov_btn = egui::Button::new(
+                RichText::new(ov_label).small().strong().color(
+                    if self.state.cursor_overlay_enabled {
+                        ACCENT_CYAN
+                    } else {
+                        TEXT_MUTED
+                    },
+                ),
+            )
+            .fill(if self.state.cursor_overlay_enabled {
+                BG_CYAN_TINT
+            } else {
+                BG_ELEVATED
+            });
+            if ui.add(ov_btn).clicked() {
+                self.toggle_cursor_overlay();
+            }
+
+            let speak_label = if self.state.auto_speak {
+                "Auto-Speak: ON"
+            } else {
+                "Auto-Speak: OFF"
+            };
+            let speak_btn = egui::Button::new(
+                RichText::new(speak_label).small().strong().color(
+                    if self.state.auto_speak {
+                        ACCENT_EMERALD
+                    } else {
+                        TEXT_MUTED
+                    },
+                ),
+            )
+            .fill(if self.state.auto_speak {
+                BG_EMERALD_TINT
+            } else {
+                BG_ELEVATED
+            });
+            if ui.add(speak_btn).clicked() {
+                self.toggle_auto_speak();
+            }
+
+            ui.label(
+                RichText::new(format!("Voice: {}", self.state.audio_status))
+                    .small()
+                    .color(TEXT_MUTED),
+            );
+        });
+
         ui.add_space(10.0);
 
-        // Quick prompt / command bar
+        // Quick prompt / command bar with push-to-talk / click-to-talk Mic button
         Frame::new()
             .fill(BG_SURFACE)
             .stroke(Stroke::new(1.0_f32, BORDER_SLATE))
             .corner_radius(CornerRadius::same(8))
             .inner_margin(Margin::same(10))
             .show(ui, |ui| {
-                ui.label(RichText::new("Quick Prompt / Command").small().color(TEXT_MUTED));
+                ui.label(
+                    RichText::new("Quick Prompt / Command  (Ctrl+Space: Voice)")
+                        .small()
+                        .color(TEXT_MUTED),
+                );
                 ui.horizontal(|ui| {
+                    let input_w = (ui.available_width() - 190.0).max(160.0);
                     let resp = ui.add(
                         egui::TextEdit::singleline(&mut self.state.prompt_input)
-                            .desired_width(ui.available_width() - 90.0)
+                            .desired_width(input_w)
                             .hint_text("Ask PARADOX or issue a command..."),
                     );
                     let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
@@ -905,6 +1184,10 @@ impl ParadoxApp {
                         self.state
                             .push_log(LogLevel::Info, "YOU", msg.clone());
                         self.worker.send(UiCommand::SendChat { message: msg });
+                    }
+                    let mic_btn = voice_mic_button(self.state.voice_state, ui.input(|i| i.time));
+                    if ui.add(mic_btn).clicked() {
+                        self.toggle_voice_record();
                     }
                 });
             });
@@ -1064,6 +1347,26 @@ impl ParadoxApp {
                 });
         }
 
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            let ov_label = if self.state.cursor_overlay_enabled {
+                "Cursor Overlay: ON"
+            } else {
+                "Cursor Overlay: OFF"
+            };
+            if ui.button(ov_label).clicked() {
+                self.toggle_cursor_overlay();
+            }
+            let speak_label = if self.state.auto_speak {
+                "Auto-Speak: ON"
+            } else {
+                "Auto-Speak: OFF"
+            };
+            if ui.button(speak_label).clicked() {
+                self.toggle_auto_speak();
+            }
+        });
+
         ui.add_space(12.0);
         ui.horizontal(|ui| {
             if self.state.conn_state != ConnState::Disconnected
@@ -1081,6 +1384,73 @@ impl ParadoxApp {
                 self.worker.send(UiCommand::Logout);
             }
         });
+    }
+
+    fn render_orb(&mut self, ctx: &egui::Context) {
+        egui::CentralPanel::default()
+            .frame(
+                Frame::new()
+                    .fill(BG_OBSIDIAN)
+                    .stroke(Stroke::new(1.5_f32, ACCENT_CYAN))
+                    .inner_margin(Margin::symmetric(12, 10)),
+            )
+            .show(ctx, |ui| {
+                // Header: E2EE dot + PARADOX + Expand button
+                ui.horizontal(|ui| {
+                    let dot_color = match self.state.conn_state {
+                        ConnState::Connected => ACCENT_EMERALD,
+                        ConnState::Connecting => ACCENT_AMBER,
+                        ConnState::Disconnected => ACCENT_RED,
+                    };
+                    let (dot_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+                    ui.painter()
+                        .circle_filled(dot_rect.center(), 4.5, dot_color);
+                    ui.label(
+                        RichText::new("PARADOX")
+                            .strong()
+                            .size(13.0)
+                            .color(ACCENT_CYAN),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button(RichText::new("Expand").small()).clicked() {
+                            self.set_orb_mode(ctx, false);
+                        }
+                    });
+                });
+
+                ui.add_space(6.0);
+
+                // Primary voice & stop row
+                ui.horizontal(|ui| {
+                    let mic_btn =
+                        voice_mic_button_sized(self.state.voice_state, ui.input(|i| i.time), [150.0, 44.0]);
+                    if ui.add(mic_btn).clicked() {
+                        self.toggle_voice_record();
+                    }
+                    let stop_btn = egui::Button::new(
+                        RichText::new("STOP").strong().color(Color32::WHITE),
+                    )
+                    .fill(ACCENT_RED)
+                    .min_size(egui::vec2(72.0, 44.0));
+                    if ui.add(stop_btn).clicked() {
+                        self.worker.send(UiCommand::SendBargeIn {
+                            reason: "orb_stop_button".into(),
+                        });
+                    }
+                });
+
+                ui.add_space(6.0);
+
+                // Single-line live status / last reply caption
+                let caption = truncate_caption(&self.state.last_caption, 36);
+                ui.label(
+                    RichText::new(caption)
+                        .small()
+                        .monospace()
+                        .color(TEXT_MUTED),
+                );
+            });
     }
 
     fn render_approval_modal(&mut self, ctx: &egui::Context) {
@@ -1177,15 +1547,60 @@ impl ParadoxApp {
 
 impl eframe::App for ParadoxApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.drain_events();
+        self.drain_events(ctx);
+        self.enforce_visibility_safety_timer(ctx);
         self.handle_escape_keys(ctx);
+        self.handle_ptt_shortcut(ctx);
+
+        if self.state.voice_state == VoiceUiState::Recording {
+            ctx.request_repaint_after(Duration::from_millis(80));
+        }
 
         if self.state.profile.is_none() {
             self.render_login(ctx);
+        } else if self.state.orb_mode {
+            self.render_orb(ctx);
         } else {
             self.render_control_deck(ctx);
         }
         self.render_approval_modal(ctx);
+    }
+}
+
+fn voice_mic_button(state: VoiceUiState, time_s: f64) -> egui::Button<'static> {
+    voice_mic_button_sized(state, time_s, [92.0, 26.0])
+}
+
+fn voice_mic_button_sized(
+    state: VoiceUiState,
+    time_s: f64,
+    size: [f32; 2],
+) -> egui::Button<'static> {
+    let (label, fill, fg) = match state {
+        VoiceUiState::Idle | VoiceUiState::Error => ("MIC", ACCENT_CYAN, BG_OBSIDIAN),
+        VoiceUiState::Recording => {
+            let pulse = (time_s * 6.0).sin() * 0.5 + 0.5;
+            let r = (0xC9 as f64 + pulse * (0xEF - 0xC9) as f64) as u8;
+            let g = (0x2A as f64 + pulse * (0x44 - 0x2A) as f64) as u8;
+            let b = (0x2A as f64 + pulse * (0x44 - 0x2A) as f64) as u8;
+            ("LISTENING", Color32::from_rgb(r, g, b), Color32::WHITE)
+        }
+        VoiceUiState::Transcribing => ("THINKING", ACCENT_AMBER, BG_OBSIDIAN),
+        VoiceUiState::Speaking => ("SPEAKING", ACCENT_EMERALD, BG_OBSIDIAN),
+    };
+    egui::Button::new(RichText::new(label).strong().color(fg))
+        .fill(fill)
+        .min_size(egui::vec2(size[0], size[1]))
+}
+
+fn truncate_caption(text: &str, max_chars: usize) -> String {
+    let single_line: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if single_line.chars().count() <= max_chars {
+        single_line
+    } else {
+        let mut s: String = single_line.chars().take(max_chars.saturating_sub(1)).collect();
+        s.push('…');
+        s
     }
 }
 
@@ -1235,4 +1650,43 @@ fn kv_row(ui: &mut egui::Ui, key: &str, val: &str) {
         ui.label(RichText::new(format!("{key}:")).strong().color(TEXT_MUTED));
         ui.label(RichText::new(val).monospace().color(TEXT_PRIMARY));
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_state_has_phase2_and_phase3_defaults() {
+        let st = ParadoxAppState::new_default();
+        assert!(!st.orb_mode);
+        assert!(st.cursor_overlay_enabled);
+        assert!(st.auto_speak);
+        assert_eq!(st.voice_state, VoiceUiState::Idle);
+        assert_eq!(st.voice_lang, "en-IN");
+        assert!(st.overlay_hidden_since.is_none());
+        assert!(!st.ptt_key_held);
+    }
+
+    #[test]
+    fn truncate_caption_collapses_whitespace_and_ellipsizes() {
+        assert_eq!(truncate_caption("hello\n  world", 20), "hello world");
+        let long = "abcdefghijklmnopqrstuvwxyz";
+        let truncated = truncate_caption(long, 10);
+        assert_eq!(truncated.chars().count(), 10);
+        assert!(truncated.ends_with('…'));
+    }
+
+    #[test]
+    fn voice_mic_button_builds_all_states_without_panic() {
+        for state in [
+            VoiceUiState::Idle,
+            VoiceUiState::Recording,
+            VoiceUiState::Transcribing,
+            VoiceUiState::Speaking,
+            VoiceUiState::Error,
+        ] {
+            let _ = voice_mic_button(state, 1.25);
+        }
+    }
 }

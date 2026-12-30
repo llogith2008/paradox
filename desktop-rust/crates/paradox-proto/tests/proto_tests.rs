@@ -87,10 +87,10 @@ fn frame_header_decode_rejects_invalid_inputs() {
     let mut bad_kind = [0u8; 13];
     bad_kind[0] = FRAME_VERSION;
     bad_kind[1] = DIR_S2C;
-    bad_kind[2] = 0x03;
+    bad_kind[2] = 0x04;
     assert!(matches!(
         FrameHeader::decode(&bad_kind),
-        Err(ProtoError::InvalidMsgKind(0x03))
+        Err(ProtoError::InvalidMsgKind(0x04))
     ));
 }
 
@@ -378,4 +378,68 @@ fn ril_parser_parity_all_verbs() {
 
     assert!(parse_ril_plan("no commands here").is_none());
     assert!(parse_ril_plan("«only_unknown»").is_none());
+}
+
+#[test]
+fn audio_payload_and_overlay_voice_messages_roundtrip() {
+    use paradox_proto::{
+        decode_audio_payload, encode_audio_payload, VoiceAudioMeta, DIR_C2S, FRAME_VERSION,
+        MSG_AUDIO,
+    };
+
+    let hdr = FrameHeader {
+        version: FRAME_VERSION,
+        direction: DIR_C2S,
+        msg_kind: MSG_AUDIO,
+        seq: 7,
+        flags: 0,
+    };
+    let enc = hdr.encode();
+    assert_eq!(FrameHeader::decode(&enc).unwrap(), hdr);
+
+    let meta = VoiceAudioMeta {
+        format: "wav".into(),
+        sample_rate: 16_000,
+        channels: 1,
+        lang: "en-IN".into(),
+        mode: "ptt".into(),
+        text: "hello".into(),
+    };
+    let audio = b"RIFF....WAVEfmt ".to_vec();
+    let payload = encode_audio_payload(&meta, &audio).unwrap();
+    let (dec_meta, dec_audio) = decode_audio_payload(&payload).unwrap();
+    assert_eq!(dec_meta, meta);
+    assert_eq!(dec_audio, audio);
+
+    let msgs = vec![
+        NodeMessage::OverlayCursor {
+            x: 120,
+            y: 340,
+            label: "clicking Rectangle".into(),
+            action: "click".into(),
+            duration_ms: 900,
+        },
+        NodeMessage::OverlayTrail {
+            points: vec![[10, 20], [50, 80]],
+            label: "drawing".into(),
+        },
+        NodeMessage::WindowVisibility {
+            visible: false,
+            reason: "screenshot".into(),
+        },
+        NodeMessage::VoiceTranscript {
+            text: "open paint".into(),
+            language: "english".into(),
+            stopped: false,
+        },
+        NodeMessage::ChatReply {
+            text: "Opened Paint.".into(),
+            language: "english".into(),
+        },
+    ];
+    for m in msgs {
+        let j = serde_json::to_string(&m).unwrap();
+        let back: NodeMessage = serde_json::from_str(&j).unwrap();
+        assert_eq!(back, m);
+    }
 }

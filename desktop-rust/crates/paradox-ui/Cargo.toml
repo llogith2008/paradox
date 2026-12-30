@@ -23,3 +23,6 @@ zeroize.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 eframe = { workspace = true, features = ["x11", "wayland"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys.workspace = true

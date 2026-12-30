@@ -1,6 +1,6 @@
 {
   "suite": "e2ee_bridge_eval",
-  "timestamp": "2026-12-30T02:33:31.676227+00:00",
+  "timestamp": "2026-12-30T05:02:00.259037+00:00",
   "summary": {
     "total": 12,
     "passed": 12,
@@ -146,36 +146,36 @@
       "id": "barge_in_latency",
       "name": "Barge-in cancellation latency benchmark (5 iterations, <150 ms)",
       "passed": true,
-      "detail": "ws_p50=0.29 ms, ws_p95=30.83 ms, ws_max=38.45 ms; http_p50=46.9 ms, http_p95=123.29 ms, http_max=142.29 ms; cancelled_per_iter=[2, 2, 2, 2, 2]",
+      "detail": "ws_p50=0.3 ms, ws_p95=36.57 ms, ws_max=45.63 ms; http_p50=50.64 ms, http_p95=54.16 ms, http_max=54.97 ms; cancelled_per_iter=[2, 2, 2, 2, 2]",
       "metrics": {
         "iterations": 5,
         "samples_ms": [
-          38.45,
-          0.22,
+          45.63,
+          0.24,
+          0.35,
           0.28,
-          0.37,
-          0.29
+          0.3
         ],
         "inner_samples_ms": [
+          0.18,
           0.16,
-          0.16,
-          0.22,
-          0.29,
+          0.27,
+          0.21,
           0.22
         ],
-        "p50_ms": 0.29,
-        "p95_ms": 30.83,
-        "max_ms": 38.45,
+        "p50_ms": 0.3,
+        "p95_ms": 36.57,
+        "max_ms": 45.63,
         "http_samples_ms": [
-          8.08,
-          45.08,
-          47.29,
-          142.29,
-          46.9
+          13.02,
+          48.83,
+          50.64,
+          54.97,
+          50.91
         ],
-        "http_p50_ms": 46.9,
-        "http_p95_ms": 123.29,
-        "http_max_ms": 142.29,
+        "http_p50_ms": 50.64,
+        "http_p95_ms": 54.16,
+        "http_max_ms": 54.97,
         "gate_ms": 150.0,
         "cancelled_per_iter": [
           2,
@@ -190,9 +190,9 @@
       "id": "secret_hygiene_scan",
       "name": "Plaintext secret hygiene scan (repo + temp DB + key perms)",
       "passed": true,
-      "detail": "scanned_files=190, source_hits=0, synthetic_fixtures=2, db_hits=0, perm_issues=0",
+      "detail": "scanned_files=191, source_hits=0, synthetic_fixtures=2, db_hits=0, perm_issues=0",
       "metrics": {
-        "scanned_files": 190,
+        "scanned_files": 191,
         "source_findings": [],
         "synthetic_test_fixtures": [
           {

@@ -90,6 +90,35 @@ logger = logging.getLogger(__name__)
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
 
+def mp3_to_wav_16k(mp3_bytes: bytes) -> bytes:
+    """Transcode in-memory MP3 audio bytes to 16 kHz mono 16-bit PCM WAV using PyAV."""
+    if not mp3_bytes:
+        return b""
+    import io
+    import wave
+    import av
+
+    pcm_chunks: list[bytes] = []
+    with av.open(io.BytesIO(mp3_bytes), mode="r") as container:
+        audio_stream = next((s for s in container.streams if s.type == "audio"), None)
+        if audio_stream is None:
+            raise ValueError("Input audio contains no audio stream.")
+        resampler = av.AudioResampler(format="s16", layout="mono", rate=16000)
+        for frame in container.decode(audio_stream):
+            for resampled in resampler.resample(frame):
+                pcm_chunks.append(resampled.to_ndarray().tobytes())
+        for resampled in resampler.resample(None):
+            pcm_chunks.append(resampled.to_ndarray().tobytes())
+
+    out_buf = io.BytesIO()
+    with wave.open(out_buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(b"".join(pcm_chunks))
+    return out_buf.getvalue()
+
+
 class ChatRequest(BaseModel):
     message: str = Field(..., min_length=1, max_length=6000)
     source: str = Field(default="text")
@@ -335,6 +364,87 @@ def create_app(
     grounder = HybridGrounder(atspi_lookup=_atspi_ground_lookup, vlm_lookup=_vlm_ground_lookup)
     duplex = DuplexRuntime(delta_stream=screen_mgr.delta_stream, on_event=hub.broadcast)
     node_bridge.duplex = duplex
+
+    async def _handle_node_audio(session: Any, meta: dict[str, Any], audio_bytes: bytes) -> None:
+        try:
+            stt_lang = str(meta.get("lang") or meta.get("language") or settings.voice.stt_lang or "en-IN")
+            raw_fmt = str(meta.get("format") or "wav").strip().lower().lstrip(".")
+            suffix = f".{raw_fmt}" if raw_fmt in {"wav", "mp3", "webm", "ogg", "m4a", "flac"} else ".wav"
+            stt_res = await asyncio.to_thread(
+                offline_stt.transcribe_bytes,
+                audio_bytes,
+                stt_lang=stt_lang,
+                suffix=suffix,
+            )
+            text = str(stt_res.get("text") or "").strip()
+            lang = str(stt_res.get("language") or stt_lang)
+            stopped = bool(text and is_stop_phrase(text))
+            await node_bridge.send_json_message(
+                {"type": "voice_transcript", "text": text, "language": lang, "stopped": stopped},
+                device_id=session.device_id,
+            )
+            if not text:
+                return
+            if stopped:
+                tts.stop_offline()
+                voice_state.set_state("idle")
+                await hub.broadcast("state", {"state": "idle"})
+                await node_bridge.barge_in(session.device_id, reason="voice_stop")
+                return
+
+            voice_state.set_state("thinking")
+            await hub.broadcast("state", {"state": "thinking"})
+            tel = await asyncio.to_thread(get_cached_telemetry)
+            turn = await convo.process_turn(
+                text,
+                source="voice",
+                system_summary=_runtime_system_summary(tel),
+                on_event=hub.broadcast,
+            )
+            assistant_msg = turn.get("assistant_message") or {}
+            reply_text = str(assistant_msg.get("content") or "").strip()
+            reply_lang = str(turn.get("language") or assistant_msg.get("language") or "english")
+            await node_bridge.send_json_message(
+                {"type": "chat_reply", "text": reply_text, "language": reply_lang},
+                device_id=session.device_id,
+            )
+            if reply_text and settings.voice.enabled:
+                try:
+                    mp3_bytes = await tts.synthesize_mp3(
+                        reply_text,
+                        language=reply_lang,
+                        voice_settings=settings.voice,
+                    )
+                    if mp3_bytes:
+                        wav_bytes = await asyncio.to_thread(mp3_to_wav_16k, mp3_bytes)
+                        if wav_bytes:
+                            await node_bridge.send_audio(
+                                wav_bytes,
+                                {
+                                    "format": "wav",
+                                    "sample_rate": 16000,
+                                    "channels": 1,
+                                    "text": reply_text[:500],
+                                    "lang": reply_lang,
+                                    "language": reply_lang,
+                                },
+                                device_id=session.device_id,
+                            )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.warning("Node voice reply TTS/audio failed: %s", exc)
+        except asyncio.CancelledError:
+            logger.debug("Node audio task cancelled for device %s", session.device_id)
+            raise
+        finally:
+            voice_state.set_state("idle")
+            try:
+                await hub.broadcast("state", {"state": "idle"})
+            except Exception:
+                pass
+
+    node_bridge.audio_handler = _handle_node_audio
 
     async def _on_duplex_interrupt(_reason: str) -> None:
         tts.stop_offline()

@@ -7,7 +7,7 @@ use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
 use hkdf::Hkdf;
 use paradox_proto::{
     ClientHello, FrameHeader, ProtoError, ServerHello, DIR_C2S, DIR_S2C, DOMAIN_C2S, DOMAIN_KEYS,
-    DOMAIN_S2C, FRAME_VERSION, HEADER_LEN, MSG_DELTA, MSG_JSON, PROTO_VERSION,
+    DOMAIN_S2C, FRAME_VERSION, HEADER_LEN, MSG_AUDIO, MSG_DELTA, MSG_JSON, PROTO_VERSION,
 };
 use rand::rngs::OsRng;
 use rand::RngCore;
@@ -171,7 +171,7 @@ impl SessionCipher {
     ///
     /// Returns `header(13) || ciphertext_with_tag`.
     pub fn encrypt(&mut self, msg_kind: u8, plaintext: &[u8]) -> Result<Vec<u8>, CryptoError> {
-        if msg_kind != MSG_JSON && msg_kind != MSG_DELTA {
+        if msg_kind != MSG_JSON && msg_kind != MSG_DELTA && msg_kind != MSG_AUDIO {
             return Err(ProtoError::InvalidMsgKind(msg_kind).into());
         }
         let seq = self.tx_seq.checked_add(1).ok_or(CryptoError::SequenceOverflow)?;

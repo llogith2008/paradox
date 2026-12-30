@@ -289,6 +289,33 @@ async fn cmd_connect(
                     "[node] rpc {action} ({req_id}) ok={ok} denied={denied} latency={latency_ms:.1}ms"
                 ),
                 NodeEvent::BargeIn { reason } => println!("[node] barge-in: {reason}"),
+                NodeEvent::OverlayCursor {
+                    x,
+                    y,
+                    label,
+                    action,
+                    ..
+                } => println!("[node] overlay cursor ({x},{y}) {action} {label}"),
+                NodeEvent::OverlayTrail { points, label } => {
+                    println!("[node] overlay trail {} pts {label}", points.len())
+                }
+                NodeEvent::WindowVisibility { visible, reason } => {
+                    println!("[node] window visible={visible} reason={reason}")
+                }
+                NodeEvent::VoiceTranscript {
+                    text,
+                    language,
+                    stopped,
+                } => println!("[node] voice transcript ({language}, stopped={stopped}): {text}"),
+                NodeEvent::ChatReply { text, language } => {
+                    println!("[node] chat reply ({language}): {text}")
+                }
+                NodeEvent::AudioReceived { meta, wav_bytes } => println!(
+                    "[node] audio received {} B ({} {}Hz)",
+                    wav_bytes.len(),
+                    meta.format,
+                    meta.sample_rate
+                ),
                 NodeEvent::LatencyMs(ms) => println!("[node] rtt={ms:.1}ms"),
                 NodeEvent::Disconnected { reason } => println!("[node] disconnected: {reason}"),
                 NodeEvent::Error(e) => eprintln!("[node] error: {e}"),

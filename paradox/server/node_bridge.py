@@ -4,20 +4,24 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import difflib
 import json
 import logging
 import re
 import time
 import uuid
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Awaitable, Callable
 
 from paradox.server.node_crypto import (
+    MSG_AUDIO,
     MSG_DELTA,
     MSG_JSON,
     PnpProtocolError,
     SessionCipher,
+    decode_audio_payload,
     decode_delta_payload,
+    encode_audio_payload,
 )
 from paradox.tools.safety_probe import DEFAULT_SAFETY_PROBE, SafetyProbe
 
@@ -35,9 +39,14 @@ _ACTION_TO_TOOL: dict[str, str] = {
     "screenshot": "SCREENSHOT",
     "click": "CLICK_SCREEN",
     "move_mouse": "MOVE_MOUSE",
+    "drag_mouse": "DRAG_MOUSE",
+    "draw_path": "DRAW_PATH",
     "scroll": "SCROLL",
     "clipboard_get": "CLIPBOARD_GET",
     "clipboard_set": "CLIPBOARD_SET",
+    "list_windows": "LIST_WINDOWS",
+    "focus_window": "SWITCH_WINDOW",
+    "list_apps": "DISCOVER_APPS",
 }
 
 HEARTBEAT_MS = 15_000
@@ -66,6 +75,7 @@ _WINDOWS_APP_LAUNCH: dict[str, tuple[str, ...]] = {
     "chromium": ("open", "chrome.exe"),
     "google chrome": ("open", "chrome.exe"),
     "edge": ("open", "msedge.exe"),
+    "msedge": ("open", "msedge.exe"),
     "microsoft edge": ("open", "msedge.exe"),
     "firefox": ("open", "firefox.exe"),
     "brave": ("open", "brave.exe"),
@@ -87,8 +97,39 @@ _WINDOWS_APP_LAUNCH: dict[str, tuple[str, ...]] = {
     "spotify": ("ps_uri", "spotify:"),
     "settings": ("ps_uri", "ms-settings:"),
     "paint": ("open", "mspaint.exe"),
+    "mspaint": ("open", "mspaint.exe"),
+    "ms paint": ("open", "mspaint.exe"),
+    "paint.exe": ("open", "mspaint.exe"),
+    "winword": ("open", "winword.exe"),
+    "excel": ("open", "excel.exe"),
+    "powerpnt": ("open", "powerpnt.exe"),
+    "snipping tool": ("ps_uri", "ms-screenclip:"),
     "task manager": ("open", "taskmgr.exe"),
 }
+
+_WINDOWS_FOCUS_TITLES: dict[str, str] = {
+    "mspaint": "Paint",
+    "ms paint": "Paint",
+    "paint.exe": "Paint",
+    "msedge": "Edge",
+    "microsoft edge": "Edge",
+    "google chrome": "Chrome",
+    "winword": "Word",
+    "excel": "Excel",
+    "powerpnt": "PowerPoint",
+    "calc": "Calculator",
+    "files": "File Explorer",
+    "file manager": "File Explorer",
+    "explorer": "File Explorer",
+    "cmd": "Command Prompt",
+    "vscode": "Visual Studio Code",
+    "vs code": "Visual Studio Code",
+}
+
+_COMPOUND_OPEN_RE = re.compile(
+    r"\b(?:and\s+(?:send|search|open|type|click|play|message|close|write|navigate|go\s+to))\b",
+    re.IGNORECASE,
+)
 
 _WINDOWS_SETTINGS_URIS: dict[str, str] = {
     "sound": "ms-settings:sound",
@@ -159,6 +200,31 @@ def _is_safe_http_url(raw: str) -> bool:
     )
 
 
+def _check_command_ok(res: dict[str, Any]) -> dict[str, Any]:
+    """Convert run_command results with non-zero exit_code or timed_out=True into ok=False."""
+    if not res.get("ok"):
+        return res
+    data = res.get("data")
+    if not isinstance(data, dict):
+        return res
+    timed_out = bool(data.get("timed_out", False))
+    exit_code = data.get("exit_code")
+    nonzero_exit = isinstance(exit_code, int) and not isinstance(exit_code, bool) and exit_code != 0
+    if not timed_out and not nonzero_exit:
+        return res
+    stderr = str(data.get("stderr") or "").strip()
+    stdout = str(data.get("stdout") or "").strip()
+    if timed_out:
+        err_msg = stderr or "Remote command timed out."
+    elif stderr:
+        err_msg = stderr
+    elif stdout:
+        err_msg = f"Command exited with code {exit_code}: {stdout[:240]}"
+    else:
+        err_msg = f"Command exited with code {exit_code}."
+    return {**res, "ok": False, "error": err_msg}
+
+
 def _now_ms() -> int:
     return int(time.time() * 1000)
 
@@ -177,11 +243,14 @@ class NodeSession:
     pending: dict[str, asyncio.Future[dict[str, Any]]] = field(default_factory=dict)
     last_delta: dict[str, Any] | None = None
     _registered: bool = False
+    _audio_tasks: set[asyncio.Task[Any]] = field(default_factory=set)
     stats: dict[str, Any] = field(
         default_factory=lambda: {
             "rx_frames": 0,
             "tx_frames": 0,
             "deltas": 0,
+            "audio_rx": 0,
+            "audio_tx": 0,
             "rpc_calls": 0,
             "rpc_errors": 0,
             "barge_ins": 0,
@@ -212,12 +281,14 @@ class NodeBridgeManager:
         hub: Any | None = None,
         auth_store: Any | None = None,
         auto_target_on_connect: bool = True,
+        audio_handler: Callable[[NodeSession, dict[str, Any], bytes], Awaitable[None]] | None = None,
     ) -> None:
         self.safety_probe = safety_probe if safety_probe is not None else DEFAULT_SAFETY_PROBE
         self.duplex = duplex
         self.hub = hub
         self.auth_store = auth_store
         self.auto_target_on_connect = bool(auto_target_on_connect)
+        self.audio_handler = audio_handler
         self.default_target: str = "cloud"
         self._explicit_cloud: bool = False
         self._sessions: dict[str, NodeSession] = {}
@@ -235,6 +306,69 @@ class NodeBridgeManager:
         packet = session.cipher.encrypt(MSG_JSON, raw)
         await session.ws.send_bytes(packet)
         session.stats["tx_frames"] += 1
+
+    async def send_json_message(self, payload: dict[str, Any], device_id: str | None = None) -> bool:
+        """Best-effort send of an encrypted MSG_JSON control/UI frame to the active node."""
+        session = self.get_session(device_id)
+        if session is None:
+            return False
+        try:
+            await self._send_json(session, payload)
+            return True
+        except Exception as exc:
+            logger.debug("send_json_message failed for %s: %s", session.device_id, exc)
+            return False
+
+    async def send_overlay_cursor(
+        self,
+        x: int,
+        y: int,
+        label: str = "",
+        action: str = "move",
+        duration_ms: int = 900,
+        device_id: str | None = None,
+    ) -> bool:
+        """Signal the desktop companion floating cursor overlay over encrypted MSG_JSON."""
+        payload = {
+            "type": "overlay_cursor",
+            "x": int(x),
+            "y": int(y),
+            "label": str(label or "")[:80],
+            "action": str(action or "move")[:32],
+            "duration_ms": max(100, min(10_000, int(duration_ms))),
+        }
+        return await self.send_json_message(payload, device_id=device_id)
+
+    async def send_window_visibility(
+        self,
+        visible: bool,
+        reason: str = "",
+        device_id: str | None = None,
+    ) -> bool:
+        """Signal the desktop companion window to auto-hide/restore during screen capture."""
+        payload = {
+            "type": "window_visibility",
+            "visible": bool(visible),
+            "reason": str(reason or "")[:80],
+        }
+        return await self.send_json_message(payload, device_id=device_id)
+
+    async def send_audio(
+        self,
+        audio_bytes: bytes,
+        meta: dict[str, Any],
+        device_id: str | None = None,
+    ) -> bool:
+        """Encrypt and send a MSG_AUDIO frame to the paired node."""
+        session = self.get_session(device_id)
+        if session is None:
+            return False
+        payload = encode_audio_payload(meta, audio_bytes)
+        packet = session.cipher.encrypt(MSG_AUDIO, payload)
+        await session.ws.send_bytes(packet)
+        session.stats["tx_frames"] += 1
+        session.stats["audio_tx"] += 1
+        return True
 
     def get_session(self, device_id: str | None = None) -> NodeSession | None:
         target = device_id or self.default_target
@@ -321,6 +455,103 @@ class NodeBridgeManager:
             None,
         )
 
+    async def _best_effort_focus_after_launch(
+        self,
+        device_id: str | None,
+        app_query: str,
+        *,
+        timeout_s: float = 2.5,
+    ) -> bool:
+        """Poll focus_window briefly after launching an app; never fails a successful launch."""
+        raw_q = re.sub(r"\.exe$", "", (app_query or "").strip(), flags=re.IGNORECASE)
+        if not raw_q:
+            return False
+        focus_query = _WINDOWS_FOCUS_TITLES.get(app_query.strip().lower(), raw_q)
+        deadline = time.monotonic() + max(0.3, float(timeout_s))
+        attempts = 0
+        while attempts < 5 and time.monotonic() < deadline:
+            attempts += 1
+            remaining = max(0.5, min(1.0, deadline - time.monotonic()))
+            try:
+                res = await self.call_tool(
+                    device_id,
+                    "focus_window",
+                    {"query": focus_query},
+                    timeout_s=remaining,
+                )
+            except Exception:
+                return False
+            if res.get("ok"):
+                return True
+            err_l = str(res.get("error") or "").lower()
+            if any(
+                tok in err_l
+                for tok in (
+                    "unsupported",
+                    "unknown action",
+                    "not implemented",
+                    "not connected",
+                    "no remote node",
+                    "cancelled",
+                )
+            ):
+                return False
+            await asyncio.sleep(0.25)
+        return False
+
+    async def _fuzzy_open_via_list_apps(
+        self,
+        device_id: str | None,
+        query: str,
+    ) -> dict[str, Any] | None:
+        """Try node list_apps fuzzy match once for single app names (never compound sentences)."""
+        if not query or _COMPOUND_OPEN_RE.search(query):
+            return None
+        try:
+            res = await self.call_tool(device_id, "list_apps", {"query": query}, timeout_s=5.0)
+        except Exception:
+            return None
+        if not res.get("ok"):
+            return None
+        data = res.get("data")
+        raw_apps: list[Any] = []
+        if isinstance(data, dict) and isinstance(data.get("apps"), list):
+            raw_apps = data["apps"]
+        elif isinstance(data, list):
+            raw_apps = data
+        if not raw_apps:
+            return None
+        q_low = query.strip().lower()
+        best_score = 0.0
+        best_target = ""
+        for item in raw_apps:
+            if isinstance(item, str):
+                name = item.strip()
+                target = name
+            elif isinstance(item, dict):
+                name = str(item.get("name") or item.get("title") or "").strip()
+                target = str(item.get("target") or item.get("exe") or item.get("path") or name).strip()
+            else:
+                continue
+            if not name or not target:
+                continue
+            n_low = name.lower()
+            if q_low == n_low:
+                score = 1.0
+            elif n_low.startswith(q_low):
+                score = 0.9
+            elif q_low in n_low:
+                score = 0.8
+            else:
+                score = difflib.SequenceMatcher(None, q_low, n_low).ratio()
+            if score > best_score:
+                best_score = score
+                best_target = target
+        if best_score < 0.72 or not best_target:
+            return None
+        opened = await self.call_tool(device_id, "open_app", {"target": best_target})
+        return opened if opened.get("ok") else None
+
     async def open_target_on_node(
         self,
         app_or_url: str,
@@ -343,28 +574,36 @@ class NodeBridgeManager:
 
         if dev_os == "windows":
             if clean_target and _is_safe_http_url(clean_target) and low_app in {
-                "chrome", "chromium", "google chrome", "edge", "microsoft edge", "firefox", "brave", "browser", "default browser",
+                "chrome", "chromium", "google chrome", "edge", "msedge", "microsoft edge", "firefox", "brave", "browser", "default browser",
             }:
                 exe_hint = {
                     "chrome": "chrome.exe",
                     "chromium": "chrome.exe",
                     "google chrome": "chrome.exe",
                     "edge": "msedge.exe",
+                    "msedge": "msedge.exe",
                     "microsoft edge": "msedge.exe",
                     "firefox": "firefox.exe",
                     "brave": "brave.exe",
                 }.get(low_app)
                 if exe_hint:
                     ps = f"powershell -NoProfile -Command \"Start-Process {_ps_single_quote(exe_hint)} -ArgumentList {_ps_single_quote(clean_target)}\""
-                    r = await self.call_tool(device_id, "run_command", {"cmd": ps, "timeout_ms": 10_000})
+                    r = _check_command_ok(await self.call_tool(device_id, "run_command", {"cmd": ps, "timeout_ms": 10_000}))
                     if r.get("ok"):
+                        await self._best_effort_focus_after_launch(device_id, clean_app)
                         return r
-                return await self.call_tool(device_id, "open_app", {"target": clean_target})
+                r_url = await self.call_tool(device_id, "open_app", {"target": clean_target})
+                if r_url.get("ok"):
+                    await self._best_effort_focus_after_launch(device_id, clean_app)
+                return r_url
 
             if low_app == "settings" and clean_target:
                 uri = _WINDOWS_SETTINGS_URIS.get(clean_target.lower(), "ms-settings:")
                 ps = f"powershell -NoProfile -Command \"Start-Process {_ps_single_quote(uri)}\""
-                return await self.call_tool(device_id, "run_command", {"cmd": ps, "timeout_ms": 10_000})
+                r_set = _check_command_ok(await self.call_tool(device_id, "run_command", {"cmd": ps, "timeout_ms": 10_000}))
+                if r_set.get("ok"):
+                    await self._best_effort_focus_after_launch(device_id, "Settings")
+                return r_set
 
             spec = _WINDOWS_APP_LAUNCH.get(low_app)
             if spec is not None:
@@ -372,35 +611,65 @@ class NodeBridgeManager:
                 if mode == "open" and not clean_target:
                     r = await self.call_tool(device_id, "open_app", {"target": val})
                     if r.get("ok"):
+                        await self._best_effort_focus_after_launch(device_id, clean_app)
                         return r
                     # Fall back to PowerShell Start-Process (finds App Paths like chrome.exe/msedge.exe!)
                     ps = f"powershell -NoProfile -Command \"Start-Process {_ps_single_quote(val)}\""
-                    return await self.call_tool(device_id, "run_command", {"cmd": ps, "timeout_ms": 10_000})
+                    r_ps = _check_command_ok(await self.call_tool(device_id, "run_command", {"cmd": ps, "timeout_ms": 10_000}))
+                    if r_ps.get("ok"):
+                        await self._best_effort_focus_after_launch(device_id, clean_app)
+                    return r_ps
                 if mode == "ps_uri":
                     ps = f"powershell -NoProfile -Command \"Start-Process {_ps_single_quote(val)}\""
-                    return await self.call_tool(device_id, "run_command", {"cmd": ps, "timeout_ms": 10_000})
+                    r_uri = _check_command_ok(await self.call_tool(device_id, "run_command", {"cmd": ps, "timeout_ms": 10_000}))
+                    if r_uri.get("ok") and val != "ms-screenclip:":
+                        await self._best_effort_focus_after_launch(device_id, clean_app)
+                    return r_uri
                 if mode == "ps_app":
                     ps = f"powershell -NoProfile -Command \"Start-Process {_ps_single_quote(val)}\""
-                    r = await self.call_tool(device_id, "run_command", {"cmd": ps, "timeout_ms": 10_000})
-                    if r.get("ok"):
-                        return r
+                    r_app = _check_command_ok(await self.call_tool(device_id, "run_command", {"cmd": ps, "timeout_ms": 10_000}))
+                    if r_app.get("ok"):
+                        await self._best_effort_focus_after_launch(device_id, clean_app)
+                        return r_app
+                    return r_app
                 if clean_target and not any(c in clean_target for c in "\r\n\0"):
                     ps = f"powershell -NoProfile -Command \"Start-Process {_ps_single_quote(val)} -ArgumentList {_ps_single_quote(clean_target)}\""
-                    return await self.call_tool(device_id, "run_command", {"cmd": ps, "timeout_ms": 10_000})
+                    r_arg = _check_command_ok(await self.call_tool(device_id, "run_command", {"cmd": ps, "timeout_ms": 10_000}))
+                    if r_arg.get("ok"):
+                        await self._best_effort_focus_after_launch(device_id, clean_app)
+                    return r_arg
 
-            # Generic Windows app fallback: try direct open_app, then Start-Process if simple safe name.
+            # Generic Windows app fallback: open_app -> Start-Process (checked exit_code) -> list_apps fuzzy.
             r = await self.call_tool(device_id, "open_app", {"target": clean_app})
             if r.get("ok"):
+                await self._best_effort_focus_after_launch(device_id, clean_app)
                 return r
+            last_err = r
             if re.fullmatch(r"[A-Za-z0-9._ -]{1,48}", clean_app):
                 ps = f"powershell -NoProfile -Command \"Start-Process {_ps_single_quote(clean_app)}\""
-                return await self.call_tool(device_id, "run_command", {"cmd": ps, "timeout_ms": 10_000})
-            return r
+                r_ps = _check_command_ok(await self.call_tool(device_id, "run_command", {"cmd": ps, "timeout_ms": 10_000}))
+                if r_ps.get("ok"):
+                    await self._best_effort_focus_after_launch(device_id, clean_app)
+                    return r_ps
+                last_err = r_ps
+            fuzzy = await self._fuzzy_open_via_list_apps(device_id, clean_app)
+            if fuzzy is not None:
+                await self._best_effort_focus_after_launch(device_id, clean_app)
+                return fuzzy
+            return last_err
 
         # Linux / macOS paired laptop
         if clean_target and _is_safe_http_url(clean_target):
             return await self.call_tool(device_id, "open_app", {"target": clean_target})
-        return await self.call_tool(device_id, "open_app", {"target": clean_app})
+        r = await self.call_tool(device_id, "open_app", {"target": clean_app})
+        if r.get("ok"):
+            await self._best_effort_focus_after_launch(device_id, clean_app)
+            return r
+        fuzzy = await self._fuzzy_open_via_list_apps(device_id, clean_app)
+        if fuzzy is not None:
+            await self._best_effort_focus_after_launch(device_id, clean_app)
+            return fuzzy
+        return r
 
     def set_target(self, target: str) -> dict[str, Any]:
         clean = (target or "").strip()
@@ -436,6 +705,10 @@ class NodeBridgeManager:
                 if not fut.done():
                     fut.cancel()
             prev.pending.clear()
+            for at in list(prev._audio_tasks):
+                if not at.done():
+                    at.cancel()
+            prev._audio_tasks.clear()
             if prev.ws is not None and prev.ws is not ws:
                 async def _close_replaced(old_ws: Any) -> None:
                     try:
@@ -473,6 +746,10 @@ class NodeBridgeManager:
             if not fut.done():
                 fut.cancel()
         current.pending.clear()
+        for at in list(current._audio_tasks):
+            if not at.done():
+                at.cancel()
+        current._audio_tasks.clear()
 
     def list_sessions(self) -> list[dict[str, Any]]:
         return [s.to_public_dict() for s in self._sessions.values()]
@@ -488,6 +765,10 @@ class NodeBridgeManager:
             if not fut.done():
                 fut.cancel()
         session.pending.clear()
+        for at in list(session._audio_tasks):
+            if not at.done():
+                at.cancel()
+        session._audio_tasks.clear()
         try:
             await session.ws.close(code=4401)
         except Exception:
@@ -522,6 +803,34 @@ class NodeBridgeManager:
                 {"device_id": session.device_id, "session_id": session.session_id, "meta": merged},
             )
             return {"type": "frame_delta", "device_id": session.device_id, "meta": merged}
+
+        if msg_kind == MSG_AUDIO:
+            meta, audio_bytes = decode_audio_payload(plaintext)
+            session.stats["audio_rx"] += 1
+            await self._broadcast(
+                "node_audio_rx",
+                {
+                    "device_id": session.device_id,
+                    "session_id": session.session_id,
+                    "bytes": len(audio_bytes),
+                    "meta": meta,
+                },
+            )
+            if self.audio_handler is not None:
+                handler = self.audio_handler
+
+                async def _run_audio() -> None:
+                    try:
+                        await handler(session, meta, audio_bytes)
+                    except asyncio.CancelledError:
+                        logger.debug("Audio handler cancelled for device %s", session.device_id)
+                    except Exception as exc:
+                        logger.warning("Audio handler error for device %s: %s", session.device_id, exc)
+
+                task = asyncio.create_task(_run_audio())
+                session._audio_tasks.add(task)
+                task.add_done_callback(session._audio_tasks.discard)
+            return {"type": "voice_audio", "device_id": session.device_id, "meta": meta, "bytes": len(audio_bytes)}
 
         if msg_kind != MSG_JSON:
             raise PnpProtocolError(f"Unsupported msg_kind: {msg_kind}")
@@ -595,6 +904,10 @@ class NodeBridgeManager:
                 if fut is not None and not fut.done():
                     fut.cancel()
                     cancelled += 1
+            cur_task = asyncio.current_task()
+            for at in list(session._audio_tasks):
+                if at is not cur_task and not at.done():
+                    at.cancel()
             if self.duplex is not None:
                 try:
                     await self.duplex.barge_in(reason=f"node:{session.device_id}:{reason}")
@@ -704,8 +1017,10 @@ class NodeBridgeManager:
             targets = [sess] if sess is not None else []
 
         cancelled_rpcs = 0
+        cancelled_audio = 0
         notified: list[str] = []
         frame_payload = {"type": "barge_in", "reason": reason, "timestamp_ms": _now_ms()}
+        cur_task = asyncio.current_task()
 
         for sess in targets:
             sess.stats["barge_ins"] += 1
@@ -714,6 +1029,10 @@ class NodeBridgeManager:
                 if fut is not None and not fut.done():
                     fut.cancel()
                     cancelled_rpcs += 1
+            for at in list(sess._audio_tasks):
+                if at is not cur_task and not at.done():
+                    at.cancel()
+                    cancelled_audio += 1
 
         async def _notify(sess: NodeSession) -> None:
             try:
@@ -730,6 +1049,7 @@ class NodeBridgeManager:
             "ok": True,
             "reason": reason,
             "cancelled_rpcs": cancelled_rpcs,
+            "cancelled_audio": cancelled_audio,
             "notified_devices": notified,
             "latency_ms": latency_ms,
         }

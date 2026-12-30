@@ -2,9 +2,11 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
@@ -13,9 +15,25 @@ use paradox_node::{
     decode_ed25519_pub_b64, ApprovalCallback, ApprovalRequest, AuthClient, DeviceInfo, NodeClient,
     NodeConfig, NodeEvent, NodeHandle, NodeProfile, PairedDevice, ServerKeyInfo, TotpSetupResponse,
 };
-use paradox_platform::native_platform;
+use paradox_platform::{compute_rms_dbfs, decode_wav_pcm16, native_platform, AudioPlayer, AudioRecorder};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle as TokioJoinHandle;
+
+use crate::overlay::CursorOverlayHandle;
+
+const WINDOW_AUTO_RESTORE_TIMEOUT: Duration = Duration::from_secs(4);
+const DEFAULT_VOICE_LANG: &str = "en-IN";
+const SILENCE_DROP_DBFS: f32 = -90.0;
+
+/// Live voice pipeline state rendered in the Control Deck and Floating Orb.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VoiceUiState {
+    Idle,
+    Recording,
+    Transcribing,
+    Speaking,
+    Error,
+}
 
 /// Commands sent from the UI thread to the background Tokio worker.
 pub enum UiCommand {
@@ -45,12 +63,19 @@ pub enum UiCommand {
     SetStreaming {
         enabled: bool,
     },
+    #[allow(dead_code)]
     SetTarget {
         target: String,
     },
     SendChat {
         message: String,
     },
+    StartVoiceRecord {
+        lang: String,
+    },
+    StopVoiceRecordAndSend,
+    CancelVoiceRecord,
+    SetAutoSpeak(bool),
     RefreshDevices,
     RevokeDevice {
         device_id: String,
@@ -80,7 +105,19 @@ pub enum UiEvent {
         req_id: String,
     },
     TargetUpdated(Result<String, String>),
-    ChatReply(Result<String, String>),
+    ChatReplyResult(Result<String, String>),
+    VoiceState(VoiceUiState),
+    VoiceTranscript {
+        text: String,
+        language: String,
+        stopped: bool,
+    },
+    ChatReply {
+        text: String,
+        language: String,
+    },
+    AudioStatus(String),
+    OverlayHidden(bool),
     DevicesLoaded(Result<Vec<PairedDevice>, String>),
     DeviceRevoked(Result<String, String>),
     TotpSetup(Result<TotpSetupResponse, String>),
@@ -90,6 +127,48 @@ pub enum UiEvent {
 }
 
 type PendingApprovals = Arc<Mutex<HashMap<String, oneshot::Sender<bool>>>>;
+type SharedRecorder = Arc<Mutex<Option<AudioRecorder>>>;
+
+#[derive(Clone)]
+struct VoiceRuntime {
+    player: Arc<AudioPlayer>,
+    auto_speak: Arc<AtomicBool>,
+    audio_gen: Arc<AtomicU64>,
+    vis_gen: Arc<AtomicU64>,
+    recorder: SharedRecorder,
+    overlay: CursorOverlayHandle,
+}
+
+impl VoiceRuntime {
+    fn new(overlay: CursorOverlayHandle) -> Self {
+        Self {
+            player: Arc::new(AudioPlayer::new()),
+            auto_speak: Arc::new(AtomicBool::new(true)),
+            audio_gen: Arc::new(AtomicU64::new(0)),
+            vis_gen: Arc::new(AtomicU64::new(0)),
+            recorder: Arc::new(Mutex::new(None)),
+            overlay,
+        }
+    }
+
+    fn cancel_recorder_async(&self) {
+        let taken = self
+            .recorder
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        if let Some(rec) = taken {
+            tokio::task::spawn_blocking(move || rec.cancel());
+        }
+    }
+
+    fn stop_all_audio(&self) -> u64 {
+        let next_gen = self.audio_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        self.player.stop();
+        self.cancel_recorder_async();
+        next_gen
+    }
+}
 
 struct UiApprovalCallback {
     event_tx: Sender<UiEvent>,
@@ -165,7 +244,7 @@ pub struct WorkerHandle {
 }
 
 impl WorkerHandle {
-    pub fn spawn(egui_ctx: egui::Context) -> Self {
+    pub fn spawn(egui_ctx: egui::Context, overlay: CursorOverlayHandle) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel::<UiCommand>();
         let (ev_tx, ev_rx) = mpsc::channel::<UiEvent>();
 
@@ -185,7 +264,7 @@ impl WorkerHandle {
                         return;
                     }
                 };
-                rt.block_on(worker_loop(cmd_rx, ev_tx, egui_ctx));
+                rt.block_on(worker_loop(cmd_rx, ev_tx, egui_ctx, overlay));
             })
             .expect("spawn paradox-ui worker thread");
 
@@ -215,7 +294,12 @@ fn emit(tx: &Sender<UiEvent>, ctx: &egui::Context, ev: UiEvent) {
     ctx.request_repaint();
 }
 
-async fn worker_loop(cmd_rx: Receiver<UiCommand>, ev_tx: Sender<UiEvent>, egui_ctx: egui::Context) {
+async fn worker_loop(
+    cmd_rx: Receiver<UiCommand>,
+    ev_tx: Sender<UiEvent>,
+    egui_ctx: egui::Context,
+    overlay: CursorOverlayHandle,
+) {
     let (async_cmd_tx, mut async_cmd_rx) = tokio::sync::mpsc::unbounded_channel::<UiCommand>();
     // Bridge blocking std::sync::mpsc receiver onto a lightweight forwarder task.
     std::thread::Builder::new()
@@ -231,11 +315,16 @@ async fn worker_loop(cmd_rx: Receiver<UiCommand>, ev_tx: Sender<UiEvent>, egui_c
         .expect("spawn cmd bridge thread");
 
     let pending: PendingApprovals = Arc::new(Mutex::new(HashMap::new()));
+    let voice = VoiceRuntime::new(overlay);
+    let mut voice_lang = DEFAULT_VOICE_LANG.to_string();
     let mut session: Option<SessionState> = None;
 
     while let Some(cmd) = async_cmd_rx.recv().await {
         match cmd {
             UiCommand::Shutdown => {
+                voice.vis_gen.fetch_add(1, Ordering::AcqRel);
+                voice.stop_all_audio();
+                voice.overlay.hide();
                 stop_session_node(&mut session).await;
                 clear_all_pending(&pending);
                 break;
@@ -356,8 +445,13 @@ async fn worker_loop(cmd_rx: Receiver<UiCommand>, ev_tx: Sender<UiEvent>, egui_c
                 match auth_res {
                     Ok((profile, access_token, api)) => {
                         stop_session_node(&mut session).await;
-                        let (handle, task) =
-                            spawn_node_session(&profile, ev_tx.clone(), pending.clone(), egui_ctx.clone());
+                        let (handle, task) = spawn_node_session(
+                            &profile,
+                            ev_tx.clone(),
+                            pending.clone(),
+                            egui_ctx.clone(),
+                            voice.clone(),
+                        );
                         let profile_clone = profile.clone();
                         session = Some(SessionState {
                             profile,
@@ -367,7 +461,6 @@ async fn worker_loop(cmd_rx: Receiver<UiCommand>, ev_tx: Sender<UiEvent>, egui_c
                             node_task: Some(task),
                         });
                         emit(&ev_tx, &egui_ctx, UiEvent::AuthSuccess { profile: profile_clone });
-                        // Preload paired devices list.
                         if let Some(st) = session.as_ref() {
                             let api = AuthClient::new(st.api.base_url().as_str()).ok();
                             let tok = st.access_token.clone();
@@ -398,7 +491,6 @@ async fn worker_loop(cmd_rx: Receiver<UiCommand>, ev_tx: Sender<UiEvent>, egui_c
                     let mut profile =
                         NodeProfile::load(&vault_path, &passphrase).map_err(|e| e.to_string())?;
                     let api = AuthClient::new(&profile.server_url).map_err(|e| e.to_string())?;
-                    // Verify server key has not drifted before refreshing tokens or connecting.
                     let key_info = api.server_key().await.map_err(|e| e.to_string())?;
                     if !key_info
                         .fingerprint
@@ -424,8 +516,13 @@ async fn worker_loop(cmd_rx: Receiver<UiCommand>, ev_tx: Sender<UiEvent>, egui_c
                 match res {
                     Ok((profile, access_token, api)) => {
                         stop_session_node(&mut session).await;
-                        let (handle, task) =
-                            spawn_node_session(&profile, ev_tx.clone(), pending.clone(), egui_ctx.clone());
+                        let (handle, task) = spawn_node_session(
+                            &profile,
+                            ev_tx.clone(),
+                            pending.clone(),
+                            egui_ctx.clone(),
+                            voice.clone(),
+                        );
                         let profile_clone = profile.clone();
                         session = Some(SessionState {
                             profile,
@@ -458,11 +555,18 @@ async fn worker_loop(cmd_rx: Receiver<UiCommand>, ev_tx: Sender<UiEvent>, egui_c
             }
 
             UiCommand::DisconnectNode => {
+                voice.vis_gen.fetch_add(1, Ordering::AcqRel);
+                voice.stop_all_audio();
+                voice.overlay.hide();
                 stop_session_node(&mut session).await;
                 clear_all_pending(&pending);
+                emit(&ev_tx, &egui_ctx, UiEvent::VoiceState(VoiceUiState::Idle));
             }
 
             UiCommand::SendBargeIn { reason } => {
+                voice.stop_all_audio();
+                emit(&ev_tx, &egui_ctx, UiEvent::VoiceState(VoiceUiState::Idle));
+                emit(&ev_tx, &egui_ctx, UiEvent::AudioStatus("Stopped".into()));
                 clear_all_pending(&pending);
                 if let Some(st) = session.as_ref() {
                     if let Some(h) = st.node_handle.as_ref() {
@@ -529,11 +633,183 @@ async fn worker_loop(cmd_rx: Receiver<UiCommand>, ev_tx: Sender<UiEvent>, egui_c
                             emit(
                                 &tx,
                                 &ctx,
-                                UiEvent::ChatReply(res.map_err(|e| e.to_string())),
+                                UiEvent::ChatReplyResult(res.map_err(|e| e.to_string())),
                             );
                         });
                     }
                 }
+            }
+
+            UiCommand::SetAutoSpeak(enabled) => {
+                voice.auto_speak.store(enabled, Ordering::Release);
+                if !enabled {
+                    voice.audio_gen.fetch_add(1, Ordering::AcqRel);
+                    voice.player.stop();
+                    emit(&ev_tx, &egui_ctx, UiEvent::VoiceState(VoiceUiState::Idle));
+                }
+                emit(
+                    &ev_tx,
+                    &egui_ctx,
+                    UiEvent::AudioStatus(if enabled {
+                        "Auto-speak ON".into()
+                    } else {
+                        "Auto-speak OFF".into()
+                    }),
+                );
+            }
+
+            UiCommand::StartVoiceRecord { lang } => {
+                if !lang.trim().is_empty() {
+                    voice_lang = lang.trim().to_string();
+                }
+                // Starting voice input immediately interrupts any playing TTS audio.
+                let my_gen = voice.stop_all_audio();
+                let start_res = tokio::task::spawn_blocking(AudioRecorder::start).await;
+                match start_res {
+                    Ok(Ok(rec)) => {
+                        if voice.audio_gen.load(Ordering::Acquire) != my_gen {
+                            tokio::task::spawn_blocking(move || rec.cancel());
+                            continue;
+                        }
+                        if let Ok(mut slot) = voice.recorder.lock() {
+                            if let Some(prev) = slot.replace(rec) {
+                                tokio::task::spawn_blocking(move || prev.cancel());
+                            }
+                        }
+                        emit(
+                            &ev_tx,
+                            &egui_ctx,
+                            UiEvent::VoiceState(VoiceUiState::Recording),
+                        );
+                        emit(&ev_tx, &egui_ctx, UiEvent::AudioStatus("Listening...".into()));
+                    }
+                    Ok(Err(e)) => {
+                        emit(&ev_tx, &egui_ctx, UiEvent::VoiceState(VoiceUiState::Error));
+                        emit(
+                            &ev_tx,
+                            &egui_ctx,
+                            UiEvent::AudioStatus(format!("Mic error: {e}")),
+                        );
+                    }
+                    Err(e) => {
+                        emit(&ev_tx, &egui_ctx, UiEvent::VoiceState(VoiceUiState::Error));
+                        emit(
+                            &ev_tx,
+                            &egui_ctx,
+                            UiEvent::AudioStatus(format!("Mic task failed: {e}")),
+                        );
+                    }
+                }
+            }
+
+            UiCommand::StopVoiceRecordAndSend => {
+                let maybe_rec = voice
+                    .recorder
+                    .lock()
+                    .ok()
+                    .and_then(|mut slot| slot.take());
+                let Some(rec) = maybe_rec else {
+                    emit(&ev_tx, &egui_ctx, UiEvent::VoiceState(VoiceUiState::Idle));
+                    continue;
+                };
+
+                let my_gen = voice.audio_gen.fetch_add(1, Ordering::AcqRel) + 1;
+                emit(
+                    &ev_tx,
+                    &egui_ctx,
+                    UiEvent::VoiceState(VoiceUiState::Transcribing),
+                );
+                emit(
+                    &ev_tx,
+                    &egui_ctx,
+                    UiEvent::AudioStatus("Processing voice...".into()),
+                );
+
+                let encoded = tokio::task::spawn_blocking(move || rec.stop_and_encode_wav()).await;
+                if voice.audio_gen.load(Ordering::Acquire) != my_gen {
+                    continue;
+                }
+                let wav_bytes = match encoded {
+                    Ok(Ok(bytes)) => bytes,
+                    Ok(Err(e)) => {
+                        emit(&ev_tx, &egui_ctx, UiEvent::VoiceState(VoiceUiState::Error));
+                        emit(
+                            &ev_tx,
+                            &egui_ctx,
+                            UiEvent::AudioStatus(format!("Recording failed: {e}")),
+                        );
+                        continue;
+                    }
+                    Err(e) => {
+                        emit(&ev_tx, &egui_ctx, UiEvent::VoiceState(VoiceUiState::Error));
+                        emit(
+                            &ev_tx,
+                            &egui_ctx,
+                            UiEvent::AudioStatus(format!("Recording task failed: {e}")),
+                        );
+                        continue;
+                    }
+                };
+
+                match decode_wav_pcm16(&wav_bytes) {
+                    Ok((_rate, samples)) => {
+                        if samples.is_empty() || compute_rms_dbfs(&samples) <= SILENCE_DROP_DBFS {
+                            emit(&ev_tx, &egui_ctx, UiEvent::VoiceState(VoiceUiState::Idle));
+                            emit(
+                                &ev_tx,
+                                &egui_ctx,
+                                UiEvent::AudioStatus("No audio signal detected".into()),
+                            );
+                            continue;
+                        }
+                    }
+                    Err(e) => {
+                        emit(&ev_tx, &egui_ctx, UiEvent::VoiceState(VoiceUiState::Error));
+                        emit(
+                            &ev_tx,
+                            &egui_ctx,
+                            UiEvent::AudioStatus(format!("Invalid WAV captured: {e}")),
+                        );
+                        continue;
+                    }
+                }
+
+                let byte_len = wav_bytes.len();
+                let sent = session
+                    .as_ref()
+                    .and_then(|st| st.node_handle.as_ref())
+                    .map(|h| h.send_audio(wav_bytes, voice_lang.clone(), "ptt".into()));
+                match sent {
+                    Some(Ok(())) => {
+                        emit(
+                            &ev_tx,
+                            &egui_ctx,
+                            UiEvent::AudioStatus(format!("Sent {byte_len} B encrypted voice")),
+                        );
+                    }
+                    Some(Err(e)) => {
+                        emit(&ev_tx, &egui_ctx, UiEvent::VoiceState(VoiceUiState::Error));
+                        emit(
+                            &ev_tx,
+                            &egui_ctx,
+                            UiEvent::AudioStatus(format!("Voice send failed: {e}")),
+                        );
+                    }
+                    None => {
+                        emit(&ev_tx, &egui_ctx, UiEvent::VoiceState(VoiceUiState::Error));
+                        emit(
+                            &ev_tx,
+                            &egui_ctx,
+                            UiEvent::AudioStatus("Not connected to PARADOX server".into()),
+                        );
+                    }
+                }
+            }
+
+            UiCommand::CancelVoiceRecord => {
+                voice.stop_all_audio();
+                emit(&ev_tx, &egui_ctx, UiEvent::VoiceState(VoiceUiState::Idle));
+                emit(&ev_tx, &egui_ctx, UiEvent::AudioStatus("Voice cancelled".into()));
             }
 
             UiCommand::RefreshDevices => {
@@ -605,6 +881,9 @@ async fn worker_loop(cmd_rx: Receiver<UiCommand>, ev_tx: Sender<UiEvent>, egui_c
             }
 
             UiCommand::Logout => {
+                voice.vis_gen.fetch_add(1, Ordering::AcqRel);
+                voice.stop_all_audio();
+                voice.overlay.hide();
                 if let Some(st) = session.take() {
                     if let Some(h) = st.node_handle {
                         h.disconnect();
@@ -615,8 +894,168 @@ async fn worker_loop(cmd_rx: Receiver<UiCommand>, ev_tx: Sender<UiEvent>, egui_c
                     let _ = st.api.logout(&st.access_token).await;
                 }
                 clear_all_pending(&pending);
+                emit(&ev_tx, &egui_ctx, UiEvent::VoiceState(VoiceUiState::Idle));
                 emit(&ev_tx, &egui_ctx, UiEvent::LoggedOut);
             }
+        }
+    }
+}
+
+fn handle_node_event_side_effects(
+    ev: NodeEvent,
+    tx: &Sender<UiEvent>,
+    ctx: &egui::Context,
+    voice: &VoiceRuntime,
+) {
+    match ev {
+        NodeEvent::OverlayCursor {
+            x,
+            y,
+            ref label,
+            ref action,
+            duration_ms,
+        } => {
+            if action.eq_ignore_ascii_case("click") || action.eq_ignore_ascii_case("double_click") {
+                voice.overlay.pulse_click(x, y, label.clone());
+            } else {
+                voice.overlay.move_to(x, y, label.clone(), duration_ms);
+            }
+            emit(tx, ctx, UiEvent::Node(ev));
+        }
+        NodeEvent::OverlayTrail {
+            ref points,
+            ref label,
+        } => {
+            voice.overlay.show_trail(points.clone(), label.clone());
+            emit(tx, ctx, UiEvent::Node(ev));
+        }
+        NodeEvent::WindowVisibility {
+            visible,
+            ref reason,
+        } => {
+            let my_gen = voice.vis_gen.fetch_add(1, Ordering::AcqRel) + 1;
+            emit(tx, ctx, UiEvent::OverlayHidden(!visible));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(!visible));
+            ctx.request_repaint();
+            if !visible {
+                let vis_gen = Arc::clone(&voice.vis_gen);
+                let tx_clone = tx.clone();
+                let ctx_clone = ctx.clone();
+                let reason_note = reason.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(WINDOW_AUTO_RESTORE_TIMEOUT).await;
+                    if vis_gen.load(Ordering::Acquire) == my_gen {
+                        ctx_clone.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                        emit(&tx_clone, &ctx_clone, UiEvent::OverlayHidden(false));
+                        emit(
+                            &tx_clone,
+                            &ctx_clone,
+                            UiEvent::Info(format!(
+                                "Window auto-restored after 4s safety timeout ({reason_note})"
+                            )),
+                        );
+                    }
+                });
+            }
+            emit(tx, ctx, UiEvent::Node(ev));
+        }
+        NodeEvent::VoiceTranscript {
+            text,
+            language,
+            stopped,
+        } => {
+            emit(
+                tx,
+                ctx,
+                UiEvent::VoiceTranscript {
+                    text: text.clone(),
+                    language,
+                    stopped,
+                },
+            );
+            if stopped {
+                voice.stop_all_audio();
+                emit(tx, ctx, UiEvent::VoiceState(VoiceUiState::Idle));
+                emit(
+                    tx,
+                    ctx,
+                    UiEvent::AudioStatus("Voice stop phrase detected".into()),
+                );
+            } else if text.trim().is_empty() {
+                emit(tx, ctx, UiEvent::VoiceState(VoiceUiState::Idle));
+                emit(tx, ctx, UiEvent::AudioStatus("No speech detected".into()));
+            }
+        }
+        NodeEvent::ChatReply { text, language } => {
+            emit(tx, ctx, UiEvent::ChatReply { text, language });
+            if !voice.auto_speak.load(Ordering::Acquire) {
+                emit(tx, ctx, UiEvent::VoiceState(VoiceUiState::Idle));
+            }
+        }
+        NodeEvent::AudioReceived { meta, wav_bytes } => {
+            if voice.auto_speak.load(Ordering::Acquire) {
+                let my_gen = voice.audio_gen.fetch_add(1, Ordering::AcqRel) + 1;
+                match voice.player.play_wav_async(wav_bytes) {
+                    Ok(()) => {
+                        emit(tx, ctx, UiEvent::VoiceState(VoiceUiState::Speaking));
+                        emit(tx, ctx, UiEvent::AudioStatus("Speaking reply...".into()));
+                        let player = Arc::clone(&voice.player);
+                        let audio_gen = Arc::clone(&voice.audio_gen);
+                        let tx_clone = tx.clone();
+                        let ctx_clone = ctx.clone();
+                        tokio::spawn(async move {
+                            while audio_gen.load(Ordering::Acquire) == my_gen {
+                                tokio::time::sleep(Duration::from_millis(120)).await;
+                                if audio_gen.load(Ordering::Acquire) != my_gen {
+                                    break;
+                                }
+                                if !player.is_playing() {
+                                    emit(&tx_clone, &ctx_clone, UiEvent::VoiceState(VoiceUiState::Idle));
+                                    emit(&tx_clone, &ctx_clone, UiEvent::AudioStatus("Ready".into()));
+                                    break;
+                                }
+                            }
+                        });
+                    }
+                    Err(e) => {
+                        emit(tx, ctx, UiEvent::VoiceState(VoiceUiState::Error));
+                        emit(
+                            tx,
+                            ctx,
+                            UiEvent::AudioStatus(format!("Audio playback failed: {e}")),
+                        );
+                    }
+                }
+            } else {
+                emit(tx, ctx, UiEvent::VoiceState(VoiceUiState::Idle));
+                emit(
+                    tx,
+                    ctx,
+                    UiEvent::AudioStatus("Audio received (auto-speak muted)".into()),
+                );
+            }
+            // Drop raw WAV bytes after playback trigger so UI thread never retains large buffers.
+            emit(
+                tx,
+                ctx,
+                UiEvent::Node(NodeEvent::AudioReceived {
+                    meta,
+                    wav_bytes: Vec::new(),
+                }),
+            );
+        }
+        NodeEvent::BargeIn { .. } => {
+            voice.stop_all_audio();
+            emit(tx, ctx, UiEvent::VoiceState(VoiceUiState::Idle));
+            emit(
+                tx,
+                ctx,
+                UiEvent::AudioStatus("Stopped by barge-in".into()),
+            );
+            emit(tx, ctx, UiEvent::Node(ev));
+        }
+        other => {
+            emit(tx, ctx, UiEvent::Node(other));
         }
     }
 }
@@ -626,6 +1065,7 @@ fn spawn_node_session(
     ev_tx: Sender<UiEvent>,
     pending: PendingApprovals,
     egui_ctx: egui::Context,
+    voice: VoiceRuntime,
 ) -> (NodeHandle, TokioJoinHandle<()>) {
     let (handle, cancel, control_rx) = NodeClient::channel();
     let identity = match profile.device_identity() {
@@ -669,7 +1109,7 @@ fn spawn_node_session(
     let forward_ctx = egui_ctx.clone();
     tokio::spawn(async move {
         while let Some(ev) = node_ev_rx.recv().await {
-            emit(&forward_tx, &forward_ctx, UiEvent::Node(ev));
+            handle_node_event_side_effects(ev, &forward_tx, &forward_ctx, &voice);
         }
     });
 

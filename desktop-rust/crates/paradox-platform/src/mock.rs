@@ -8,8 +8,8 @@ use serde::{Deserialize, Serialize};
 use crate::delta::encode_jpeg_rgb;
 use crate::fs_safe::validate_virtual_path;
 use crate::{
-    CapturedFrame, CommandOutput, DirEntryInfo, MouseButton, PlatformBackend, PlatformError,
-    PlatformInfo, ScrollDir,
+    filter_and_sort_apps, match_text_score, AppEntry, CapturedFrame, CommandOutput, DirEntryInfo,
+    MouseButton, PlatformBackend, PlatformError, PlatformInfo, ScrollDir, WindowInfo,
 };
 
 /// Recorded invocation performed on [`MockPlatform`].
@@ -58,6 +58,26 @@ pub enum RecordedAction {
     ClipboardSet {
         text: String,
     },
+    DragMouse {
+        x1: i32,
+        y1: i32,
+        x2: i32,
+        y2: i32,
+        button: MouseButton,
+        steps: u32,
+    },
+    DrawPath {
+        points: Vec<[i32; 2]>,
+        button: MouseButton,
+        steps_per_segment: u32,
+    },
+    ListWindows,
+    FocusWindow {
+        query: String,
+    },
+    ListApps {
+        query: String,
+    },
 }
 
 struct MockState {
@@ -66,6 +86,8 @@ struct MockState {
     rgb_frame: Vec<u8>,
     clipboard: String,
     files: BTreeMap<String, String>,
+    windows: Vec<WindowInfo>,
+    apps: Vec<AppEntry>,
     command_output: CommandOutput,
     recorded: Vec<RecordedAction>,
 }
@@ -87,6 +109,8 @@ impl MockPlatform {
                 rgb_frame,
                 clipboard: String::new(),
                 files: BTreeMap::new(),
+                windows: Vec::new(),
+                apps: Vec::new(),
                 command_output: CommandOutput {
                     exit_code: 0,
                     stdout: "mock-ok".into(),
@@ -96,6 +120,16 @@ impl MockPlatform {
                 recorded: Vec::new(),
             }),
         }
+    }
+
+    /// Configure the window list returned by `list_windows` and searched by `focus_window`.
+    pub fn set_windows(&self, windows: Vec<WindowInfo>) {
+        self.lock_state().windows = windows;
+    }
+
+    /// Configure the app entries returned and filtered by `list_apps`.
+    pub fn set_apps(&self, apps: Vec<AppEntry>) {
+        self.lock_state().apps = apps;
     }
 
     /// Replace the synthetic RGB frame returned by `capture_screen`.
@@ -347,5 +381,93 @@ impl PlatformBackend for MockPlatform {
         });
         st.clipboard = text.to_string();
         Ok(())
+    }
+
+    fn drag_mouse(
+        &self,
+        x1: i32,
+        y1: i32,
+        x2: i32,
+        y2: i32,
+        button: MouseButton,
+        steps: u32,
+    ) -> Result<(), PlatformError> {
+        self.lock_state().recorded.push(RecordedAction::DragMouse {
+            x1,
+            y1,
+            x2,
+            y2,
+            button,
+            steps: steps.clamp(1, 200),
+        });
+        Ok(())
+    }
+
+    fn draw_path(
+        &self,
+        points: &[[i32; 2]],
+        button: MouseButton,
+        steps_per_segment: u32,
+    ) -> Result<(), PlatformError> {
+        if points.len() < 2 || points.len() > 500 {
+            return Err(PlatformError::InvalidArg(format!(
+                "draw_path requires 2..=500 points, got {}",
+                points.len()
+            )));
+        }
+        self.lock_state().recorded.push(RecordedAction::DrawPath {
+            points: points.to_vec(),
+            button,
+            steps_per_segment: steps_per_segment.clamp(1, 200),
+        });
+        Ok(())
+    }
+
+    fn list_windows(&self) -> Result<Vec<WindowInfo>, PlatformError> {
+        let mut st = self.lock_state();
+        st.recorded.push(RecordedAction::ListWindows);
+        Ok(st.windows.clone())
+    }
+
+    fn focus_window(&self, query: &str) -> Result<WindowInfo, PlatformError> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() || trimmed.contains('\0') {
+            return Err(PlatformError::InvalidArg("invalid window query".into()));
+        }
+        let q = trimmed.to_ascii_lowercase();
+        let mut st = self.lock_state();
+        st.recorded.push(RecordedAction::FocusWindow {
+            query: trimmed.to_string(),
+        });
+        let mut best: Option<(u8, String, usize)> = None;
+        for (idx, win) in st.windows.iter().enumerate() {
+            if let Some(score) = match_text_score(&win.title, &q) {
+                let lower = win.title.to_ascii_lowercase();
+                let replace = match best.as_ref() {
+                    None => true,
+                    Some((bs, bt, _)) => (score, &lower) < (*bs, bt),
+                };
+                if replace {
+                    best = Some((score, lower, idx));
+                }
+            }
+        }
+        let Some((_, _, target_idx)) = best else {
+            return Err(PlatformError::InvalidArg(format!(
+                "no visible window matching '{trimmed}'"
+            )));
+        };
+        for (idx, win) in st.windows.iter_mut().enumerate() {
+            win.is_foreground = idx == target_idx;
+        }
+        Ok(st.windows[target_idx].clone())
+    }
+
+    fn list_apps(&self, query: &str) -> Result<Vec<AppEntry>, PlatformError> {
+        let mut st = self.lock_state();
+        st.recorded.push(RecordedAction::ListApps {
+            query: query.to_string(),
+        });
+        Ok(filter_and_sort_apps(st.apps.clone(), query))
     }
 }

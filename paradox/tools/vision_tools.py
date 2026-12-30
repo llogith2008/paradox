@@ -4,17 +4,44 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import io
 import json
 import re
 from typing import Any, Callable
+
+import numpy as np
+from PIL import Image
 
 from paradox.ai.router import ModelRouter
 from paradox.tools.base import ToolRegistry, ToolResult, ToolSpec
 from paradox.tools.clipboard_tools import write_clipboard_sync
 from paradox.tools.file_tools import _resolve_safe_path
 from paradox.vision.camera import CameraManager
+from paradox.vision.frame_delta import compute_dhash, hamming_distance
 from paradox.vision.input_ctrl import LinuxInputController
 from paradox.vision.screen import ScreenCaptureManager, VisionScreenAnalyzer, extract_ocr_text
+
+_NO_CHANGE_WARNING = " WARNING: screen pixels did NOT visibly change after action."
+
+
+def compute_frame_changed(before_bytes: bytes, after_bytes: bytes) -> bool:
+    """Return True if two screenshots differ visibly via dHash or grayscale pixel diff."""
+    if not before_bytes or not after_bytes:
+        return False
+    try:
+        with Image.open(io.BytesIO(before_bytes)) as b_im, Image.open(io.BytesIO(after_bytes)) as a_im:
+            h1 = compute_dhash(b_im)
+            h2 = compute_dhash(a_im)
+            if hamming_distance(h1, h2) >= 2:
+                return True
+            b_arr = np.asarray(b_im.convert("L").resize((128, 128), Image.Resampling.BILINEAR), dtype=np.float32)
+            a_arr = np.asarray(a_im.convert("L").resize((128, 128), Image.Resampling.BILINEAR), dtype=np.float32)
+            diff = np.abs(a_arr - b_arr)
+            mean_diff = float(diff.mean())
+            changed_frac = float((diff > 12.0).mean())
+            return mean_diff >= 1.5 or changed_frac >= 0.002
+    except Exception:
+        return False
 
 _RESTRICTED_PAGE_RE = re.compile(
     r"\b(proctored|certification\s+exam|final\s+exam|compliance\s+training|graded\s+quiz|recaptcha|hcaptcha|turnstile|verify\s+you\s+are\s+human)\b",
@@ -59,8 +86,36 @@ def register_vision_tools(
         except Exception:
             return "", ""
 
+    async def _capture_remote_with_hide(reason: str = "screenshot") -> tuple[bool, bytes, int, int, str, str | None]:
+        sess = node_bridge.get_session() if hasattr(node_bridge, "get_session") else None
+        # Only signal companion window auto-hide for registered desktop nodes (metadata populated via node_register).
+        can_hide = bool(sess is not None and sess.metadata and hasattr(node_bridge, "send_window_visibility"))
+        hid = False
+        if can_hide:
+            try:
+                hid = bool(await node_bridge.send_window_visibility(False, reason=reason))
+            except Exception:
+                hid = False
+        if hid:
+            await asyncio.sleep(0.12)
+        try:
+            return await node_bridge.screenshot_bytes()
+        finally:
+            if can_hide:
+                try:
+                    await node_bridge.send_window_visibility(True, reason="done")
+                except Exception:
+                    pass
+
+    async def _emit_cursor(x: int, y: int, label: str = "", action: str = "move", duration_ms: int = 900) -> None:
+        if node_bridge is not None and hasattr(node_bridge, "send_overlay_cursor"):
+            try:
+                await node_bridge.send_overlay_cursor(int(x), int(y), label=label, action=action, duration_ms=duration_ms)
+            except Exception:
+                pass
+
     async def _remote_identify_ui_target(target_description: str) -> dict[str, Any]:
-        ok_s, raw, w, h, src, err = await node_bridge.screenshot_bytes()
+        ok_s, raw, w, h, src, err = await _capture_remote_with_hide("identify_target")
         if not ok_s:
             return {"ok": False, "found": False, "error": err or "Remote screenshot failed."}
         if w <= 0 or h <= 0:
@@ -111,6 +166,7 @@ def register_vision_tools(
             "source": src,
             "element_label": str(parsed.get("element_label") or target_description),
             "reason": str(parsed.get("reason") or ""),
+            "_raw_bytes": raw,
         }
 
     async def take_screenshot() -> ToolResult:
@@ -118,7 +174,7 @@ def register_vision_tools(
             blocked = _require_laptop("SCREENSHOT")
             if blocked is not None:
                 return blocked
-            ok_s, raw, w, h, src, err = await node_bridge.screenshot_bytes()
+            ok_s, raw, w, h, src, err = await _capture_remote_with_hide("screenshot")
             if not ok_s:
                 msg = str(err or "Remote screenshot failed.")
                 return ToolResult(ok=False, tool="SCREENSHOT", summary=msg, error=msg)
@@ -191,7 +247,7 @@ def register_vision_tools(
             blocked = _require_laptop("VISION_ANALYSIS")
             if blocked is not None:
                 return blocked
-            ok_s, raw, w, h, src, err = await node_bridge.screenshot_bytes()
+            ok_s, raw, w, h, src, err = await _capture_remote_with_hide("vision_analysis")
             if not ok_s:
                 msg = str(err or "Remote screenshot failed.")
                 return ToolResult(ok=False, tool="VISION_ANALYSIS", summary=msg, error=msg)
@@ -249,12 +305,14 @@ def register_vision_tools(
         chosen_x = x
         chosen_y = y
         identified: dict[str, Any] = {}
+        before_raw = b""
         if target.strip() and (chosen_x is None or chosen_y is None):
             identified = (
                 await _remote_identify_ui_target(target.strip())
                 if _use_laptop()
                 else await analyzer.identify_ui_target(target.strip())
             )
+            before_raw = identified.pop("_raw_bytes", b"") if isinstance(identified, dict) else b""
             if not identified.get("found"):
                 return ToolResult(
                     ok=False,
@@ -276,6 +334,12 @@ def register_vision_tools(
 
         if _use_laptop():
             btn = (button or "left").strip().lower()
+            if not before_raw:
+                b_ok, b_bytes, _bw, _bh, _bsrc, _berr = await _capture_remote_with_hide("click_before")
+                if b_ok and b_bytes:
+                    before_raw = b_bytes
+            click_label = f"clicking {identified.get('element_label', target) or f'({chosen_x}, {chosen_y})'}"
+            await _emit_cursor(int(chosen_x), int(chosen_y), label=click_label, action="click")
             res = await node_bridge.call_tool(
                 None,
                 "click",
@@ -285,16 +349,21 @@ def register_vision_tools(
                 err = str(res.get("error") or "Remote click failed.")
                 return ToolResult(ok=False, tool="CLICK_SCREEN", summary=err, error=err, data=res)
             await asyncio.sleep(0.25)
-            v_ok, v_raw, _vw, _vh, _vsrc, _verr = await node_bridge.screenshot_bytes()
+            v_ok, v_raw, _vw, _vh, _vsrc, _verr = await _capture_remote_with_hide("click_after")
             v_fname = ""
             if v_ok and v_raw:
                 _vp, v_fname = await asyncio.to_thread(_save_latest_laptop_shot, v_raw)
+            screen_changed = compute_frame_changed(before_raw, v_raw) if (before_raw and v_ok and v_raw) else False
+            summary = (
+                f"Performed {btn} click at ({chosen_x}, {chosen_y}) on paired laptop '{res.get('device_id', '')}'"
+                + (f" on '{identified.get('element_label', target)}'" if target.strip() else "")
+                + (" and verified screen state." if v_ok else ".")
+                + (_NO_CHANGE_WARNING if (before_raw and v_ok and not screen_changed) else "")
+            )
             return ToolResult(
                 ok=True,
                 tool="CLICK_SCREEN",
-                summary=f"Performed {btn} click at ({chosen_x}, {chosen_y}) on paired laptop '{res.get('device_id', '')}'"
-                + (f" on '{identified.get('element_label', target)}'" if target.strip() else "")
-                + (" and verified screen state." if v_ok else "."),
+                summary=summary,
                 data={
                     "x": chosen_x,
                     "y": chosen_y,
@@ -302,11 +371,13 @@ def register_vision_tools(
                     "device_id": res.get("device_id", ""),
                     "identified": identified,
                     "verified": v_ok,
+                    "screen_changed": screen_changed,
                     "artifact_url": f"/api/vision/artifact/screenshots/{v_fname}" if v_fname else "",
                     "remote": res,
                 },
             )
 
+        local_before = await asyncio.to_thread(screen_mgr.capture_screen, False)
         ok, err = await asyncio.to_thread(input_ctrl.click, int(chosen_x), int(chosen_y), button)
         if not ok:
             return ToolResult(ok=False, tool="CLICK_SCREEN", summary=f"Click failed: {err}", error=err)
@@ -315,18 +386,25 @@ def register_vision_tools(
         await asyncio.sleep(0.25)
         verify_shot = await asyncio.to_thread(screen_mgr.capture_screen)
         verify_fname = verify_shot.path.name if verify_shot.ok and verify_shot.path else ""
+        screen_changed = (
+            compute_frame_changed(local_before.png_bytes, verify_shot.png_bytes)
+            if (local_before.ok and verify_shot.ok)
+            else False
+        )
         return ToolResult(
             ok=True,
             tool="CLICK_SCREEN",
             summary=f"Performed {button} click at ({chosen_x}, {chosen_y})"
             + (f" on '{identified.get('element_label', target)}'" if target.strip() else "")
-            + (" and verified screen state." if verify_shot.ok else "."),
+            + (" and verified screen state." if verify_shot.ok else ".")
+            + (_NO_CHANGE_WARNING if (local_before.ok and verify_shot.ok and not screen_changed) else ""),
             data={
                 "x": chosen_x,
                 "y": chosen_y,
                 "button": button,
                 "identified": identified,
                 "verified": verify_shot.ok,
+                "screen_changed": screen_changed,
                 "artifact_url": f"/api/vision/artifact/screenshots/{verify_fname}" if verify_fname else "",
             },
         )
@@ -336,6 +414,7 @@ def register_vision_tools(
             blocked = _require_laptop("MOVE_MOUSE")
             if blocked is not None:
                 return blocked
+            await _emit_cursor(int(x), int(y), label=f"moving to ({int(x)}, {int(y)})", action="move")
             res = await node_bridge.call_tool(None, "move_mouse", {"x": int(x), "y": int(y)})
             if not res.get("ok"):
                 err = str(res.get("error") or "Remote cursor move failed.")
@@ -357,6 +436,207 @@ def register_vision_tools(
         if not ok:
             return ToolResult(ok=False, tool="MOVE_MOUSE", summary=f"Move mouse failed: {err}", error=err)
         return ToolResult(ok=True, tool="MOVE_MOUSE", summary=f"Moved cursor to ({int(x)}, {int(y)}).", data={"x": int(x), "y": int(y)})
+
+    async def drag_mouse(
+        x1: int,
+        y1: int,
+        x2: int,
+        y2: int,
+        button: str = "left",
+        steps: int = 14,
+        label: str = "",
+    ) -> ToolResult:
+        btn = (button or "left").strip().lower()
+        if btn not in {"left", "right", "middle"}:
+            btn = "left"
+        clamped_steps = max(1, min(100, int(steps)))
+        ix1, iy1, ix2, iy2 = int(x1), int(y1), int(x2), int(y2)
+        if _use_laptop():
+            blocked = _require_laptop("DRAG_MOUSE")
+            if blocked is not None:
+                return blocked
+            b_ok, b_raw, _bw, _bh, _bsrc, _berr = await _capture_remote_with_hide("drag_before")
+            await _emit_cursor(ix1, iy1, label=label or f"dragging to ({ix2}, {iy2})", action="drag")
+            res = await node_bridge.call_tool(
+                None,
+                "drag_mouse",
+                {"x1": ix1, "y1": iy1, "x2": ix2, "y2": iy2, "button": btn, "steps": clamped_steps},
+            )
+            if not res.get("ok"):
+                err = str(res.get("error") or "Remote drag failed.")
+                return ToolResult(ok=False, tool="DRAG_MOUSE", summary=err, error=err, data=res)
+            await asyncio.sleep(0.2)
+            v_ok, v_raw, _vw, _vh, _vsrc, _verr = await _capture_remote_with_hide("drag_after")
+            v_fname = ""
+            if v_ok and v_raw:
+                _vp, v_fname = await asyncio.to_thread(_save_latest_laptop_shot, v_raw)
+            screen_changed = compute_frame_changed(b_raw, v_raw) if (b_ok and b_raw and v_ok and v_raw) else False
+            summary = (
+                f"Dragged ({ix1}, {iy1}) -> ({ix2}, {iy2}) ({btn}) on paired laptop '{res.get('device_id', '')}'."
+                + (_NO_CHANGE_WARNING if (b_ok and v_ok and not screen_changed) else "")
+            )
+            return ToolResult(
+                ok=True,
+                tool="DRAG_MOUSE",
+                summary=summary,
+                data={
+                    "x1": ix1,
+                    "y1": iy1,
+                    "x2": ix2,
+                    "y2": iy2,
+                    "button": btn,
+                    "steps": clamped_steps,
+                    "label": label,
+                    "device_id": res.get("device_id", ""),
+                    "verified": v_ok,
+                    "screen_changed": screen_changed,
+                    "artifact_url": f"/api/vision/artifact/screenshots/{v_fname}" if v_fname else "",
+                    "remote": res,
+                },
+            )
+        dragger = getattr(input_ctrl, "drag_mouse", None) or getattr(input_ctrl, "drag", None)
+        if dragger is None:
+            return ToolResult(
+                ok=False,
+                tool="DRAG_MOUSE",
+                summary="Mouse drag requires a connected paired laptop (local input controller has no drag support).",
+                error="Unsupported locally.",
+            )
+        local_before = await asyncio.to_thread(screen_mgr.capture_screen, False)
+        res_d = await asyncio.to_thread(dragger, ix1, iy1, ix2, iy2, btn, clamped_steps)
+        ok, err = res_d if isinstance(res_d, tuple) else (bool(res_d), "")
+        if not ok:
+            return ToolResult(ok=False, tool="DRAG_MOUSE", summary=f"Drag failed: {err}", error=err)
+        await asyncio.sleep(0.2)
+        verify_shot = await asyncio.to_thread(screen_mgr.capture_screen)
+        screen_changed = (
+            compute_frame_changed(local_before.png_bytes, verify_shot.png_bytes)
+            if (local_before.ok and verify_shot.ok)
+            else False
+        )
+        return ToolResult(
+            ok=True,
+            tool="DRAG_MOUSE",
+            summary=f"Dragged ({ix1}, {iy1}) -> ({ix2}, {iy2}) ({btn})."
+            + (_NO_CHANGE_WARNING if (local_before.ok and verify_shot.ok and not screen_changed) else ""),
+            data={
+                "x1": ix1,
+                "y1": iy1,
+                "x2": ix2,
+                "y2": iy2,
+                "button": btn,
+                "steps": clamped_steps,
+                "screen_changed": screen_changed,
+            },
+        )
+
+    async def draw_path(
+        points: list[list[int]],
+        button: str = "left",
+        steps_per_segment: int = 4,
+        label: str = "",
+    ) -> ToolResult:
+        if not isinstance(points, list) or len(points) < 2:
+            return ToolResult(
+                ok=False,
+                tool="DRAW_PATH",
+                summary="DRAW_PATH requires a 'points' list with at least two [x, y] coordinates.",
+                error="Invalid points list.",
+            )
+        clean_pts: list[list[int]] = []
+        for pt in points[:500]:
+            if not isinstance(pt, (list, tuple)) or len(pt) != 2:
+                return ToolResult(
+                    ok=False,
+                    tool="DRAW_PATH",
+                    summary="Each point in DRAW_PATH must be a [x, y] coordinate pair.",
+                    error="Invalid point entry.",
+                )
+            try:
+                clean_pts.append([int(pt[0]), int(pt[1])])
+            except (TypeError, ValueError):
+                return ToolResult(
+                    ok=False,
+                    tool="DRAW_PATH",
+                    summary="DRAW_PATH coordinates must be integers.",
+                    error="Non-integer coordinate.",
+                )
+        btn = (button or "left").strip().lower()
+        if btn not in {"left", "right", "middle"}:
+            btn = "left"
+        clamped_steps = max(1, min(25, int(steps_per_segment)))
+        if _use_laptop():
+            blocked = _require_laptop("DRAW_PATH")
+            if blocked is not None:
+                return blocked
+            b_ok, b_raw, _bw, _bh, _bsrc, _berr = await _capture_remote_with_hide("draw_before")
+            await _emit_cursor(
+                clean_pts[0][0],
+                clean_pts[0][1],
+                label=label or f"drawing path ({len(clean_pts)} pts)",
+                action="draw",
+            )
+            res = await node_bridge.call_tool(
+                None,
+                "draw_path",
+                {"points": clean_pts, "button": btn, "steps_per_segment": clamped_steps},
+            )
+            if not res.get("ok"):
+                err = str(res.get("error") or "Remote draw_path failed.")
+                return ToolResult(ok=False, tool="DRAW_PATH", summary=err, error=err, data=res)
+            await asyncio.sleep(0.2)
+            v_ok, v_raw, _vw, _vh, _vsrc, _verr = await _capture_remote_with_hide("draw_after")
+            v_fname = ""
+            if v_ok and v_raw:
+                _vp, v_fname = await asyncio.to_thread(_save_latest_laptop_shot, v_raw)
+            screen_changed = compute_frame_changed(b_raw, v_raw) if (b_ok and b_raw and v_ok and v_raw) else False
+            summary = (
+                f"Drew path across {len(clean_pts)} point(s) on paired laptop '{res.get('device_id', '')}'."
+                + (_NO_CHANGE_WARNING if (b_ok and v_ok and not screen_changed) else "")
+            )
+            return ToolResult(
+                ok=True,
+                tool="DRAW_PATH",
+                summary=summary,
+                data={
+                    "points_count": len(clean_pts),
+                    "button": btn,
+                    "steps_per_segment": clamped_steps,
+                    "label": label,
+                    "device_id": res.get("device_id", ""),
+                    "verified": v_ok,
+                    "screen_changed": screen_changed,
+                    "artifact_url": f"/api/vision/artifact/screenshots/{v_fname}" if v_fname else "",
+                    "remote": res,
+                },
+            )
+        drawer = getattr(input_ctrl, "draw_path", None)
+        if drawer is None:
+            return ToolResult(
+                ok=False,
+                tool="DRAW_PATH",
+                summary="DRAW_PATH requires a connected paired laptop (local input controller has no draw_path support).",
+                error="Unsupported locally.",
+            )
+        local_before = await asyncio.to_thread(screen_mgr.capture_screen, False)
+        res_d = await asyncio.to_thread(drawer, clean_pts, btn, clamped_steps)
+        ok, err = res_d if isinstance(res_d, tuple) else (bool(res_d), "")
+        if not ok:
+            return ToolResult(ok=False, tool="DRAW_PATH", summary=f"Draw path failed: {err}", error=err)
+        await asyncio.sleep(0.2)
+        verify_shot = await asyncio.to_thread(screen_mgr.capture_screen)
+        screen_changed = (
+            compute_frame_changed(local_before.png_bytes, verify_shot.png_bytes)
+            if (local_before.ok and verify_shot.ok)
+            else False
+        )
+        return ToolResult(
+            ok=True,
+            tool="DRAW_PATH",
+            summary=f"Drew path across {len(clean_pts)} point(s)."
+            + (_NO_CHANGE_WARNING if (local_before.ok and verify_shot.ok and not screen_changed) else ""),
+            data={"points_count": len(clean_pts), "button": btn, "screen_changed": screen_changed},
+        )
 
     async def type_text(text: str, auto_indent_editor: bool = False) -> ToolResult:
         if _use_laptop():
@@ -773,6 +1053,39 @@ def register_vision_tools(
             parameters={"x": "x pixel coordinate", "y": "y pixel coordinate"},
             required_params=("x", "y"),
             handler=move_mouse,
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="DRAG_MOUSE",
+            category="input",
+            description="Press and drag the mouse smoothly from (x1, y1) to (x2, y2) for drawing, shapes, or sliders; reports screen_changed",
+            parameters={
+                "x1": "start x pixel",
+                "y1": "start y pixel",
+                "x2": "end x pixel",
+                "y2": "end y pixel",
+                "button": "'left', 'right', or 'middle' (default 'left')",
+                "steps": "interpolation steps (1-100, default 14)",
+                "label": "optional overlay cursor label",
+            },
+            required_params=("x1", "y1", "x2", "y2"),
+            handler=drag_mouse,
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="DRAW_PATH",
+            category="input",
+            description="Draw a continuous polyline stroke across [[x, y], ...] coordinates on a canvas; reports screen_changed",
+            parameters={
+                "points": "list of [x, y] pixel coordinate pairs (at least 2 points)",
+                "button": "'left', 'right', or 'middle' (default 'left')",
+                "steps_per_segment": "interpolation steps per segment (1-25, default 4)",
+                "label": "optional overlay cursor label",
+            },
+            required_params=("points",),
+            handler=draw_path,
         )
     )
     registry.register(

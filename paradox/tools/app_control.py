@@ -226,6 +226,8 @@ def register_app_tools(
     node_bridge: Any = None,
 ) -> None:
     """Register application, window, and system-settings tools (laptop-first when paired)."""
+    from paradox.server.node_bridge import _check_command_ok
+
     discovery = AppDiscovery()
 
     _WINDOWS_COMMON_APPS = [
@@ -259,9 +261,32 @@ def register_app_tools(
             return {}
         return {row["app_name"]: row["launch_count"] for row in store.get_frequent_apps(limit=50)}
 
-    def discover_apps(query: str = "") -> ToolResult:
+    async def discover_apps(query: str = "") -> ToolResult:
         if _use_laptop():
             q = query.strip().lower()
+            if node_bridge.is_remote_target_active():
+                res = await node_bridge.call_tool(None, "list_apps", {"query": query.strip()}, timeout_s=10.0)
+                if res.get("ok"):
+                    raw_data = res.get("data")
+                    raw_apps = raw_data.get("apps") if isinstance(raw_data, dict) else (raw_data if isinstance(raw_data, list) else None)
+                    if isinstance(raw_apps, list) and raw_apps:
+                        items: list[dict[str, Any]] = []
+                        names: list[str] = []
+                        for entry in raw_apps:
+                            if isinstance(entry, str):
+                                nm = entry.strip()
+                                if nm and (not q or q in nm.lower()):
+                                    items.append({"name": nm, "target": nm})
+                                    names.append(nm)
+                            elif isinstance(entry, dict):
+                                nm = str(entry.get("name") or entry.get("title") or "").strip()
+                                tgt = str(entry.get("target") or entry.get("exe") or entry.get("path") or nm).strip()
+                                if nm and (not q or q in nm.lower() or q in tgt.lower()):
+                                    items.append({"name": nm, "target": tgt})
+                                    names.append(nm)
+                        if items:
+                            summary = f"Found {len(items)} app(s) on paired laptop: " + ", ".join(names[:12])
+                            return ToolResult(ok=True, tool="DISCOVER_APPS", summary=summary, data={"apps": items, "laptop_mode": True, "source": "node_list_apps"})
             matched = [a for a in _WINDOWS_COMMON_APPS if not q or q in a.lower()]
             items = [{"name": a, "target": a.lower().split(" / ")[0]} for a in matched]
             note = " (any PATH executable or Start-Menu app name can also be passed to OPEN_APP)"
@@ -270,7 +295,7 @@ def register_app_tools(
                 if matched
                 else f"No built-in alias matched '{query}', but you can try OPEN_APP('{query}') directly on the paired laptop."
             )
-            return ToolResult(ok=True, tool="DISCOVER_APPS", summary=summary, data={"apps": items, "laptop_mode": True})
+            return ToolResult(ok=True, tool="DISCOVER_APPS", summary=summary, data={"apps": items, "laptop_mode": True, "source": "fallback"})
         matches = discovery.find_best(query, usage_counts=_usage_map())
         items = [
             {
@@ -375,7 +400,7 @@ def register_app_tools(
                 cmd = f"powershell -NoProfile -Command \"Stop-Process -Name {_ps_quote(stem)} -ErrorAction Stop\""
             else:
                 cmd = f"pkill -f -- {_ps_quote(stem)}"
-            res = await node_bridge.call_tool(None, "run_command", {"cmd": cmd, "timeout_ms": 10_000}, confirmed=True)
+            res = _check_command_ok(await node_bridge.call_tool(None, "run_command", {"cmd": cmd, "timeout_ms": 10_000}, confirmed=True))
             if not res.get("ok"):
                 err = str(res.get("error") or f"Failed to close '{stem}' on paired laptop.")
                 return ToolResult(ok=False, tool="CLOSE_APP", summary=err, error=err, data=res)
@@ -440,6 +465,33 @@ def register_app_tools(
             blocked = _require_laptop("LIST_WINDOWS")
             if blocked is not None:
                 return blocked
+            # Try native node list_windows RPC first.
+            native = await node_bridge.call_tool(None, "list_windows", {}, timeout_s=10.0)
+            if native.get("ok"):
+                data = native.get("data") or {}
+                wins: list[dict[str, Any]] = []
+                lines: list[str] = []
+                if isinstance(data, dict) and isinstance(data.get("windows"), list):
+                    for w in data["windows"]:
+                        if isinstance(w, dict):
+                            app_p = str(w.get("app") or w.get("process") or w.get("process_name") or "").strip()
+                            title_p = str(w.get("title") or "").strip()
+                            wins.append({**w, "app": app_p, "title": title_p})
+                            lines.append(f"{app_p}: {title_p}" if app_p else title_p)
+                        elif isinstance(w, str) and w.strip():
+                            wins.append({"app": "", "title": w.strip()})
+                            lines.append(w.strip())
+                elif isinstance(data, dict) and str(data.get("stdout") or "").strip():
+                    raw_out = str(data.get("stdout") or "").strip()
+                    lines = [ln.strip() for ln in raw_out.splitlines() if ln.strip()]
+                    for ln in lines:
+                        if ": " in ln:
+                            app_p, title_p = ln.split(": ", 1)
+                            wins.append({"app": app_p.strip(), "title": title_p.strip()})
+                        else:
+                            wins.append({"app": "", "title": ln})
+                summary = f"Found {len(wins)} open window(s) on paired laptop: " + (" | ".join(lines[:10]) if lines else "none visible.")
+                return ToolResult(ok=True, tool="LIST_WINDOWS", summary=summary, data={"windows": wins, "device_id": native.get("device_id", ""), "source": "node_list_windows"})
             if node_bridge.active_device_os() == "windows":
                 cmd = (
                     "powershell -NoProfile -Command \""
@@ -447,7 +499,7 @@ def register_app_tools(
                     "Select-Object -First 20 ProcessName,MainWindowTitle | "
                     "ForEach-Object { $_.ProcessName + ': ' + $_.MainWindowTitle }\""
                 )
-                res = await node_bridge.call_tool(None, "run_command", {"cmd": cmd, "timeout_ms": 10_000})
+                res = _check_command_ok(await node_bridge.call_tool(None, "run_command", {"cmd": cmd, "timeout_ms": 10_000}))
                 if not res.get("ok"):
                     err = str(res.get("error") or "Failed listing laptop windows.")
                     return ToolResult(ok=False, tool="LIST_WINDOWS", summary=err, error=err, data=res)
@@ -461,8 +513,9 @@ def register_app_tools(
                     else:
                         wins.append({"app": "", "title": ln})
                 summary = f"Found {len(wins)} open window(s) on paired laptop: " + (" | ".join(lines[:10]) if lines else "none visible.")
-                return ToolResult(ok=True, tool="LIST_WINDOWS", summary=summary, data={"windows": wins, "device_id": res.get("device_id", "")})
-            return ToolResult(ok=False, tool="LIST_WINDOWS", summary="Window listing on non-Windows paired laptops is not implemented; use VISION_ANALYSIS instead.", error="Unsupported OS.")
+                return ToolResult(ok=True, tool="LIST_WINDOWS", summary=summary, data={"windows": wins, "device_id": res.get("device_id", ""), "source": "powershell_fallback"})
+            err = str(native.get("error") or "Window listing on non-Windows paired laptops is not implemented; use VISION_ANALYSIS instead.")
+            return ToolResult(ok=False, tool="LIST_WINDOWS", summary=err, error=err)
         res = await list_desktop_windows()
         wins = res.get("windows") or []
         summary_lines = [
@@ -482,18 +535,27 @@ def register_app_tools(
             if blocked is not None:
                 return blocked
             clean_q = title_query.strip()
+            # Try native node focus_window RPC first.
+            native = await node_bridge.call_tool(None, "focus_window", {"query": clean_q}, timeout_s=10.0)
+            if native.get("ok"):
+                return ToolResult(
+                    ok=True,
+                    tool="SWITCH_WINDOW",
+                    summary=f"Switched focus to '{clean_q}' on paired laptop.",
+                    data={"title_query": clean_q, "device_id": native.get("device_id", ""), "source": "node_focus_window"},
+                )
             if node_bridge.active_device_os() == "windows" and re.fullmatch(r"[A-Za-z0-9._ -]{1,48}", clean_q):
                 cmd = (
                     "powershell -NoProfile -Command \""
                     f"$w = New-Object -ComObject WScript.Shell; if ($w.AppActivate({_ps_quote(clean_q)})) {{ 'OK' }} else {{ exit 1 }}\""
                 )
-                res = await node_bridge.call_tool(None, "run_command", {"cmd": cmd, "timeout_ms": 10_000})
+                res = _check_command_ok(await node_bridge.call_tool(None, "run_command", {"cmd": cmd, "timeout_ms": 10_000}))
                 if res.get("ok"):
                     return ToolResult(
                         ok=True,
                         tool="SWITCH_WINDOW",
                         summary=f"Switched focus to '{clean_q}' on paired laptop.",
-                        data={"title_query": clean_q, "device_id": res.get("device_id", "")},
+                        data={"title_query": clean_q, "device_id": res.get("device_id", ""), "source": "powershell_fallback"},
                     )
                 return ToolResult(
                     ok=False,
@@ -505,7 +567,7 @@ def register_app_tools(
                 ok=False,
                 tool="SWITCH_WINDOW",
                 summary="Use PRESS_KEY('alt+tab') or CLICK_SCREEN on the paired laptop taskbar to switch windows.",
-                error="Unsupported query or OS.",
+                error=str(native.get("error") or "Unsupported query or OS."),
             )
         res = await focus_desktop_window(
             title_query,

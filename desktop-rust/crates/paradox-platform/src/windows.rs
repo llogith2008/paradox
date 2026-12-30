@@ -1,13 +1,17 @@
 //! Windows platform backend using pure-Rust `windows-sys` bindings for
 //! GDI `BitBlt`/`GetDIBits` capture, `SendInput` mouse/keyboard injection,
-//! Win32 clipboard access, and PowerShell/`cmd.exe` execution.
+//! `ShellExecuteW` app launching, Win32 window management, clipboard access,
+//! and PowerShell/`cmd.exe` execution.
 
+use std::fs;
 use std::mem::size_of;
-use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::path::{Path, PathBuf};
 use std::ptr;
+use std::sync::Mutex;
+use std::thread;
+use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
+use windows_sys::Win32::Foundation::{BOOL, CloseHandle, GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
     ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CAPTUREBLT, DIB_RGB_COLORS,
@@ -19,6 +23,10 @@ use windows_sys::Win32::System::DataExchange::{
 use windows_sys::Win32::System::Memory::{
     GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
 };
+use windows_sys::Win32::System::Threading::{
+    AttachThreadInput, GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW,
+    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, VkKeyScanW, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
     KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
@@ -29,20 +37,48 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     VK_F9, VK_HOME, VK_INSERT, VK_LEFT, VK_LWIN, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT,
     VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
+use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetSystemMetrics, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WHEEL_DELTA,
+    BringWindowToTop, EnumWindows, GetForegroundWindow, GetSystemMetrics, GetWindowTextLengthW,
+    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, SetForegroundWindow,
+    ShowWindow, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_RESTORE, SW_SHOWNORMAL, WHEEL_DELTA,
 };
 
 use crate::command::{run_shell_command, safe_list_dir, safe_read_file, safe_write_file};
 use crate::delta::encode_jpeg_rgb;
 use crate::{
-    CapturedFrame, CommandOutput, DirEntryInfo, MouseButton, PlatformBackend, PlatformError,
-    PlatformInfo, ScrollDir,
+    filter_and_sort_apps, interpolate_segment, match_text_score, AppEntry, CapturedFrame,
+    CommandOutput, DirEntryInfo, MouseButton, PlatformBackend, PlatformError, PlatformInfo,
+    ScrollDir, WindowInfo,
 };
 
 /// Win32 ABI constant for UTF-16 clipboard text (avoids pulling `Win32_System_Ole`).
 const CF_UNICODETEXT: u32 = 13;
+const START_MENU_MAX_DEPTH: usize = 4;
+const START_MENU_MAX_ENTRIES: usize = 2_000;
+const APP_CACHE_TTL: Duration = Duration::from_secs(60);
+const DRAG_STEP_DELAY: Duration = Duration::from_millis(6);
+const MAX_PATH_POINTS: usize = 500;
+
+const BUILTIN_APPS: &[(&str, &str)] = &[
+    ("Paint", "mspaint"),
+    ("Chrome", "chrome"),
+    ("Edge", "msedge"),
+    ("Notepad", "notepad"),
+    ("Calculator", "calc"),
+    ("Terminal", "wt"),
+    ("PowerShell", "powershell"),
+    ("Explorer", "explorer"),
+    ("Settings", "ms-settings:"),
+    ("WhatsApp", "whatsapp:"),
+    ("Snipping Tool", "ms-screenclip:"),
+    ("Task Manager", "taskmgr"),
+];
+
+const SAFE_APP_URIS: &[&str] = &["ms-settings:", "ms-screenclip:", "whatsapp:"];
+
+static START_MENU_CACHE: Mutex<Option<(Instant, Vec<AppEntry>)>> = Mutex::new(None);
 
 /// Windows desktop control backend using Win32 APIs via `windows-sys`.
 #[derive(Debug, Clone, Default)]
@@ -226,11 +262,287 @@ fn vk_for_name(name: &str) -> Option<(VIRTUAL_KEY, bool)> {
     Some((vk, false))
 }
 
+fn mouse_button_flags(button: MouseButton) -> (u32, u32) {
+    match button {
+        MouseButton::Left => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
+        MouseButton::Right => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+        MouseButton::Middle => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
+    }
+}
+
+fn move_mouse_abs(x: i32, y: i32) -> Result<(), PlatformError> {
+    let (nx, ny) = normalize_absolute(x, y);
+    send_inputs(&[mouse_input(
+        nx,
+        ny,
+        0,
+        MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+    )])
+}
+
+/// RAII guard guaranteeing a pressed mouse button is released even on intermediate error.
+struct MouseButtonGuard {
+    up_flag: u32,
+    active: bool,
+}
+
+impl MouseButtonGuard {
+    fn press(down_flag: u32, up_flag: u32) -> Result<Self, PlatformError> {
+        send_inputs(&[mouse_input(0, 0, 0, down_flag)])?;
+        Ok(Self {
+            up_flag,
+            active: true,
+        })
+    }
+
+    fn release(mut self) -> Result<(), PlatformError> {
+        self.active = false;
+        send_inputs(&[mouse_input(0, 0, 0, self.up_flag)])
+    }
+}
+
+impl Drop for MouseButtonGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = send_inputs(&[mouse_input(0, 0, 0, self.up_flag)]);
+        }
+    }
+}
+
+fn to_wide_null(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
 fn is_safe_url(target: &str) -> bool {
     (target.starts_with("http://") || target.starts_with("https://"))
         && !target
             .chars()
             .any(|c| c.is_control() || c.is_whitespace() || "\"'&|;^%<>`".contains(c))
+}
+
+fn is_windows_drive_path(target: &str) -> bool {
+    let bytes = target.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+}
+
+fn is_safe_app_uri(target: &str) -> bool {
+    let lower = target.to_ascii_lowercase();
+    SAFE_APP_URIS.iter().any(|prefix| lower == *prefix)
+        || (SAFE_APP_URIS.iter().any(|prefix| lower.starts_with(prefix))
+            && !target
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace() || "\"'&|;^%<>`".contains(c)))
+}
+
+fn validate_shell_target(target: &str) -> Result<(), PlatformError> {
+    if target.is_empty() || target.contains('\0') || target.chars().any(char::is_control) {
+        return Err(PlatformError::InvalidArg("invalid app target".into()));
+    }
+    if target.starts_with("http://") || target.starts_with("https://") {
+        if !is_safe_url(target) {
+            return Err(PlatformError::InvalidArg("unsafe URL target".into()));
+        }
+        return Ok(());
+    }
+    if target.contains(':') && !is_windows_drive_path(target) && !is_safe_app_uri(target) {
+        return Err(PlatformError::InvalidArg(format!(
+            "unsupported URI scheme in target '{target}'"
+        )));
+    }
+    Ok(())
+}
+
+fn shell_execute_open(target: &str) -> Result<(), PlatformError> {
+    validate_shell_target(target)?;
+    let verb = to_wide_null("open");
+    let file = to_wide_null(target);
+    let rc = unsafe {
+        ShellExecuteW(
+            ptr::null_mut(),
+            verb.as_ptr(),
+            file.as_ptr(),
+            ptr::null(),
+            ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    let code = rc as isize;
+    if code <= 32 {
+        return Err(PlatformError::AppLaunch(format!(
+            "ShellExecuteW failed for '{target}' (code={code})"
+        )));
+    }
+    Ok(())
+}
+
+fn scan_start_menu_dir(dir: &Path, depth: usize, out: &mut Vec<AppEntry>) {
+    if depth > START_MENU_MAX_DEPTH || out.len() >= START_MENU_MAX_ENTRIES {
+        return;
+    }
+    let Ok(read_dir) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in read_dir.flatten() {
+        if out.len() >= START_MENU_MAX_ENTRIES {
+            break;
+        }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        if ft.is_dir() {
+            scan_start_menu_dir(&path, depth + 1, out);
+        } else if ft.is_file() {
+            let is_lnk = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("lnk"));
+            if !is_lnk {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let trimmed_stem = stem.trim();
+            if trimmed_stem.is_empty() {
+                continue;
+            }
+            out.push(AppEntry {
+                name: trimmed_stem.to_string(),
+                target: path.to_string_lossy().into_owned(),
+                source: "start_menu".to_string(),
+            });
+        }
+    }
+}
+
+fn cached_windows_apps() -> Vec<AppEntry> {
+    {
+        let cache = START_MENU_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((captured_at, entries)) = cache.as_ref() {
+            if captured_at.elapsed() < APP_CACHE_TTL {
+                return entries.clone();
+            }
+        }
+    }
+
+    let mut entries = Vec::with_capacity(BUILTIN_APPS.len() + 64);
+    for &(name, target) in BUILTIN_APPS {
+        entries.push(AppEntry {
+            name: name.to_string(),
+            target: target.to_string(),
+            source: "builtin".to_string(),
+        });
+    }
+
+    for env_key in ["ProgramData", "APPDATA"] {
+        if let Some(base) = std::env::var_os(env_key) {
+            let menu_dir = PathBuf::from(base)
+                .join("Microsoft")
+                .join("Windows")
+                .join("Start Menu")
+                .join("Programs");
+            if menu_dir.is_dir() {
+                scan_start_menu_dir(&menu_dir, 0, &mut entries);
+            }
+        }
+    }
+
+    let mut cache = START_MENU_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    *cache = Some((Instant::now(), entries.clone()));
+    entries
+}
+
+struct EnumCtx {
+    fg_hwnd: HWND,
+    windows: Vec<(HWND, WindowInfo)>,
+}
+
+fn process_name_for_hwnd(hwnd: HWND) -> String {
+    let mut pid: u32 = 0;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, &mut pid);
+    }
+    if pid == 0 {
+        return String::new();
+    }
+    let hproc: HANDLE = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if hproc.is_null() {
+        return String::new();
+    }
+    let mut buf = vec![0u16; 1024];
+    let mut size = buf.len() as u32;
+    let ok = unsafe {
+        QueryFullProcessImageNameW(hproc, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut size)
+    };
+    unsafe {
+        CloseHandle(hproc);
+    }
+    if ok == 0 || size == 0 {
+        return String::new();
+    }
+    let full = String::from_utf16_lossy(&buf[..(size as usize).min(buf.len())]);
+    Path::new(&full)
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    if lparam == 0 {
+        return 0;
+    }
+    let ctx = &mut *(lparam as *mut EnumCtx);
+    if IsWindowVisible(hwnd) == 0 {
+        return 1;
+    }
+    let text_len = GetWindowTextLengthW(hwnd);
+    if text_len <= 0 {
+        return 1;
+    }
+    let cap = (text_len as usize).saturating_add(1).min(4096);
+    let mut buf = vec![0u16; cap];
+    let copied = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+    if copied <= 0 {
+        return 1;
+    }
+    let title = String::from_utf16_lossy(&buf[..(copied as usize).min(buf.len() - 1)])
+        .trim()
+        .to_string();
+    if title.is_empty() {
+        return 1;
+    }
+    let app = process_name_for_hwnd(hwnd);
+    ctx.windows.push((
+        hwnd,
+        WindowInfo {
+            id: (hwnd as usize).to_string(),
+            title,
+            app,
+            is_foreground: hwnd == ctx.fg_hwnd,
+        },
+    ));
+    1
+}
+
+fn enumerate_windows_with_hwnds() -> Result<Vec<(HWND, WindowInfo)>, PlatformError> {
+    let fg_hwnd = unsafe { GetForegroundWindow() };
+    let mut ctx = EnumCtx {
+        fg_hwnd,
+        windows: Vec::new(),
+    };
+    let lparam = (&mut ctx as *mut EnumCtx) as LPARAM;
+    let ok = unsafe { EnumWindows(Some(enum_windows_proc), lparam) };
+    if ok == 0 && ctx.windows.is_empty() {
+        return Err(PlatformError::Input("EnumWindows failed".into()));
+    }
+    Ok(ctx.windows)
 }
 
 impl PlatformBackend for WindowsPlatform {
@@ -370,11 +682,7 @@ impl PlatformBackend for WindowsPlatform {
         double: bool,
     ) -> Result<(), PlatformError> {
         let (nx, ny) = normalize_absolute(x, y);
-        let (down, up) = match button {
-            MouseButton::Left => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
-            MouseButton::Right => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
-            MouseButton::Middle => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
-        };
+        let (down, up) = mouse_button_flags(button);
         let mut events = Vec::with_capacity(if double { 5 } else { 3 });
         events.push(mouse_input(
             nx,
@@ -392,14 +700,7 @@ impl PlatformBackend for WindowsPlatform {
     }
 
     fn move_mouse(&self, x: i32, y: i32) -> Result<(), PlatformError> {
-        let (nx, ny) = normalize_absolute(x, y);
-        let ev = mouse_input(
-            nx,
-            ny,
-            0,
-            MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
-        );
-        send_inputs(&[ev])
+        move_mouse_abs(x, y)
     }
 
     fn scroll(&self, dir: ScrollDir, amount: i32) -> Result<(), PlatformError> {
@@ -458,26 +759,28 @@ impl PlatformBackend for WindowsPlatform {
 
     fn open_app(&self, target: &str) -> Result<String, PlatformError> {
         let trimmed = target.trim();
-        if trimmed.is_empty() || trimmed.contains('\0') || trimmed.chars().any(char::is_control) {
-            return Err(PlatformError::InvalidArg("invalid app target".into()));
+        validate_shell_target(trimmed)?;
+        match shell_execute_open(trimmed) {
+            Ok(()) => Ok(format!("launched {trimmed} via ShellExecuteW")),
+            Err(direct_err) => {
+                // Only fall back to Start Menu / built-in aliases for non-URL targets.
+                if trimmed.contains(':') {
+                    return Err(direct_err);
+                }
+                let candidates = self.list_apps(trimmed)?;
+                if let Some(best) = candidates
+                    .into_iter()
+                    .find(|e| !e.target.eq_ignore_ascii_case(trimmed))
+                {
+                    shell_execute_open(&best.target)?;
+                    return Ok(format!(
+                        "launched '{}' ({}) via ShellExecuteW",
+                        best.name, best.target
+                    ));
+                }
+                Err(direct_err)
+            }
         }
-        if is_safe_url(trimmed) {
-            let child = Command::new("rundll32.exe")
-                .args(["url.dll,FileProtocolHandler", trimmed])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .map_err(|e| PlatformError::AppLaunch(format!("failed to open url: {e}")))?;
-            return Ok(format!("opened url (pid={})", child.id()));
-        }
-        let child = Command::new(trimmed)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| PlatformError::AppLaunch(format!("failed to launch '{trimmed}': {e}")))?;
-        Ok(format!("launched {trimmed} (pid={})", child.id()))
     }
 
     fn run_command(&self, cmd: &str, timeout_ms: u64) -> Result<CommandOutput, PlatformError> {
@@ -570,5 +873,125 @@ impl PlatformBackend for WindowsPlatform {
             return Err(PlatformError::Clipboard("SetClipboardData failed".into()));
         }
         Ok(())
+    }
+
+    fn drag_mouse(
+        &self,
+        x1: i32,
+        y1: i32,
+        x2: i32,
+        y2: i32,
+        button: MouseButton,
+        steps: u32,
+    ) -> Result<(), PlatformError> {
+        let clamped_steps = steps.clamp(1, 200);
+        let (down, up) = mouse_button_flags(button);
+        move_mouse_abs(x1, y1)?;
+        let guard = MouseButtonGuard::press(down, up)?;
+        thread::sleep(DRAG_STEP_DELAY);
+        for (px, py) in interpolate_segment(x1, y1, x2, y2, clamped_steps) {
+            move_mouse_abs(px, py)?;
+            thread::sleep(DRAG_STEP_DELAY);
+        }
+        guard.release()
+    }
+
+    fn draw_path(
+        &self,
+        points: &[[i32; 2]],
+        button: MouseButton,
+        steps_per_segment: u32,
+    ) -> Result<(), PlatformError> {
+        if points.len() < 2 || points.len() > MAX_PATH_POINTS {
+            return Err(PlatformError::InvalidArg(format!(
+                "draw_path requires 2..={MAX_PATH_POINTS} points, got {}",
+                points.len()
+            )));
+        }
+        let clamped_steps = steps_per_segment.clamp(1, 200);
+        let (down, up) = mouse_button_flags(button);
+        move_mouse_abs(points[0][0], points[0][1])?;
+        let guard = MouseButtonGuard::press(down, up)?;
+        thread::sleep(DRAG_STEP_DELAY);
+        for seg in points.windows(2) {
+            for (px, py) in
+                interpolate_segment(seg[0][0], seg[0][1], seg[1][0], seg[1][1], clamped_steps)
+            {
+                move_mouse_abs(px, py)?;
+                thread::sleep(DRAG_STEP_DELAY);
+            }
+        }
+        guard.release()
+    }
+
+    fn list_windows(&self) -> Result<Vec<WindowInfo>, PlatformError> {
+        Ok(enumerate_windows_with_hwnds()?
+            .into_iter()
+            .map(|(_, info)| info)
+            .collect())
+    }
+
+    fn focus_window(&self, query: &str) -> Result<WindowInfo, PlatformError> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() || trimmed.contains('\0') {
+            return Err(PlatformError::InvalidArg("invalid window query".into()));
+        }
+        let q = trimmed.to_ascii_lowercase();
+        let mut best: Option<(u8, String, HWND, WindowInfo)> = None;
+        for (hwnd, info) in enumerate_windows_with_hwnds()? {
+            if let Some(score) = match_text_score(&info.title, &q) {
+                let title_lower = info.title.to_ascii_lowercase();
+                let replace = match best.as_ref() {
+                    None => true,
+                    Some((bs, bt, _, _)) => (score, &title_lower) < (*bs, bt),
+                };
+                if replace {
+                    best = Some((score, title_lower, hwnd, info));
+                }
+            }
+        }
+
+        let Some((_, _, hwnd, mut info)) = best else {
+            return Err(PlatformError::InvalidArg(format!(
+                "no visible window matching '{trimmed}'"
+            )));
+        };
+
+        unsafe {
+            if IsIconic(hwnd) != 0 {
+                ShowWindow(hwnd, SW_RESTORE);
+            }
+            let cur_tid = GetCurrentThreadId();
+            let fg_hwnd = GetForegroundWindow();
+            let fg_tid = if !fg_hwnd.is_null() {
+                GetWindowThreadProcessId(fg_hwnd, ptr::null_mut())
+            } else {
+                0
+            };
+            let attached =
+                fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, 1) != 0;
+            BringWindowToTop(hwnd);
+            let focused = SetForegroundWindow(hwnd);
+            if attached {
+                AttachThreadInput(cur_tid, fg_tid, 0);
+            }
+            if focused == 0 {
+                return Err(PlatformError::Input(format!(
+                    "SetForegroundWindow failed for '{}'",
+                    info.title
+                )));
+            }
+        }
+        info.is_foreground = true;
+        Ok(info)
+    }
+
+    fn list_apps(&self, query: &str) -> Result<Vec<AppEntry>, PlatformError> {
+        if query.contains('\0') {
+            return Err(PlatformError::InvalidArg(
+                "app query contains null byte".into(),
+            ));
+        }
+        Ok(filter_and_sort_apps(cached_windows_apps(), query))
     }
 }

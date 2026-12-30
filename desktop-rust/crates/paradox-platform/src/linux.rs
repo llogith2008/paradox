@@ -1,7 +1,8 @@
 //! Linux platform backend using pure-Rust `x11rb` (X11 wire protocol, XTest, RandR)
 //! with `xdotool`/`scrot` CLI fallbacks and explicit Wayland portal detection.
 
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
@@ -10,9 +11,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use x11rb::connection::Connection;
 use x11rb::protocol::randr::ConnectionExt as RandrExt;
 use x11rb::protocol::xproto::{
-    ConnectionExt as XprotoExt, ImageFormat, ImageOrder, Screen, VisualClass,
-    BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT, KEY_PRESS_EVENT, KEY_RELEASE_EVENT,
-    MOTION_NOTIFY_EVENT,
+    Atom, AtomEnum, ClientMessageEvent, ConnectionExt as XprotoExt, EventMask, ImageFormat,
+    ImageOrder, Screen, VisualClass, BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT, KEY_PRESS_EVENT,
+    KEY_RELEASE_EVENT, MOTION_NOTIFY_EVENT,
 };
 use x11rb::protocol::xtest::ConnectionExt as XtestExt;
 use x11rb::rust_connection::RustConnection;
@@ -20,15 +21,20 @@ use x11rb::CURRENT_TIME;
 
 use crate::command::{
     run_command_with_stdin_and_timeout, run_command_with_timeout, run_shell_command, safe_list_dir,
-    safe_read_file, safe_write_file,
+    safe_read_file, safe_write_file, MAX_CMD_TIMEOUT_MS,
 };
 use crate::delta::encode_jpeg_rgb;
 use crate::{
-    CapturedFrame, CommandOutput, DirEntryInfo, MouseButton, PlatformBackend, PlatformError,
-    PlatformInfo, ScrollDir,
+    filter_and_sort_apps, interpolate_segment, match_text_score, AppEntry, CapturedFrame,
+    CommandOutput, DirEntryInfo, MouseButton, PlatformBackend, PlatformError, PlatformInfo,
+    ScrollDir, WindowInfo,
 };
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+const DRAG_STEP_DELAY: Duration = Duration::from_millis(6);
+const MAX_PATH_POINTS: usize = 500;
+const DESKTOP_MAX_DEPTH: usize = 2;
+const DESKTOP_MAX_ENTRIES: usize = 2_000;
 
 /// Linux desktop control backend (pure-Rust `x11rb` + `xdotool`/`scrot` fallbacks).
 #[derive(Debug, Clone, Default)]
@@ -449,6 +455,479 @@ fn is_safe_url(target: &str) -> bool {
             .any(|c| c.is_control() || c.is_whitespace())
 }
 
+/// RAII guard ensuring an XTest mouse button is released even if an intermediate call fails.
+struct XtestButtonGuard<'a> {
+    conn: &'a RustConnection,
+    root: u32,
+    btn: u8,
+    active: bool,
+}
+
+impl<'a> XtestButtonGuard<'a> {
+    fn press(conn: &'a RustConnection, root: u32, btn: u8) -> Result<Self, PlatformError> {
+        conn.xtest_fake_input(BUTTON_PRESS_EVENT, btn, CURRENT_TIME, root, 0, 0, 0)
+            .map_err(|e| PlatformError::Input(format!("xtest button press failed: {e}")))?;
+        conn.flush()
+            .map_err(|e| PlatformError::Input(format!("x11 flush failed: {e}")))?;
+        Ok(Self {
+            conn,
+            root,
+            btn,
+            active: true,
+        })
+    }
+
+    fn release(mut self) -> Result<(), PlatformError> {
+        self.active = false;
+        self.conn
+            .xtest_fake_input(BUTTON_RELEASE_EVENT, self.btn, CURRENT_TIME, self.root, 0, 0, 0)
+            .map_err(|e| PlatformError::Input(format!("xtest button release failed: {e}")))?;
+        self.conn
+            .flush()
+            .map_err(|e| PlatformError::Input(format!("x11 flush failed: {e}")))?;
+        Ok(())
+    }
+}
+
+impl Drop for XtestButtonGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = self.conn.xtest_fake_input(
+                BUTTON_RELEASE_EVENT,
+                self.btn,
+                CURRENT_TIME,
+                self.root,
+                0,
+                0,
+                0,
+            );
+            let _ = self.conn.flush();
+        }
+    }
+}
+
+/// RAII guard guaranteeing `xdotool mouseup` runs if a fallback drag/draw fails midway.
+struct XdotoolReleaseGuard {
+    btn: u8,
+    active: bool,
+}
+
+impl XdotoolReleaseGuard {
+    fn disarm(mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for XdotoolReleaseGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let bs = self.btn.to_string();
+            let _ = run_xdotool(&["mouseup", &bs]);
+        }
+    }
+}
+
+fn xtest_move(conn: &RustConnection, root: u32, x: i32, y: i32) -> Result<(), PlatformError> {
+    conn.xtest_fake_input(
+        MOTION_NOTIFY_EVENT,
+        0,
+        CURRENT_TIME,
+        root,
+        x.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+        y.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+        0,
+    )
+    .map_err(|e| PlatformError::Input(format!("xtest move failed: {e}")))?;
+    conn.flush()
+        .map_err(|e| PlatformError::Input(format!("x11 flush failed: {e}")))?;
+    Ok(())
+}
+
+fn xtest_stroke(
+    conn: &RustConnection,
+    root: u32,
+    points: &[[i32; 2]],
+    btn: u8,
+    steps_per_segment: u32,
+) -> Result<(), PlatformError> {
+    let clamped = steps_per_segment.clamp(1, 200);
+    xtest_move(conn, root, points[0][0], points[0][1])?;
+    let guard = XtestButtonGuard::press(conn, root, btn)?;
+    thread::sleep(DRAG_STEP_DELAY);
+    for seg in points.windows(2) {
+        for (px, py) in interpolate_segment(seg[0][0], seg[0][1], seg[1][0], seg[1][1], clamped) {
+            xtest_move(conn, root, px, py)?;
+            thread::sleep(DRAG_STEP_DELAY);
+        }
+    }
+    guard.release()
+}
+
+fn xdotool_stroke(
+    points: &[[i32; 2]],
+    btn: u8,
+    steps_per_segment: u32,
+) -> Result<(), PlatformError> {
+    let clamped = steps_per_segment.clamp(1, 200);
+    let mut script = String::new();
+    script.push_str(&format!("mousemove {} {}\n", points[0][0], points[0][1]));
+    script.push_str(&format!("mousedown {btn}\n"));
+    let guard = XdotoolReleaseGuard { btn, active: true };
+    for seg in points.windows(2) {
+        for (px, py) in interpolate_segment(seg[0][0], seg[0][1], seg[1][0], seg[1][1], clamped) {
+            script.push_str(&format!("mousemove {px} {py}\n"));
+            script.push_str("sleep 0.006\n");
+        }
+    }
+    script.push_str(&format!("mouseup {btn}\n"));
+
+    let out = run_command_with_stdin_and_timeout(
+        "xdotool",
+        &["-"],
+        Some(script.as_bytes()),
+        MAX_CMD_TIMEOUT_MS,
+    )
+    .map_err(|e| PlatformError::Input(format!("xdotool stroke failed: {e}")))?;
+    if out.timed_out || out.exit_code != 0 {
+        return Err(PlatformError::Input(format!(
+            "xdotool stroke exited {}: {}",
+            out.exit_code,
+            out.stderr.trim()
+        )));
+    }
+    guard.disarm();
+    Ok(())
+}
+
+fn intern_atom(conn: &RustConnection, name: &str) -> Result<Atom, PlatformError> {
+    Ok(conn
+        .intern_atom(false, name.as_bytes())
+        .map_err(|e| PlatformError::Input(format!("intern_atom({name}) failed: {e}")))?
+        .reply()
+        .map_err(|e| PlatformError::Input(format!("intern_atom({name}) reply failed: {e}")))?
+        .atom)
+}
+
+fn get_window_ids_prop(
+    conn: &RustConnection,
+    win: u32,
+    prop: Atom,
+) -> Result<Vec<u32>, PlatformError> {
+    let reply = conn
+        .get_property(false, win, prop, AtomEnum::WINDOW, 0, 1024)
+        .map_err(|e| PlatformError::Input(format!("get_property failed: {e}")))?
+        .reply()
+        .map_err(|e| PlatformError::Input(format!("get_property reply failed: {e}")))?;
+    if reply.format != 32 {
+        return Ok(Vec::new());
+    }
+    Ok(reply
+        .value32()
+        .map(|it| it.collect())
+        .unwrap_or_default())
+}
+
+fn get_window_text_prop(conn: &RustConnection, win: u32, prop: Atom) -> Option<String> {
+    let reply = conn
+        .get_property(false, win, prop, AtomEnum::ANY, 0, 4096)
+        .ok()?
+        .reply()
+        .ok()?;
+    if reply.format != 8 || reply.value.is_empty() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&reply.value).trim().to_string();
+    if text.is_empty() {
+        None
+    } else {
+        Some(text)
+    }
+}
+
+fn get_window_app_class(conn: &RustConnection, win: u32) -> String {
+    let Ok(cookie) = conn.get_property(false, win, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 256)
+    else {
+        return String::new();
+    };
+    let Ok(reply) = cookie.reply() else {
+        return String::new();
+    };
+    if reply.format != 8 || reply.value.is_empty() {
+        return String::new();
+    }
+    let parts: Vec<&[u8]> = reply
+        .value
+        .split(|&b| b == 0)
+        .filter(|s| !s.is_empty())
+        .collect();
+    let chosen = parts.get(1).or_else(|| parts.first()).copied().unwrap_or(&[]);
+    String::from_utf8_lossy(chosen).into_owned()
+}
+
+fn list_windows_x11(conn: &RustConnection, screen: &Screen) -> Result<Vec<(u32, WindowInfo)>, PlatformError> {
+    let net_client_list = intern_atom(conn, "_NET_CLIENT_LIST")?;
+    let net_active_window = intern_atom(conn, "_NET_ACTIVE_WINDOW")?;
+    let net_wm_name = intern_atom(conn, "_NET_WM_NAME")?;
+
+    let client_ids = get_window_ids_prop(conn, screen.root, net_client_list)?;
+    let active_id = get_window_ids_prop(conn, screen.root, net_active_window)?
+        .into_iter()
+        .next()
+        .filter(|&w| w != 0);
+
+    let mut out = Vec::with_capacity(client_ids.len());
+    for wid in client_ids {
+        let title = get_window_text_prop(conn, wid, net_wm_name)
+            .or_else(|| get_window_text_prop(conn, wid, AtomEnum::WM_NAME.into()))
+            .unwrap_or_default();
+        if title.is_empty() {
+            continue;
+        }
+        let app = get_window_app_class(conn, wid);
+        out.push((
+            wid,
+            WindowInfo {
+                id: wid.to_string(),
+                title,
+                app,
+                is_foreground: Some(wid) == active_id,
+            },
+        ));
+    }
+    Ok(out)
+}
+
+fn parse_wmctrl_line(line: &str, with_class: bool) -> Option<(u32, WindowInfo)> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut it = trimmed.split_whitespace();
+    let wid_str = it.next()?;
+    let wid = if let Some(hex) = wid_str.strip_prefix("0x").or_else(|| wid_str.strip_prefix("0X")) {
+        u32::from_str_radix(hex, 16).ok()?
+    } else {
+        wid_str.parse::<u32>().ok()?
+    };
+    let _desktop = it.next()?;
+    let app = if with_class {
+        let raw_class = it.next()?;
+        raw_class
+            .split('.')
+            .next_back()
+            .unwrap_or(raw_class)
+            .to_string()
+    } else {
+        String::new()
+    };
+    let _host = it.next()?;
+    let title = it.collect::<Vec<_>>().join(" ").trim().to_string();
+    if title.is_empty() {
+        return None;
+    }
+    Some((
+        wid,
+        WindowInfo {
+            id: wid.to_string(),
+            title,
+            app,
+            is_foreground: false,
+        },
+    ))
+}
+
+fn list_windows_wmctrl() -> Result<Vec<(u32, WindowInfo)>, PlatformError> {
+    if let Ok(out) = run_command_with_timeout("wmctrl", &["-l", "-x"], 5_000) {
+        if !out.timed_out && out.exit_code == 0 {
+            let parsed = out
+                .stdout
+                .lines()
+                .filter_map(|line| parse_wmctrl_line(line, true))
+                .collect();
+            return Ok(parsed);
+        }
+    }
+    let out = run_command_with_timeout("wmctrl", &["-l"], 5_000)
+        .map_err(|e| PlatformError::Input(format!("wmctrl fallback failed: {e}")))?;
+    if out.timed_out || out.exit_code != 0 {
+        return Err(PlatformError::Input(format!(
+            "wmctrl exited {}: {}",
+            out.exit_code,
+            out.stderr.trim()
+        )));
+    }
+    Ok(out
+        .stdout
+        .lines()
+        .filter_map(|line| parse_wmctrl_line(line, false))
+        .collect())
+}
+
+fn focus_window_x11(conn: &RustConnection, screen: &Screen, wid: u32) -> Result<(), PlatformError> {
+    let net_active_window = intern_atom(conn, "_NET_ACTIVE_WINDOW")?;
+    let event = ClientMessageEvent::new(32, wid, net_active_window, [2u32, CURRENT_TIME, 0, 0, 0]);
+    conn.send_event(
+        false,
+        screen.root,
+        EventMask::SUBSTRUCTURE_NOTIFY | EventMask::SUBSTRUCTURE_REDIRECT,
+        event,
+    )
+    .map_err(|e| PlatformError::Input(format!("x11 send_event _NET_ACTIVE_WINDOW failed: {e}")))?;
+    conn.flush()
+        .map_err(|e| PlatformError::Input(format!("x11 flush failed: {e}")))?;
+    Ok(())
+}
+
+fn parse_exec_target(exec: &str) -> Option<String> {
+    let trimmed = exec.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut chars = trimmed.chars().peekable();
+    let mut tokens = Vec::new();
+    while let Some(&ch) = chars.peek() {
+        if ch.is_whitespace() {
+            chars.next();
+            continue;
+        }
+        let mut tok = String::new();
+        if ch == '"' || ch == '\'' {
+            let quote = ch;
+            chars.next();
+            while let Some(c) = chars.next() {
+                if c == quote {
+                    break;
+                }
+                if c == '\\' && quote == '"' {
+                    if let Some(escaped) = chars.next() {
+                        tok.push(escaped);
+                        continue;
+                    }
+                }
+                tok.push(c);
+            }
+        } else {
+            while let Some(&c) = chars.peek() {
+                if c.is_whitespace() {
+                    break;
+                }
+                chars.next();
+                tok.push(c);
+            }
+        }
+        if !tok.is_empty() && !(tok.starts_with('%') && tok.len() == 2) {
+            tokens.push(tok);
+        }
+    }
+    let first = tokens.into_iter().next()?;
+    if first.contains('\0') || first.chars().any(char::is_control) {
+        return None;
+    }
+    Some(first)
+}
+
+fn parse_desktop_entry(contents: &str) -> Option<AppEntry> {
+    let mut in_desktop_entry = false;
+    let mut name: Option<String> = None;
+    let mut exec: Option<String> = None;
+    let mut app_type: Option<String> = None;
+    let mut no_display = false;
+    let mut hidden = false;
+
+    for raw_line in contents.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_desktop_entry = line == "[Desktop Entry]";
+            continue;
+        }
+        if !in_desktop_entry {
+            continue;
+        }
+        let Some((key, val)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let val = val.trim();
+        match key {
+            "Name" if name.is_none() => name = Some(val.to_string()),
+            "Exec" if exec.is_none() => exec = Some(val.to_string()),
+            "Type" => app_type = Some(val.to_string()),
+            "NoDisplay" => no_display = val.eq_ignore_ascii_case("true"),
+            "Hidden" => hidden = val.eq_ignore_ascii_case("true"),
+            _ => {}
+        }
+    }
+
+    if no_display || hidden {
+        return None;
+    }
+    if let Some(t) = app_type.as_deref() {
+        if t != "Application" {
+            return None;
+        }
+    }
+    let name = name?.trim().to_string();
+    let target = parse_exec_target(&exec?)?;
+    if name.is_empty() {
+        return None;
+    }
+    Some(AppEntry {
+        name,
+        target,
+        source: "desktop".to_string(),
+    })
+}
+
+fn scan_desktop_dir(dir: &Path, depth: usize, out: &mut Vec<AppEntry>) {
+    if depth > DESKTOP_MAX_DEPTH || out.len() >= DESKTOP_MAX_ENTRIES {
+        return;
+    }
+    let Ok(read_dir) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in read_dir.flatten() {
+        if out.len() >= DESKTOP_MAX_ENTRIES {
+            break;
+        }
+        let path = entry.path();
+        if path.is_dir() {
+            scan_desktop_dir(&path, depth + 1, out);
+        } else if path.is_file()
+            && path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e == "desktop")
+        {
+            if let Ok(contents) = fs::read_to_string(&path) {
+                if let Some(app) = parse_desktop_entry(&contents) {
+                    out.push(app);
+                }
+            }
+        }
+    }
+}
+
+fn linux_desktop_dirs() -> Vec<PathBuf> {
+    let mut dirs = vec![
+        PathBuf::from("/usr/share/applications"),
+        PathBuf::from("/usr/local/share/applications"),
+    ];
+    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
+        if !xdg.is_empty() {
+            dirs.push(PathBuf::from(xdg).join("applications"));
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        if !home.is_empty() {
+            dirs.push(PathBuf::from(home).join(".local/share/applications"));
+        }
+    }
+    dirs
+}
+
 impl PlatformBackend for LinuxPlatform {
     fn info(&self) -> PlatformInfo {
         let wayland = env_nonempty("WAYLAND_DISPLAY");
@@ -819,6 +1298,146 @@ impl PlatformBackend for LinuxPlatform {
             "no working clipboard utility found (install xclip, xsel, or wl-clipboard)".into(),
         ))
     }
+
+    fn drag_mouse(
+        &self,
+        x1: i32,
+        y1: i32,
+        x2: i32,
+        y2: i32,
+        button: MouseButton,
+        steps: u32,
+    ) -> Result<(), PlatformError> {
+        let btn = x11_button(button);
+        let points = [[x1, y1], [x2, y2]];
+        let x11_res = self.connect_x11().and_then(|(conn, screen_num)| {
+            let root = conn.setup().roots[screen_num].root;
+            xtest_stroke(&conn, root, &points, btn, steps)
+        });
+        match x11_res {
+            Ok(()) => Ok(()),
+            Err(PlatformError::WaylandPortalRequired(msg)) => {
+                Err(PlatformError::WaylandPortalRequired(msg))
+            }
+            Err(_) => xdotool_stroke(&points, btn, steps),
+        }
+    }
+
+    fn draw_path(
+        &self,
+        points: &[[i32; 2]],
+        button: MouseButton,
+        steps_per_segment: u32,
+    ) -> Result<(), PlatformError> {
+        if points.len() < 2 || points.len() > MAX_PATH_POINTS {
+            return Err(PlatformError::InvalidArg(format!(
+                "draw_path requires 2..={MAX_PATH_POINTS} points, got {}",
+                points.len()
+            )));
+        }
+        let btn = x11_button(button);
+        let x11_res = self.connect_x11().and_then(|(conn, screen_num)| {
+            let root = conn.setup().roots[screen_num].root;
+            xtest_stroke(&conn, root, points, btn, steps_per_segment)
+        });
+        match x11_res {
+            Ok(()) => Ok(()),
+            Err(PlatformError::WaylandPortalRequired(msg)) => {
+                Err(PlatformError::WaylandPortalRequired(msg))
+            }
+            Err(_) => xdotool_stroke(points, btn, steps_per_segment),
+        }
+    }
+
+    fn list_windows(&self) -> Result<Vec<WindowInfo>, PlatformError> {
+        let x11_res = self.connect_x11().and_then(|(conn, screen_num)| {
+            let screen = &conn.setup().roots[screen_num];
+            list_windows_x11(&conn, screen)
+        });
+        match x11_res {
+            Ok(wins) => Ok(wins.into_iter().map(|(_, info)| info).collect()),
+            Err(PlatformError::WaylandPortalRequired(msg)) => {
+                Err(PlatformError::WaylandPortalRequired(msg))
+            }
+            Err(_) => Ok(list_windows_wmctrl()?
+                .into_iter()
+                .map(|(_, info)| info)
+                .collect()),
+        }
+    }
+
+    fn focus_window(&self, query: &str) -> Result<WindowInfo, PlatformError> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() || trimmed.contains('\0') {
+            return Err(PlatformError::InvalidArg("invalid window query".into()));
+        }
+        let q = trimmed.to_ascii_lowercase();
+
+        let (conn_opt, windows) = match self.connect_x11() {
+            Ok((conn, screen_num)) => {
+                let list = list_windows_x11(&conn, &conn.setup().roots[screen_num]);
+                match list {
+                    Ok(wins) => (Some((conn, screen_num)), wins),
+                    Err(_) => (None, list_windows_wmctrl()?),
+                }
+            }
+            Err(PlatformError::WaylandPortalRequired(msg)) => {
+                return Err(PlatformError::WaylandPortalRequired(msg));
+            }
+            Err(_) => (None, list_windows_wmctrl()?),
+        };
+
+        let mut best: Option<(u8, String, u32, WindowInfo)> = None;
+        for (wid, info) in windows {
+            if let Some(score) = match_text_score(&info.title, &q) {
+                let lower = info.title.to_ascii_lowercase();
+                let replace = match best.as_ref() {
+                    None => true,
+                    Some((bs, bt, _, _)) => (score, &lower) < (*bs, bt),
+                };
+                if replace {
+                    best = Some((score, lower, wid, info));
+                }
+            }
+        }
+        let Some((_, _, wid, mut info)) = best else {
+            return Err(PlatformError::InvalidArg(format!(
+                "no visible window matching '{trimmed}'"
+            )));
+        };
+
+        if let Some((conn, screen_num)) = conn_opt {
+            focus_window_x11(&conn, &conn.setup().roots[screen_num], wid)?;
+        } else {
+            let hex_id = format!("0x{wid:08x}");
+            let out = run_command_with_timeout("wmctrl", &["-ia", &hex_id], 5_000)
+                .map_err(|e| PlatformError::Input(format!("wmctrl -ia failed: {e}")))?;
+            if out.timed_out || out.exit_code != 0 {
+                return Err(PlatformError::Input(format!(
+                    "wmctrl -ia exited {}: {}",
+                    out.exit_code,
+                    out.stderr.trim()
+                )));
+            }
+        }
+        info.is_foreground = true;
+        Ok(info)
+    }
+
+    fn list_apps(&self, query: &str) -> Result<Vec<AppEntry>, PlatformError> {
+        if query.contains('\0') {
+            return Err(PlatformError::InvalidArg(
+                "app query contains null byte".into(),
+            ));
+        }
+        let mut entries = Vec::new();
+        for dir in linux_desktop_dirs() {
+            if dir.is_dir() {
+                scan_desktop_dir(&dir, 0, &mut entries);
+            }
+        }
+        Ok(filter_and_sort_apps(entries, query))
+    }
 }
 
 fn which_exists(bin: &str) -> bool {
@@ -850,5 +1469,72 @@ mod tests {
         assert_eq!(scale_channel(0x00ab_cd12, 0x0000_00ff), 0x12);
         assert_eq!(scale_channel(0b11111_000000_00000, 0b11111_000000_00000), 255);
         assert_eq!(scale_channel(0, 0x00ff_0000), 0);
+    }
+
+    #[test]
+    fn parses_desktop_entries_and_filters_hidden() {
+        let valid = "\
+[Desktop Entry]
+Type=Application
+Name=My Paint
+Exec=/usr/bin/my-paint %F
+";
+        let parsed = parse_desktop_entry(valid).unwrap();
+        assert_eq!(parsed.name, "My Paint");
+        assert_eq!(parsed.target, "/usr/bin/my-paint");
+        assert_eq!(parsed.source, "desktop");
+
+        let quoted = "\
+[Desktop Entry]
+Name=Quoted App
+Exec=\"/opt/My App/bin\" %u
+";
+        assert_eq!(
+            parse_desktop_entry(quoted).unwrap().target,
+            "/opt/My App/bin"
+        );
+
+        let hidden = "\
+[Desktop Entry]
+Name=Hidden Utility
+Exec=/usr/bin/hidden
+NoDisplay=true
+";
+        assert!(parse_desktop_entry(hidden).is_none());
+
+        let link = "\
+[Desktop Entry]
+Type=Link
+Name=Docs
+Exec=/usr/bin/xdg-open
+";
+        assert!(parse_desktop_entry(link).is_none());
+    }
+
+    #[test]
+    fn parses_wmctrl_lines_with_and_without_class() {
+        let with_cls = "0x02400003  0 navigator.Firefox  host  Mozilla Firefox";
+        let (wid, info) = parse_wmctrl_line(with_cls, true).unwrap();
+        assert_eq!(wid, 0x0240_0003);
+        assert_eq!(info.id, 0x0240_0003u32.to_string());
+        assert_eq!(info.app, "Firefox");
+        assert_eq!(info.title, "Mozilla Firefox");
+
+        let no_cls = "0x00a00007  0 host  Terminal Window";
+        let (wid2, info2) = parse_wmctrl_line(no_cls, false).unwrap();
+        assert_eq!(wid2, 0x00a0_0007);
+        assert_eq!(info2.app, "");
+        assert_eq!(info2.title, "Terminal Window");
+    }
+
+    #[test]
+    fn interpolation_hits_exact_endpoint() {
+        let pts = interpolate_segment(10, 20, 110, 220, 5);
+        assert_eq!(pts.len(), 5);
+        assert_eq!(pts[4], (110, 220));
+        assert_eq!(pts[0], (30, 60));
+
+        let clamped = interpolate_segment(0, 0, 10, 10, 0);
+        assert_eq!(clamped, vec![(10, 10)]);
     }
 }

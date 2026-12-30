@@ -2,7 +2,10 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{ProtoError, DIR_C2S, DIR_S2C, FRAME_VERSION, HEADER_LEN, MAX_DELTA_META_LEN, MSG_DELTA, MSG_JSON};
+use crate::{
+    ProtoError, DIR_C2S, DIR_S2C, FRAME_VERSION, HEADER_LEN, MAX_AUDIO_BYTES, MAX_DELTA_META_LEN,
+    MSG_AUDIO, MSG_DELTA, MSG_JSON,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FrameHeader {
@@ -40,7 +43,7 @@ impl FrameHeader {
             return Err(ProtoError::InvalidDirection(direction));
         }
         let msg_kind = buf[2];
-        if msg_kind != MSG_JSON && msg_kind != MSG_DELTA {
+        if msg_kind != MSG_JSON && msg_kind != MSG_DELTA && msg_kind != MSG_AUDIO {
             return Err(ProtoError::InvalidMsgKind(msg_kind));
         }
         let mut seq_bytes = [0u8; 8];
@@ -122,6 +125,90 @@ pub fn decode_delta_payload(buf: &[u8]) -> Result<(FrameDeltaMeta, Vec<u8>), Pro
     Ok((meta, image_bytes))
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VoiceAudioMeta {
+    #[serde(default = "default_audio_format")]
+    pub format: String,
+    #[serde(default = "default_sample_rate")]
+    pub sample_rate: u32,
+    #[serde(default = "default_channels")]
+    pub channels: u16,
+    #[serde(default)]
+    pub lang: String,
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default)]
+    pub text: String,
+}
+
+fn default_audio_format() -> String {
+    "wav".to_string()
+}
+fn default_sample_rate() -> u32 {
+    16_000
+}
+fn default_channels() -> u16 {
+    1
+}
+
+pub fn encode_audio_payload(
+    meta: &VoiceAudioMeta,
+    audio_bytes: &[u8],
+) -> Result<Vec<u8>, ProtoError> {
+    if audio_bytes.len() > MAX_AUDIO_BYTES {
+        return Err(ProtoError::AudioTooLarge {
+            len: audio_bytes.len(),
+            max: MAX_AUDIO_BYTES,
+        });
+    }
+    let meta_json = serde_json::to_vec(meta)?;
+    if meta_json.len() > MAX_DELTA_META_LEN {
+        return Err(ProtoError::DeltaMetaTooLarge {
+            len: meta_json.len(),
+            max: MAX_DELTA_META_LEN,
+        });
+    }
+    let meta_len = u32::try_from(meta_json.len()).map_err(|_| ProtoError::DeltaMetaTooLarge {
+        len: meta_json.len(),
+        max: MAX_DELTA_META_LEN,
+    })?;
+    let mut out = Vec::with_capacity(4 + meta_json.len() + audio_bytes.len());
+    out.extend_from_slice(&meta_len.to_be_bytes());
+    out.extend_from_slice(&meta_json);
+    out.extend_from_slice(audio_bytes);
+    Ok(out)
+}
+
+pub fn decode_audio_payload(buf: &[u8]) -> Result<(VoiceAudioMeta, Vec<u8>), ProtoError> {
+    if buf.len() < 4 {
+        return Err(ProtoError::TruncatedDeltaPayload);
+    }
+    let mut len_bytes = [0u8; 4];
+    len_bytes.copy_from_slice(&buf[0..4]);
+    let meta_len = u32::from_be_bytes(len_bytes) as usize;
+    if meta_len > MAX_DELTA_META_LEN {
+        return Err(ProtoError::DeltaMetaTooLarge {
+            len: meta_len,
+            max: MAX_DELTA_META_LEN,
+        });
+    }
+    let end = 4usize
+        .checked_add(meta_len)
+        .ok_or(ProtoError::TruncatedDeltaPayload)?;
+    if buf.len() < end {
+        return Err(ProtoError::TruncatedDeltaPayload);
+    }
+    let audio_len = buf.len() - end;
+    if audio_len > MAX_AUDIO_BYTES {
+        return Err(ProtoError::AudioTooLarge {
+            len: audio_len,
+            max: MAX_AUDIO_BYTES,
+        });
+    }
+    let meta: VoiceAudioMeta = serde_json::from_slice(&buf[4..end])?;
+    Ok((meta, buf[end..].to_vec()))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientHello {
     #[serde(rename = "type")]
@@ -200,5 +287,37 @@ pub enum NodeMessage {
     Error {
         code: String,
         message: String,
+    },
+    OverlayCursor {
+        x: i32,
+        y: i32,
+        #[serde(default)]
+        label: String,
+        #[serde(default)]
+        action: String,
+        #[serde(default)]
+        duration_ms: u64,
+    },
+    OverlayTrail {
+        points: Vec<[i32; 2]>,
+        #[serde(default)]
+        label: String,
+    },
+    WindowVisibility {
+        visible: bool,
+        #[serde(default)]
+        reason: String,
+    },
+    VoiceTranscript {
+        text: String,
+        #[serde(default)]
+        language: String,
+        #[serde(default)]
+        stopped: bool,
+    },
+    ChatReply {
+        text: String,
+        #[serde(default)]
+        language: String,
     },
 }

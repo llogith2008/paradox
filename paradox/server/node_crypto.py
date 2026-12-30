@@ -40,9 +40,11 @@ DIR_C2S = 0x01
 DIR_S2C = 0x02
 MSG_JSON = 0x01
 MSG_DELTA = 0x02
+MSG_AUDIO = 0x03
 HEADER_LEN = 13
 TAG_LEN = 16
-MAX_META_LEN = 64 * 1024  # 64 KiB cap for delta metadata JSON (matches Rust paradox-proto)
+MAX_META_LEN = 64 * 1024  # 64 KiB cap for delta/audio metadata JSON (matches Rust paradox-proto)
+MAX_AUDIO_BYTES = 10 * 1024 * 1024  # 10 MiB cap for encrypted audio frames (matches Rust paradox-proto)
 
 DOMAIN_C2S = b"PARADOX-PNP-V1-C2S\x00"
 DOMAIN_S2C = b"PARADOX-PNP-V1-S2C\x00"
@@ -295,7 +297,7 @@ def encode_header(direction: int, msg_kind: int, seq: int, flags: int = 0) -> by
     """Encode the 13-byte pnp/1 binary frame header."""
     if direction not in (DIR_C2S, DIR_S2C):
         raise PnpProtocolError(f"Invalid frame direction: {direction}.")
-    if msg_kind not in (MSG_JSON, MSG_DELTA):
+    if msg_kind not in (MSG_JSON, MSG_DELTA, MSG_AUDIO):
         raise PnpProtocolError(f"Invalid frame msg_kind: {msg_kind}.")
     if seq < 0 or seq > 0xFFFFFFFFFFFFFFFF:
         raise PnpProtocolError(f"Invalid frame sequence number: {seq}.")
@@ -379,7 +381,7 @@ class SessionCipher:
             raise PnpProtocolError(f"Unsupported frame version: {version}.")
         if direction != self.rx_dir:
             raise PnpProtocolError(f"Unexpected frame direction: {direction}.")
-        if msg_kind not in (MSG_JSON, MSG_DELTA):
+        if msg_kind not in (MSG_JSON, MSG_DELTA, MSG_AUDIO):
             raise PnpProtocolError(f"Unknown frame msg_kind: {msg_kind}.")
         with self._rx_lock:
             if seq <= self._last_rx_seq:
@@ -415,6 +417,39 @@ def decode_delta_payload(buf: bytes) -> tuple[dict[str, Any], bytes]:
         raise PnpProtocolError("Malformed delta metadata JSON.") from exc
     if not isinstance(meta, dict):
         raise PnpProtocolError("Delta metadata JSON must be an object.")
+    return meta, buf[_META_LEN_STRUCT.size + meta_len :]
+
+
+def encode_audio_payload(meta: dict[str, Any], audio_bytes: bytes) -> bytes:
+    """Encode MSG_AUDIO payload: u32_be(meta_len) || meta_json_utf8 || audio_bytes."""
+    if not isinstance(meta, dict):
+        raise PnpProtocolError("Audio metadata must be an object.")
+    raw_audio = bytes(audio_bytes)
+    if len(raw_audio) > MAX_AUDIO_BYTES:
+        raise PnpProtocolError("Audio payload exceeds size limit.")
+    meta_bytes = json.dumps(meta, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    if len(meta_bytes) > MAX_META_LEN:
+        raise PnpProtocolError("Audio metadata JSON exceeds size limit.")
+    return _META_LEN_STRUCT.pack(len(meta_bytes)) + meta_bytes + raw_audio
+
+
+def decode_audio_payload(buf: bytes) -> tuple[dict[str, Any], bytes]:
+    """Decode MSG_AUDIO payload -> (meta_dict, audio_bytes)."""
+    if len(buf) < _META_LEN_STRUCT.size:
+        raise PnpProtocolError("Audio payload too short for metadata length.")
+    (meta_len,) = _META_LEN_STRUCT.unpack_from(buf, 0)
+    if meta_len > MAX_META_LEN or _META_LEN_STRUCT.size + meta_len > len(buf):
+        raise PnpProtocolError("Invalid audio metadata length.")
+    audio_len = len(buf) - (_META_LEN_STRUCT.size + meta_len)
+    if audio_len > MAX_AUDIO_BYTES:
+        raise PnpProtocolError("Audio payload exceeds size limit.")
+    meta_raw = buf[_META_LEN_STRUCT.size : _META_LEN_STRUCT.size + meta_len]
+    try:
+        meta = json.loads(meta_raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise PnpProtocolError("Malformed audio metadata JSON.") from exc
+    if not isinstance(meta, dict):
+        raise PnpProtocolError("Audio metadata JSON must be an object.")
     return meta, buf[_META_LEN_STRUCT.size + meta_len :]
 
 

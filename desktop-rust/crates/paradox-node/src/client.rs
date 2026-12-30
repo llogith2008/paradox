@@ -9,7 +9,8 @@ use futures_util::{SinkExt, StreamExt};
 use paradox_crypto::{fingerprint_hex, ClientHandshake, CryptoError, DeviceIdentity, SessionCipher};
 use paradox_platform::{dispatch_action, PlatformBackend, TileDeltaTracker};
 use paradox_proto::{
-    encode_delta_payload, FrameDeltaMeta, NodeMessage, ServerHello, MSG_DELTA, MSG_JSON,
+    decode_audio_payload, encode_audio_payload, encode_delta_payload, FrameDeltaMeta, NodeMessage,
+    ServerHello, VoiceAudioMeta, MAX_AUDIO_BYTES, MSG_AUDIO, MSG_DELTA, MSG_JSON,
 };
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, RwLock};
@@ -90,6 +91,34 @@ pub enum NodeEvent {
     BargeIn {
         reason: String,
     },
+    OverlayCursor {
+        x: i32,
+        y: i32,
+        label: String,
+        action: String,
+        duration_ms: u64,
+    },
+    OverlayTrail {
+        points: Vec<[i32; 2]>,
+        label: String,
+    },
+    WindowVisibility {
+        visible: bool,
+        reason: String,
+    },
+    VoiceTranscript {
+        text: String,
+        language: String,
+        stopped: bool,
+    },
+    ChatReply {
+        text: String,
+        language: String,
+    },
+    AudioReceived {
+        meta: VoiceAudioMeta,
+        wav_bytes: Vec<u8>,
+    },
     LatencyMs(f64),
     Disconnected {
         reason: String,
@@ -129,6 +158,10 @@ impl std::fmt::Debug for NodeConfig {
 pub enum NodeControl {
     SendBargeIn(String),
     SetStreaming(bool),
+    SendAudio {
+        meta: VoiceAudioMeta,
+        audio_bytes: Vec<u8>,
+    },
     Disconnect,
 }
 
@@ -151,6 +184,35 @@ impl NodeHandle {
     pub fn set_streaming(&self, enabled: bool) -> Result<(), NodeError> {
         self.control_tx
             .try_send(NodeControl::SetStreaming(enabled))
+            .map_err(|_| NodeError::Cancelled)
+    }
+
+    /// Encode and queue an encrypted `MSG_AUDIO` (`0x03`) voice clip to the server.
+    pub fn send_audio(
+        &self,
+        wav_bytes: Vec<u8>,
+        lang: String,
+        mode: String,
+    ) -> Result<(), NodeError> {
+        if wav_bytes.len() > MAX_AUDIO_BYTES {
+            return Err(NodeError::Proto(paradox_proto::ProtoError::AudioTooLarge {
+                len: wav_bytes.len(),
+                max: MAX_AUDIO_BYTES,
+            }));
+        }
+        let meta = VoiceAudioMeta {
+            format: "wav".to_string(),
+            sample_rate: paradox_platform::SAMPLE_RATE,
+            channels: 1,
+            lang,
+            mode,
+            text: String::new(),
+        };
+        self.control_tx
+            .try_send(NodeControl::SendAudio {
+                meta,
+                audio_bytes: wav_bytes,
+            })
             .map_err(|_| NodeError::Cancelled)
     }
 
@@ -274,13 +336,19 @@ impl NodeClient {
 
         // Step 2: Send encrypted NodeRegister (MSG_JSON).
         let plat_info = platform.info();
+        let mut capabilities = plat_info.capabilities;
+        for cap in ["drag", "draw", "windows", "apps", "voice_audio"] {
+            if !capabilities.iter().any(|c| c == cap) {
+                capabilities.push(cap.to_string());
+            }
+        }
         let register_msg = NodeMessage::NodeRegister {
             device_name: config.device_name.clone(),
             os: plat_info.os,
             arch: plat_info.arch,
             screen_width: plat_info.screen_width,
             screen_height: plat_info.screen_height,
-            capabilities: plat_info.capabilities,
+            capabilities,
             version: env!("CARGO_PKG_VERSION").to_string(),
         };
         send_encrypted_json(&mut ws_tx, &mut cipher, &register_msg).await?;
@@ -429,6 +497,28 @@ impl NodeClient {
                         Some(NodeControl::SetStreaming(enabled)) => {
                             streaming_enabled = enabled;
                         }
+                        Some(NodeControl::SendAudio { meta, audio_bytes }) => {
+                            match encode_audio_payload(&meta, &audio_bytes) {
+                                Ok(payload) => {
+                                    if outbound_tx
+                                        .try_send(OutboundFrame {
+                                            msg_kind: MSG_AUDIO,
+                                            payload,
+                                        })
+                                        .is_err()
+                                    {
+                                        let _ = events.send(NodeEvent::Error(
+                                            "audio outbound queue full".into(),
+                                        ));
+                                    }
+                                }
+                                Err(e) => {
+                                    let _ = events.send(NodeEvent::Error(format!(
+                                        "audio encode failed: {e}"
+                                    )));
+                                }
+                            }
+                        }
                         Some(NodeControl::Disconnect) => {
                             let _ = close_gracefully(&mut ws_tx, CloseCode::Normal, "disconnect").await;
                             let _ = events.send(NodeEvent::Disconnected { reason: "client disconnect".into() });
@@ -551,6 +641,22 @@ impl NodeClient {
                                     break Err(NodeError::Crypto(e));
                                 }
                             };
+                            if kind == MSG_AUDIO {
+                                match decode_audio_payload(&plaintext) {
+                                    Ok((meta, wav_bytes)) => {
+                                        let _ = events.send(NodeEvent::AudioReceived {
+                                            meta,
+                                            wav_bytes,
+                                        });
+                                    }
+                                    Err(e) => {
+                                        let _ = events.send(NodeEvent::Error(format!(
+                                            "malformed audio frame: {e}"
+                                        )));
+                                    }
+                                }
+                                continue;
+                            }
                             if kind != MSG_JSON {
                                 let _ = events.send(NodeEvent::Error(format!("ignoring unexpected frame kind {kind}")));
                                 continue;
@@ -619,6 +725,44 @@ impl NodeClient {
                                 }
                                 NodeMessage::Error { code, message } => {
                                     let _ = events.send(NodeEvent::Error(format!("{code}: {message}")));
+                                }
+                                NodeMessage::OverlayCursor {
+                                    x,
+                                    y,
+                                    label,
+                                    action,
+                                    duration_ms,
+                                } => {
+                                    let _ = events.send(NodeEvent::OverlayCursor {
+                                        x,
+                                        y,
+                                        label,
+                                        action,
+                                        duration_ms,
+                                    });
+                                }
+                                NodeMessage::OverlayTrail { points, label } => {
+                                    let _ = events.send(NodeEvent::OverlayTrail { points, label });
+                                }
+                                NodeMessage::WindowVisibility { visible, reason } => {
+                                    let _ = events.send(NodeEvent::WindowVisibility {
+                                        visible,
+                                        reason,
+                                    });
+                                }
+                                NodeMessage::VoiceTranscript {
+                                    text,
+                                    language,
+                                    stopped,
+                                } => {
+                                    let _ = events.send(NodeEvent::VoiceTranscript {
+                                        text,
+                                        language,
+                                        stopped,
+                                    });
+                                }
+                                NodeMessage::ChatReply { text, language } => {
+                                    let _ = events.send(NodeEvent::ChatReply { text, language });
                                 }
                                 NodeMessage::NodeRegister { .. }
                                 | NodeMessage::NodeReady { .. }
@@ -860,6 +1004,7 @@ async fn handle_rpc_request<A: ApprovalCallback + 'static>(
     }
 
     let (norm_action, norm_args) = normalize_rpc_action(&action, args);
+    emit_local_overlay_events(&events, &norm_action, &norm_args);
     let exec_res = tokio::task::spawn_blocking(move || {
         dispatch_action(platform.as_ref(), &norm_action, &norm_args)
     })
@@ -920,6 +1065,11 @@ pub fn normalize_rpc_action(action: &str, mut args: Value) -> (String, Value) {
     let mapped = match lower.as_str() {
         "click" => "click_screen".to_string(),
         "exec" => "run_command".to_string(),
+        "drag" | "drag_mouse" => "drag_mouse".to_string(),
+        "draw" | "draw_path" => "draw_path".to_string(),
+        "windows" | "list_windows" => "list_windows".to_string(),
+        "focus" | "switch_window" | "focus_window" => "focus_window".to_string(),
+        "apps" | "list_apps" => "list_apps".to_string(),
         other => other.to_string(),
     };
     if mapped == "press_key" {
@@ -942,6 +1092,111 @@ pub fn normalize_rpc_action(action: &str, mut args: Value) -> (String, Value) {
         args = json!({});
     }
     (mapped, args)
+}
+
+fn parse_overlay_coord(obj: &serde_json::Map<String, Value>, key: &str) -> Option<i32> {
+    let n = obj.get(key)?.as_i64()?;
+    if (0..=32_767).contains(&n) {
+        Some(n as i32)
+    } else {
+        None
+    }
+}
+
+fn emit_local_overlay_events(
+    events: &mpsc::UnboundedSender<NodeEvent>,
+    action: &str,
+    args: &Value,
+) {
+    let Some(obj) = args.as_object() else {
+        return;
+    };
+    match action {
+        "click_screen" => {
+            if let (Some(x), Some(y)) =
+                (parse_overlay_coord(obj, "x"), parse_overlay_coord(obj, "y"))
+            {
+                let double = obj.get("double").and_then(Value::as_bool).unwrap_or(false);
+                let label = if double { "DOUBLE CLICK" } else { "CLICK" };
+                let _ = events.send(NodeEvent::OverlayCursor {
+                    x,
+                    y,
+                    label: label.to_string(),
+                    action: "click".to_string(),
+                    duration_ms: 900,
+                });
+            }
+        }
+        "move_mouse" => {
+            if let (Some(x), Some(y)) =
+                (parse_overlay_coord(obj, "x"), parse_overlay_coord(obj, "y"))
+            {
+                let _ = events.send(NodeEvent::OverlayCursor {
+                    x,
+                    y,
+                    label: "MOVE".to_string(),
+                    action: "move".to_string(),
+                    duration_ms: 700,
+                });
+            }
+        }
+        "drag_mouse" => {
+            if let (Some(x1), Some(y1), Some(x2), Some(y2)) = (
+                parse_overlay_coord(obj, "x1"),
+                parse_overlay_coord(obj, "y1"),
+                parse_overlay_coord(obj, "x2"),
+                parse_overlay_coord(obj, "y2"),
+            ) {
+                let _ = events.send(NodeEvent::OverlayTrail {
+                    points: vec![[x1, y1], [x2, y2]],
+                    label: "DRAG".to_string(),
+                });
+                let _ = events.send(NodeEvent::OverlayCursor {
+                    x: x2,
+                    y: y2,
+                    label: "DRAG".to_string(),
+                    action: "drag".to_string(),
+                    duration_ms: 1_100,
+                });
+            }
+        }
+        "draw_path" => {
+            let Some(arr) = obj.get("points").and_then(Value::as_array) else {
+                return;
+            };
+            let mut pts = Vec::with_capacity(arr.len().min(500));
+            for item in arr.iter().take(500) {
+                let Some(pair) = item.as_array() else {
+                    return;
+                };
+                if pair.len() != 2 {
+                    return;
+                }
+                let (Some(x), Some(y)) = (pair[0].as_i64(), pair[1].as_i64()) else {
+                    return;
+                };
+                if !(0..=32_767).contains(&x) || !(0..=32_767).contains(&y) {
+                    return;
+                }
+                pts.push([x as i32, y as i32]);
+            }
+            if pts.len() >= 2 {
+                let last = pts[pts.len() - 1];
+                let _ = events.send(NodeEvent::OverlayTrail {
+                    points: pts,
+                    label: "DRAW".to_string(),
+                });
+                let _ = events.send(NodeEvent::OverlayCursor {
+                    x: last[0],
+                    y: last[1],
+                    label: "DRAW".to_string(),
+                    action: "draw".to_string(),
+                    duration_ms: 1_400,
+                });
+            }
+        }
+        _ => {}
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1069,6 +1324,288 @@ mod tests {
         let (a3, v3) = normalize_rpc_action("exec", json!({"code": "echo hi"}));
         assert_eq!(a3, "run_command");
         assert_eq!(v3["cmd"], "echo hi");
+
+        for (raw, expected) in [
+            ("drag", "drag_mouse"),
+            ("drag_mouse", "drag_mouse"),
+            ("draw", "draw_path"),
+            ("draw_path", "draw_path"),
+            ("windows", "list_windows"),
+            ("list_windows", "list_windows"),
+            ("focus", "focus_window"),
+            ("switch_window", "focus_window"),
+            ("focus_window", "focus_window"),
+            ("apps", "list_apps"),
+            ("list_apps", "list_apps"),
+        ] {
+            let (mapped, _) = normalize_rpc_action(raw, json!({}));
+            assert_eq!(mapped, expected, "alias {raw}");
+        }
+    }
+
+    #[test]
+    fn emits_local_overlay_events_only_for_valid_args() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        emit_local_overlay_events(&tx, "click_screen", &json!({"x": 42, "y": 84, "double": true}));
+        match rx.try_recv().unwrap() {
+            NodeEvent::OverlayCursor {
+                x,
+                y,
+                label,
+                action,
+                ..
+            } => {
+                assert_eq!((x, y), (42, 84));
+                assert_eq!(label, "DOUBLE CLICK");
+                assert_eq!(action, "click");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        emit_local_overlay_events(&tx, "move_mouse", &json!({"x": 10, "y": 20}));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            NodeEvent::OverlayCursor { x: 10, y: 20, action, .. } if action == "move"
+        ));
+
+        emit_local_overlay_events(
+            &tx,
+            "drag_mouse",
+            &json!({"x1": 1, "y1": 2, "x2": 100, "y2": 200}),
+        );
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            NodeEvent::OverlayTrail { points, label } if points == vec![[1, 2], [100, 200]] && label == "DRAG"
+        ));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            NodeEvent::OverlayCursor { x: 100, y: 200, action, .. } if action == "drag"
+        ));
+
+        emit_local_overlay_events(
+            &tx,
+            "draw_path",
+            &json!({"points": [[5, 6], [7, 8], [9, 10]]}),
+        );
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            NodeEvent::OverlayTrail { points, label } if points.len() == 3 && label == "DRAW"
+        ));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            NodeEvent::OverlayCursor { x: 9, y: 10, action, .. } if action == "draw"
+        ));
+
+        // Out-of-bounds or malformed payloads emit nothing.
+        emit_local_overlay_events(&tx, "click_screen", &json!({"x": -1, "y": 10}));
+        emit_local_overlay_events(&tx, "click_screen", &json!({"x": 99_999, "y": 10}));
+        emit_local_overlay_events(&tx, "draw_path", &json!({"points": [[1, 2]]}));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn audio_and_phase2_messages_roundtrip_encrypted() {
+        let srv_id = DeviceIdentity::generate();
+        let dev_id = DeviceIdentity::generate();
+        let dev_pub = dev_id.public_bytes();
+        let srv_pub = srv_id.public_bytes();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let sample_wav = paradox_platform::encode_wav_pcm16(&[0, 500, -500, 1200], 16_000);
+        let expected_wav = sample_wav.clone();
+
+        let server_task = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let (mut tx, mut rx) = ws.split();
+
+            let first = rx.next().await.unwrap().unwrap();
+            let ch: ClientHello = serde_json::from_str(first.to_text().unwrap()).unwrap();
+            let (sh, mut cipher) =
+                ServerHandshake::accept(&srv_id, &ch, &dev_pub, now_ms_i64(), "sess-p2p3")
+                    .unwrap();
+            tx.send(Message::Text(serde_json::to_string(&sh).unwrap().into()))
+                .await
+                .unwrap();
+
+            // Verify advertised Phase 2/3 capabilities in NodeRegister.
+            let reg_pkt = rx.next().await.unwrap().unwrap().into_data();
+            let (reg_kind, _, reg_pt) = cipher.decrypt(&reg_pkt).unwrap();
+            assert_eq!(reg_kind, MSG_JSON);
+            let reg: NodeMessage = serde_json::from_slice(&reg_pt).unwrap();
+            match reg {
+                NodeMessage::NodeRegister { capabilities, .. } => {
+                    for cap in ["drag", "draw", "windows", "apps", "voice_audio"] {
+                        assert!(
+                            capabilities.iter().any(|c| c == cap),
+                            "missing capability {cap} in {capabilities:?}"
+                        );
+                    }
+                }
+                other => panic!("expected NodeRegister, got {other:?}"),
+            }
+
+            // Send NodeReady.
+            let ready = NodeMessage::NodeReady {
+                session_id: "sess-p2p3".into(),
+                heartbeat_ms: 15_000,
+                safety_mode: "balanced".into(),
+            };
+            let pkt = cipher
+                .encrypt(MSG_JSON, &serde_json::to_vec(&ready).unwrap())
+                .unwrap();
+            tx.send(Message::Binary(pkt.into())).await.unwrap();
+
+            // Push S->C overlay, visibility, transcript, chat_reply, malformed audio, and valid audio.
+            let msgs = vec![
+                NodeMessage::OverlayCursor {
+                    x: 120,
+                    y: 240,
+                    label: "LOOK".into(),
+                    action: "move".into(),
+                    duration_ms: 800,
+                },
+                NodeMessage::OverlayTrail {
+                    points: vec![[1, 1], [50, 50]],
+                    label: "SKETCH".into(),
+                },
+                NodeMessage::WindowVisibility {
+                    visible: false,
+                    reason: "screenshot".into(),
+                },
+                NodeMessage::VoiceTranscript {
+                    text: "open paint".into(),
+                    language: "en-IN".into(),
+                    stopped: false,
+                },
+                NodeMessage::ChatReply {
+                    text: "Opening Paint.".into(),
+                    language: "english".into(),
+                },
+            ];
+            for m in msgs {
+                let p = cipher
+                    .encrypt(MSG_JSON, &serde_json::to_vec(&m).unwrap())
+                    .unwrap();
+                tx.send(Message::Binary(p.into())).await.unwrap();
+            }
+
+            // Malformed MSG_AUDIO should emit Error, NOT terminate session.
+            let bad_audio = cipher.encrypt(MSG_AUDIO, &[0xff, 0xff]).unwrap();
+            tx.send(Message::Binary(bad_audio.into())).await.unwrap();
+
+            // Valid MSG_AUDIO frame.
+            let out_meta = VoiceAudioMeta {
+                format: "wav".into(),
+                sample_rate: 16_000,
+                channels: 1,
+                lang: "english".into(),
+                mode: "tts".into(),
+                text: "Opening Paint.".into(),
+            };
+            let audio_payload = encode_audio_payload(&out_meta, &sample_wav).unwrap();
+            let audio_pkt = cipher.encrypt(MSG_AUDIO, &audio_payload).unwrap();
+            tx.send(Message::Binary(audio_pkt.into())).await.unwrap();
+
+            // Read C->S encrypted MSG_AUDIO from NodeHandle::send_audio.
+            loop {
+                let msg = rx.next().await.unwrap().unwrap();
+                if let Message::Binary(raw) = msg {
+                    let (kind, _, pt) = cipher.decrypt(&raw).unwrap();
+                    if kind == MSG_AUDIO {
+                        let (meta, bytes) = decode_audio_payload(&pt).unwrap();
+                        assert_eq!(meta.lang, "en-IN");
+                        assert_eq!(meta.mode, "ptt");
+                        assert_eq!(bytes, sample_wav);
+                        break;
+                    }
+                }
+            }
+        });
+
+        let cfg = NodeConfig {
+            server_url: format!("http://127.0.0.1:{port}"),
+            device_id: "dev-p2".into(),
+            device_name: "p2-pc".into(),
+            identity: dev_id,
+            pinned_server_pub: srv_pub,
+            stream_fps: 1.0,
+            enable_stream: false,
+            auto_reconnect: false,
+        };
+        let (handle, cancel, rx) = NodeClient::channel();
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+
+        // Oversized audio must be rejected immediately.
+        let oversize = handle.send_audio(vec![0u8; MAX_AUDIO_BYTES + 1], "en".into(), "ptt".into());
+        assert!(matches!(
+            oversize,
+            Err(NodeError::Proto(paradox_proto::ProtoError::AudioTooLarge { .. }))
+        ));
+
+        let client_task = tokio::spawn(NodeClient::run_loop(
+            cfg,
+            Arc::new(MockPlatform::new(640, 480)),
+            Arc::new(AutoDenyApproval),
+            ev_tx,
+            cancel,
+            rx,
+        ));
+
+        let mut saw_cursor = false;
+        let mut saw_trail = false;
+        let mut saw_vis = false;
+        let mut saw_transcript = false;
+        let mut saw_chat = false;
+        let mut saw_audio = false;
+        let mut saw_bad_audio_err = false;
+        let mut sent_c2s = false;
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(ev) = ev_rx.recv().await {
+                match ev {
+                    NodeEvent::Connected { .. } if !sent_c2s => {
+                        handle
+                            .send_audio(expected_wav.clone(), "en-IN".into(), "ptt".into())
+                            .unwrap();
+                        sent_c2s = true;
+                    }
+                    NodeEvent::OverlayCursor { x: 120, y: 240, .. } => saw_cursor = true,
+                    NodeEvent::OverlayTrail { points, .. } if points.len() == 2 => saw_trail = true,
+                    NodeEvent::WindowVisibility { visible: false, .. } => saw_vis = true,
+                    NodeEvent::VoiceTranscript { text, .. } if text == "open paint" => {
+                        saw_transcript = true
+                    }
+                    NodeEvent::ChatReply { text, .. } if text == "Opening Paint." => saw_chat = true,
+                    NodeEvent::AudioReceived { meta, wav_bytes } => {
+                        assert_eq!(meta.text, "Opening Paint.");
+                        assert_eq!(wav_bytes, expected_wav);
+                        saw_audio = true;
+                    }
+                    NodeEvent::Error(e) if e.contains("malformed audio frame") => {
+                        saw_bad_audio_err = true;
+                    }
+                    _ => {}
+                }
+                if saw_cursor
+                    && saw_trail
+                    && saw_vis
+                    && saw_transcript
+                    && saw_chat
+                    && saw_audio
+                    && saw_bad_audio_err
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for phase 2/3 events");
+
+        server_task.await.unwrap();
+        handle.disconnect();
+        let _ = client_task.await.unwrap();
     }
 
     #[tokio::test]
