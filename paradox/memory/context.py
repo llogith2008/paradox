@@ -133,7 +133,27 @@ def _match_fast_path_plan(text: str) -> dict[str, Any] | None:
     m_open = _FAST_OPEN_APP_RE.match(q)
     if m_open:
         app_q = m_open.group(1).strip()
-        if app_q.lower() not in {"url", "link", "it", "that", "this", "the link", "the second result", "the first result"} and not app_q.lower().startswith("http"):
+        app_low = app_q.lower()
+        words = app_low.split()
+        is_compound = (
+            len(words) > 3
+            or any(
+                tok in words
+                for tok in (
+                    "and", "then", "in", "on", "to", "for", "with", "from",
+                    "draw", "paint", "search", "send", "write", "type", "click",
+                    "play", "find", "create", "make", "tell", "message", "call",
+                )
+            )
+        )
+        # Allow literal app names like "paint" / "ms paint" when not paired with action verbs.
+        if words in (["paint"], ["ms", "paint"], ["mspaint"]):
+            is_compound = False
+        if (
+            not is_compound
+            and app_low not in {"url", "link", "it", "that", "this", "the link", "the second result", "the first result"}
+            and not app_low.startswith("http")
+        ):
             return {
                 "goal": f"Open {app_q}",
                 "steps": [{"tool": "OPEN_APP", "args": {"app_name": app_q}, "reason": "Fast-path app launch"}],
