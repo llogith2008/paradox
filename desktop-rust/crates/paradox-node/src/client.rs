@@ -1138,6 +1138,79 @@ fn emit_local_overlay_events(
 ) -> Option<(i32, i32, String, String)> {
     let obj = args.as_object()?;
     match action {
+        "batch_actions" => {
+            let steps = obj.get("steps").and_then(Value::as_array)?;
+            let mut trail: Vec<[i32; 2]> = Vec::new();
+            let mut last_cursor: Option<(i32, i32, String, String)> = None;
+            for step in steps {
+                let Some(so) = step.as_object() else { continue };
+                let sub_act = so
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let Some(sub_args) = so.get("args").and_then(Value::as_object) else {
+                    continue;
+                };
+                match sub_act.as_str() {
+                    "click" | "click_screen" => {
+                        if let (Some(x), Some(y)) =
+                            (parse_overlay_coord(sub_args, "x"), parse_overlay_coord(sub_args, "y"))
+                        {
+                            trail.push([x, y]);
+                            let double = sub_args
+                                .get("double")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                            let lbl = if double { "DOUBLE CLICK" } else { "CLICK" }.to_string();
+                            let _ = events.send(NodeEvent::OverlayCursor {
+                                x,
+                                y,
+                                label: lbl.clone(),
+                                action: "click".to_string(),
+                                duration_ms: 950,
+                            });
+                            last_cursor = Some((x, y, lbl, "click".to_string()));
+                        }
+                    }
+                    "move_mouse" => {
+                        if let (Some(x), Some(y)) =
+                            (parse_overlay_coord(sub_args, "x"), parse_overlay_coord(sub_args, "y"))
+                        {
+                            trail.push([x, y]);
+                            let _ = events.send(NodeEvent::OverlayCursor {
+                                x,
+                                y,
+                                label: "MOVE".to_string(),
+                                action: "move".to_string(),
+                                duration_ms: 750,
+                            });
+                            last_cursor = Some((x, y, "MOVE".to_string(), "move".to_string()));
+                        }
+                    }
+                    "drag_mouse" => {
+                        if let (Some(x1), Some(y1), Some(x2), Some(y2)) = (
+                            parse_overlay_coord(sub_args, "x1"),
+                            parse_overlay_coord(sub_args, "y1"),
+                            parse_overlay_coord(sub_args, "x2"),
+                            parse_overlay_coord(sub_args, "y2"),
+                        ) {
+                            trail.push([x1, y1]);
+                            trail.push([x2, y2]);
+                            last_cursor = Some((x2, y2, "DRAG".to_string(), "drag".to_string()));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if trail.len() >= 2 {
+                let _ = events.send(NodeEvent::OverlayTrail {
+                    points: trail,
+                    label: "SKYDIVE".to_string(),
+                });
+            }
+            last_cursor
+        }
         "click_screen" => {
             if let (Some(x), Some(y)) =
                 (parse_overlay_coord(obj, "x"), parse_overlay_coord(obj, "y"))

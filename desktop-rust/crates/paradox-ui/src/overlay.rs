@@ -13,10 +13,10 @@ use std::time::{Duration, Instant};
 #[cfg(target_os = "windows")]
 use std::thread::JoinHandle;
 
-const MOVE_DURATION: Duration = Duration::from_millis(160);
-const FADE_DURATION: Duration = Duration::from_millis(260);
-const RIPPLE_DURATION: Duration = Duration::from_millis(480);
-const TRAIL_DURATION: Duration = Duration::from_millis(1_500);
+const MOVE_DURATION: Duration = Duration::from_millis(220);
+const FADE_DURATION: Duration = Duration::from_millis(320);
+const RIPPLE_DURATION: Duration = Duration::from_millis(560);
+const TRAIL_DURATION: Duration = Duration::from_millis(1_600);
 const MIN_DURATION_MS: u64 = 150;
 const MAX_DURATION_MS: u64 = 10_000;
 const DEFAULT_DURATION_MS: u64 = 900;
@@ -83,6 +83,12 @@ impl OverlayState {
         } else {
             (x as f32, y as f32)
         };
+        // Emit a smooth glowing comet trail whenever the PARADOX cursor travels > 24px.
+        let dist_sq = (x as f32 - cur_x).powi(2) + (y as f32 - cur_y).powi(2);
+        if self.has_position && dist_sq > 24.0 * 24.0 {
+            self.trail_points = vec![[cur_x.round() as i32, cur_y.round() as i32], [x, y]];
+            self.trail_expires_at = Some(now + Duration::from_millis(900));
+        }
         self.start_x = cur_x;
         self.start_y = cur_y;
         self.target_x = x as f32;

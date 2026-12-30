@@ -828,6 +828,24 @@ class NodeBridgeManager:
                 session.last_full_frame_width = int(meta.get("width") or 0)
                 session.last_full_frame_height = int(meta.get("height") or 0)
                 session.last_full_frame_ts = time.monotonic()
+            elif image_bytes and meta.get("roi_box") and session.last_full_frame_bytes:
+                # Composite dirty ROI patch onto the cached full frame so the model always sees the latest screen.
+                try:
+                    import io as _io
+                    from PIL import Image as _Image
+
+                    roi = meta.get("roi_box")
+                    if isinstance(roi, (list, tuple)) and len(roi) == 4:
+                        rx0, ry0 = int(roi[0]), int(roi[1])
+                        with _Image.open(_io.BytesIO(session.last_full_frame_bytes)) as base_im, _Image.open(_io.BytesIO(image_bytes)) as patch_im:
+                            comp = base_im.convert("RGB")
+                            comp.paste(patch_im.convert("RGB"), (rx0, ry0))
+                            buf = _io.BytesIO()
+                            comp.save(buf, format="JPEG", quality=82)
+                            session.last_full_frame_bytes = buf.getvalue()
+                            session.last_full_frame_ts = time.monotonic()
+                except Exception:
+                    pass
             if image_bytes and self.duplex is not None:
                 try:
                     dinfo = self.duplex.ingest_frame(image_bytes)
