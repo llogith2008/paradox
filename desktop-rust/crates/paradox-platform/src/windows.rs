@@ -811,7 +811,7 @@ impl PlatformBackend for WindowsPlatform {
                 events.push(key_input(VK_TAB, 0, KEYEVENTF_KEYUP));
             } else {
                 let mut buf = [0u16; 2];
-                for &unit in ch.encode_utf16(&mut buf) {
+                for &mut unit in ch.encode_utf16(&mut buf) {
                     events.push(key_input(0, unit, KEYEVENTF_UNICODE));
                     events.push(key_input(0, unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP));
                 }
