@@ -6,20 +6,21 @@ use std::time::{Duration, Instant};
 
 use egui::{Align, Color32, CornerRadius, Frame, Key, Layout, Margin, RichText, ScrollArea, Stroke};
 use paradox_node::{
-    default_vault_path, is_insecure_loopback_url, validate_transport_url, ApprovalRequest,
-    NodeEvent, NodeProfile, PairedDevice, ServerKeyInfo, TotpSetupResponse,
+    default_vault_path, ApprovalRequest, NodeEvent, NodeProfile, PairedDevice, ServerKeyInfo,
+    TotpSetupResponse,
 };
 use zeroize::Zeroize;
 
 use crate::overlay::CursorOverlayHandle;
 use crate::theme::{
-    self, SpringValue, ACCENT_AMBER, ACCENT_CYAN, ACCENT_EMERALD, ACCENT_RED, BG_AMBER_TINT,
-    BG_CYAN_TINT, BG_ELEVATED, BG_EMERALD_TINT, BG_OBSIDIAN, BG_RED_TINT, BG_SURFACE,
-    BORDER_SLATE, SCRIM_DIM, TEXT_MUTED, TEXT_PRIMARY,
+    self, ACCENT_AMBER, ACCENT_CYAN, ACCENT_EMERALD, ACCENT_RED, BG_AMBER_TINT, BG_CYAN_TINT,
+    BG_ELEVATED, BG_EMERALD_TINT, BG_OBSIDIAN, BG_RED_TINT, BG_SURFACE, BORDER_SLATE, TEXT_MUTED,
+    TEXT_PRIMARY,
 };
 use crate::worker::{UiCommand, UiEvent, VoiceUiState, WorkerHandle};
 
 const MAX_LOG_ENTRIES: usize = 200;
+pub const HARDCODED_API_URL: &str = "https://8787-agrhu4dmxkbw3xlawnatjc4caq.instabox.tech";
 const DOUBLE_ESC_WINDOW: Duration = Duration::from_millis(450);
 const WINDOW_RESTORE_SAFETY_TIMEOUT: Duration = Duration::from_secs(4);
 const PTT_HOLD_THRESHOLD: Duration = Duration::from_millis(350);
@@ -29,6 +30,7 @@ const DECK_SIZE: egui::Vec2 = egui::vec2(980.0, 680.0);
 const DECK_MIN_SIZE: egui::Vec2 = egui::vec2(720.0, 520.0);
 const DEFAULT_VOICE_LANG: &str = "en-IN";
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AuthTab {
     SignIn,
@@ -110,11 +112,6 @@ pub struct ParadoxAppState {
     approval_focus_set: bool,
     last_escape_at: Option<Instant>,
 
-    // Fluid spring animation state (critically damped, zero idle CPU)
-    nav_indicator_idx: SpringValue,
-    approval_anim: SpringValue,
-    orb_anim: SpringValue,
-
     // Phase 2 & 3: Floating Chat Bar, Cursor Overlay, Auto-Hide & Always-On Voice
     orb_mode: bool,
     cursor_overlay_enabled: bool,
@@ -138,7 +135,11 @@ impl ParadoxAppState {
             .or_else(|_| std::env::var("HOSTNAME"))
             .unwrap_or_else(|_| format!("{}-pc", std::env::consts::OS));
         Self {
-            server_url: "http://127.0.0.1:8787".to_string(),
+            server_url: std::env::var("PARADOX_SERVER_URL")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| HARDCODED_API_URL.to_string()),
             username: "owner".to_string(),
             password: String::new(),
             totp_code: String::new(),
@@ -177,10 +178,6 @@ impl ParadoxAppState {
             pending_approval: None,
             approval_focus_set: false,
             last_escape_at: None,
-
-            nav_indicator_idx: SpringValue::ui_default(0.0),
-            approval_anim: SpringValue::new(0.0, 1.0, 0.24),
-            orb_anim: SpringValue::new(0.0, 1.0, 0.26),
 
             orb_mode: false,
             cursor_overlay_enabled: true,
@@ -225,7 +222,6 @@ pub struct ParadoxApp {
     state: ParadoxAppState,
     overlay: CursorOverlayHandle,
     worker: WorkerHandle,
-    last_frame_at: Option<Instant>,
 }
 
 impl ParadoxApp {
@@ -237,7 +233,6 @@ impl ParadoxApp {
             state: ParadoxAppState::new_default(),
             overlay,
             worker,
-            last_frame_at: None,
         }
     }
 
@@ -710,257 +705,90 @@ impl ParadoxApp {
             .frame(Frame::central_panel(&ctx.style()).fill(BG_OBSIDIAN))
             .show(ctx, |ui| {
                 ScrollArea::vertical().show(ui, |ui| {
-                    ui.add_space(24.0);
+                    ui.add_space(56.0);
                     ui.vertical_centered(|ui| {
                         ui.label(
-                            RichText::new("Paradox")
-                                .size(30.0)
+                            RichText::new("PARADOX")
+                                .size(32.0)
                                 .strong()
-                                .color(TEXT_PRIMARY),
+                                .color(ACCENT_CYAN),
                         );
-                        ui.add_space(2.0);
                         ui.label(
-                            RichText::new("End-to-end encrypted desktop companion · pnp/1")
+                            RichText::new("Encrypted Desktop Companion")
                                 .size(13.0)
                                 .color(TEXT_MUTED),
                         );
                     });
-                    ui.add_space(20.0);
+                    ui.add_space(24.0);
 
-                    let card_width = 520.0_f32.min(ui.available_width() - 32.0);
+                    let card_width = 400.0_f32.min(ui.available_width() - 32.0);
                     ui.vertical_centered(|ui| {
                         Frame::group(ui.style())
                             .fill(BG_SURFACE)
                             .stroke(Stroke::new(1.0_f32, BORDER_SLATE))
                             .corner_radius(CornerRadius::same(12))
-                            .inner_margin(Margin::same(20))
+                            .inner_margin(Margin::same(22))
                             .show(ui, |ui| {
                                 ui.set_width(card_width);
                                 ui.set_max_width(card_width);
 
-                                // Server URL + TLS indicator
-                                ui.label(RichText::new("Server URL").strong().size(13.0));
-                                ui.horizontal(|ui| {
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut self.state.server_url)
-                                            .desired_width(card_width - 140.0)
-                                            .hint_text("https://paradox.example.com"),
-                                    );
-                                    if ui
-                                        .add_enabled(
-                                            !self.state.auth_busy,
-                                            egui::Button::new("Fetch Key"),
-                                        )
-                                        .clicked()
-                                    {
-                                        self.state.auth_busy = true;
-                                        self.state.auth_error = None;
-                                        self.worker.send(UiCommand::FetchServerKey {
-                                            url: self.state.server_url.trim().to_string(),
-                                        });
-                                    }
-                                });
-
-                                let url_valid = validate_transport_url(&self.state.server_url);
-                                match url_valid {
-                                    Ok(_) if is_insecure_loopback_url(&self.state.server_url) => {
-                                        banner(
-                                            ui,
-                                            BG_AMBER_TINT,
-                                            ACCENT_AMBER,
-                                            "⚠ Loopback plaintext HTTP/WS allowed for local dev only. Use HTTPS/WSS for remote hosts.",
-                                        );
-                                    }
-                                    Ok(_) => {
-                                        banner(
-                                            ui,
-                                            BG_EMERALD_TINT,
-                                            ACCENT_EMERALD,
-                                            "🔒 TLS transport enforced (HTTPS / WSS + pnp/1 E2EE).",
-                                        );
-                                    }
-                                    Err(err) => {
-                                        banner(ui, BG_RED_TINT, ACCENT_RED, &format!("⛔ {err}"));
-                                    }
-                                }
-
-                                // Server Ed25519 Fingerprint Pinning Box
-                                if let Some(key) = &self.state.server_key {
-                                    ui.add_space(6.0);
-                                    Frame::new()
-                                        .fill(BG_ELEVATED)
-                                        .stroke(Stroke::new(
-                                            1.0_f32,
-                                            if self.state.pinned_key_conflict.is_some() {
-                                                ACCENT_RED
-                                            } else {
-                                                ACCENT_CYAN
-                                            },
-                                        ))
-                                        .corner_radius(CornerRadius::same(8))
-                                        .inner_margin(Margin::same(10))
-                                        .show(ui, |ui| {
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "Server Ed25519 Fingerprint ({})",
-                                                    key.protocol
-                                                ))
-                                                .small()
-                                                .color(TEXT_MUTED),
-                                            );
-                                            ui.label(
-                                                RichText::new(&key.fingerprint)
-                                                    .monospace()
-                                                    .size(11.5)
-                                                    .color(ACCENT_CYAN),
-                                            );
-                                            ui.checkbox(
-                                                &mut self.state.fingerprint_trusted,
-                                                "I verify and pin this server Ed25519 fingerprint",
-                                            );
-                                        });
-                                }
-
-                                if let Some(conflict) = &self.state.pinned_key_conflict {
-                                    banner(
-                                        ui,
-                                        BG_RED_TINT,
-                                        ACCENT_RED,
-                                        &format!("⛔ KEY MISMATCH — BLOCKED: {conflict}"),
-                                    );
-                                }
-
-                                ui.add_space(8.0);
-                                ui.separator();
-
-                                // Sign In / First-Run Bootstrap toggle
-                                ui.horizontal(|ui| {
-                                    ui.selectable_value(
-                                        &mut self.state.auth_tab,
-                                        AuthTab::SignIn,
-                                        "Sign In",
-                                    );
-                                    ui.selectable_value(
-                                        &mut self.state.auth_tab,
-                                        AuthTab::Bootstrap,
-                                        "First-Run Bootstrap",
-                                    );
-                                });
-
-                                ui.label("Username");
+                                ui.label(RichText::new("Username").strong().size(13.0));
                                 ui.add(
                                     egui::TextEdit::singleline(&mut self.state.username)
-                                        .desired_width(f32::INFINITY),
+                                        .desired_width(f32::INFINITY)
+                                        .hint_text("Username"),
                                 );
 
-                                ui.label("Password");
-                                ui.add(
+                                ui.add_space(10.0);
+                                ui.label(RichText::new("Password").strong().size(13.0));
+                                let pass_resp = ui.add(
                                     egui::TextEdit::singleline(&mut self.state.password)
                                         .password(true)
-                                        .desired_width(f32::INFINITY),
-                                );
-
-                                if self.state.auth_tab == AuthTab::SignIn {
-                                    ui.label("TOTP Code (optional unless 2FA enabled)");
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut self.state.totp_code)
-                                            .desired_width(160.0)
-                                            .hint_text("123456"),
-                                    );
-                                }
-
-                                ui.label("Device Name");
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.state.device_name)
-                                        .desired_width(f32::INFINITY),
-                                );
-
-                                ui.label("Vault Passphrase (Argon2id + ChaCha20-Poly1305)");
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.state.vault_passphrase)
-                                        .password(true)
-                                        .desired_width(f32::INFINITY),
-                                );
-                                ui.label(
-                                    RichText::new(format!(
-                                        "Vault: {}",
-                                        self.state.vault_path.display()
-                                    ))
-                                    .small()
-                                    .color(TEXT_MUTED),
+                                        .desired_width(f32::INFINITY)
+                                        .hint_text("Password"),
                                 );
 
                                 if let Some(err) = &self.state.auth_error {
+                                    ui.add_space(8.0);
                                     banner(ui, BG_RED_TINT, ACCENT_RED, err);
                                 }
 
-                                ui.add_space(6.0);
+                                ui.add_space(14.0);
                                 let can_submit = !self.state.auth_busy
-                                    && validate_transport_url(&self.state.server_url).is_ok()
-                                    && self.state.pinned_key_conflict.is_none()
-                                    && self.state.server_key.is_some()
-                                    && self.state.fingerprint_trusted
                                     && !self.state.username.trim().is_empty()
-                                    && !self.state.password.is_empty()
-                                    && !self.state.vault_passphrase.is_empty();
+                                    && !self.state.password.is_empty();
 
-                                ui.horizontal(|ui| {
-                                    let btn_label = if self.state.auth_tab == AuthTab::Bootstrap {
-                                        "Bootstrap, Pair & Connect"
-                                    } else {
-                                        "Sign In, Pair & Connect"
-                                    };
-                                    let primary = egui::Button::new(
-                                        RichText::new(btn_label).strong().color(BG_OBSIDIAN),
-                                    )
-                                    .fill(if can_submit { ACCENT_CYAN } else { BG_ELEVATED });
-                                    if ui.add_enabled(can_submit, primary).clicked() {
-                                        if let Some(key) = &self.state.server_key {
-                                            self.state.auth_busy = true;
-                                            self.state.auth_error = None;
-                                            self.worker.send(UiCommand::Authenticate {
-                                                url: self.state.server_url.trim().to_string(),
-                                                username: self.state.username.trim().to_string(),
-                                                password: self.state.password.clone(),
-                                                totp_code: self.state.totp_code.trim().to_string(),
-                                                vault_passphrase: self
-                                                    .state
-                                                    .vault_passphrase
-                                                    .clone(),
-                                                vault_path: self.state.vault_path.clone(),
-                                                bootstrap: self.state.auth_tab
-                                                    == AuthTab::Bootstrap,
-                                                pinned_pub_b64: key.server_ed25519_pub_b64.clone(),
-                                                expected_fingerprint: key.fingerprint.clone(),
-                                                device_name: self
-                                                    .state
-                                                    .device_name
-                                                    .trim()
-                                                    .to_string(),
-                                            });
-                                        }
-                                    }
+                                let enter_submit = can_submit
+                                    && pass_resp.lost_focus()
+                                    && ui.input(|i| i.key_pressed(Key::Enter));
 
-                                    // Quick unlock saved vault flow when vault file exists on disk.
-                                    if self.state.vault_path.exists() {
-                                        let can_unlock = !self.state.auth_busy
-                                            && !self.state.vault_passphrase.is_empty();
-                                        if ui
-                                            .add_enabled(
-                                                can_unlock,
-                                                egui::Button::new("Unlock Saved Vault"),
-                                            )
-                                            .clicked()
-                                        {
-                                            self.state.auth_busy = true;
-                                            self.state.auth_error = None;
-                                            self.worker.send(UiCommand::UnlockVault {
-                                                vault_path: self.state.vault_path.clone(),
-                                                passphrase: self.state.vault_passphrase.clone(),
-                                            });
-                                        }
-                                    }
-                                });
+                                let btn_label = if self.state.auth_busy {
+                                    "Signing in..."
+                                } else {
+                                    "Sign In"
+                                };
+                                let primary = egui::Button::new(
+                                    RichText::new(btn_label).strong().color(BG_OBSIDIAN),
+                                )
+                                .min_size(egui::vec2(card_width, 36.0))
+                                .fill(if can_submit { ACCENT_CYAN } else { BG_ELEVATED });
+
+                                if ui.add_enabled(can_submit, primary).clicked() || enter_submit {
+                                    self.state.auth_busy = true;
+                                    self.state.auth_error = None;
+                                    self.worker.send(UiCommand::Authenticate {
+                                        url: self.state.server_url.trim().to_string(),
+                                        username: self.state.username.trim().to_string(),
+                                        password: self.state.password.clone(),
+                                        totp_code: String::new(),
+                                        vault_passphrase: self.state.password.clone(),
+                                        vault_path: self.state.vault_path.clone(),
+                                        bootstrap: false,
+                                        pinned_pub_b64: String::new(),
+                                        expected_fingerprint: String::new(),
+                                        device_name: self.state.device_name.trim().to_string(),
+                                    });
+                                }
                             });
                     });
                 });
@@ -978,131 +806,93 @@ impl ParadoxApp {
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    // E2EE pnp/1 status pill
+                    // E2EE pnp/1 lock badge
                     let (badge_bg, badge_fg, badge_text) = match self.state.conn_state {
-                        ConnState::Connected => (BG_EMERALD_TINT, ACCENT_EMERALD, "Protected · pnp/1"),
-                        ConnState::Connecting => (BG_AMBER_TINT, ACCENT_AMBER, "Connecting…"),
-                        ConnState::Disconnected => (BG_RED_TINT, ACCENT_RED, "Disconnected"),
+                        ConnState::Connected => (BG_EMERALD_TINT, ACCENT_EMERALD, "🔒 E2EE pnp/1"),
+                        ConnState::Connecting => (BG_AMBER_TINT, ACCENT_AMBER, "◐ Handshaking..."),
+                        ConnState::Disconnected => (BG_RED_TINT, ACCENT_RED, "○ Disconnected"),
                     };
                     pill(ui, badge_bg, badge_fg, badge_text);
 
                     if let Some(rtt) = self.state.rtt_ms {
                         ui.label(
-                            RichText::new(format!("{rtt:.0} ms"))
+                            RichText::new(format!("RTT {rtt:.0} ms"))
                                 .monospace()
-                                .small()
                                 .color(TEXT_MUTED),
                         );
                     }
                     ui.label(
-                        RichText::new(format!("{:.1}% saved", self.state.byte_savings_pct))
-                            .monospace()
-                            .small()
-                            .color(TEXT_MUTED),
+                        RichText::new(format!(
+                            "Saved {:.1}%",
+                            self.state.byte_savings_pct
+                        ))
+                        .monospace()
+                        .color(ACCENT_CYAN),
                     );
 
                     ui.separator();
 
-                    // Laptop-only target indicator (Cloud VM handles AI/planning; all desktop actions run on This PC).
+                    // Laptop-only target badge (Cloud VM handles AI/planning; all desktop actions run on This PC).
                     let target_label = if self.state.target_local {
-                        "This PC"
+                        "Target: This PC"
                     } else {
-                        "Waiting for PC…"
+                        "Target: Connecting..."
                     };
-                    ui.label(RichText::new(target_label).small().strong().color(TEXT_PRIMARY));
+                    ui.colored_label(ACCENT_CYAN, RichText::new(target_label).strong());
 
-                    // Right-aligned Stop & Float bar toggle
+                    // Right-aligned STOP / Esc×2 + Orb toggle
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let stop_btn = egui::Button::new(
-                            RichText::new("Stop").strong().color(ACCENT_RED),
+                            RichText::new("STOP / Esc×2").strong().color(Color32::WHITE),
                         )
-                        .fill(BG_RED_TINT)
-                        .stroke(Stroke::new(1.0_f32, ACCENT_RED.gamma_multiply(0.55)));
-                        if ui.add(stop_btn).on_hover_text("Interrupt immediately (Esc×2)").clicked() {
+                        .fill(ACCENT_RED);
+                        if ui.add(stop_btn).clicked() {
                             self.worker.send(UiCommand::SendBargeIn {
                                 reason: "ui_stop_button".into(),
                             });
                         }
-                        if ui.button("Float bar").clicked() {
+                        if ui.button("Float Bar").clicked() {
                             self.set_orb_mode(ctx, true);
                         }
                     });
                 });
             });
 
-        // Side navigation rail with animated spring active indicator
+        // Side navigation rail
         egui::SidePanel::left("nav_rail")
             .resizable(false)
-            .exact_width(156.0)
+            .exact_width(148.0)
             .frame(
                 Frame::new()
                     .fill(BG_SURFACE)
                     .stroke(Stroke::new(1.0_f32, BORDER_SLATE))
-                    .inner_margin(Margin::same(12)),
+                    .inner_margin(Margin::same(10)),
             )
             .show(ctx, |ui| {
-                ui.label(RichText::new("Paradox").strong().size(17.0).color(TEXT_PRIMARY));
+                ui.label(RichText::new("PARADOX").strong().size(18.0).color(ACCENT_CYAN));
                 if let Some(p) = &self.state.profile {
                     ui.label(RichText::new(&p.device_name).small().color(TEXT_MUTED));
                 }
-                ui.add_space(14.0);
-
-                let tab_items = [
+                ui.add_space(12.0);
+                for (tab, label) in [
                     (DeckTab::Deck, "Deck"),
                     (DeckTab::Devices, "Devices"),
                     (DeckTab::Security, "Security"),
-                ];
-                let row_h = 34.0_f32;
-                let row_gap = 4.0_f32;
-                let first_rect = ui.cursor();
-                let indicator_y =
-                    first_rect.top() + self.state.nav_indicator_idx.value() * (row_h + row_gap);
-                let pill_rect = egui::Rect::from_min_size(
-                    egui::pos2(first_rect.left(), indicator_y),
-                    egui::vec2(ui.available_width(), row_h),
-                );
-                ui.painter().rect_filled(pill_rect, CornerRadius::same(8), BG_CYAN_TINT);
-                ui.painter().rect_stroke(
-                    pill_rect,
-                    CornerRadius::same(8),
-                    Stroke::new(1.0_f32, ACCENT_CYAN.gamma_multiply(0.45)),
-                    egui::StrokeKind::Inside,
-                );
-
-                for (tab, label) in tab_items {
+                ] {
                     let selected = self.state.deck_tab == tab;
-                    let (rect, resp) = ui.allocate_exact_size(
-                        egui::vec2(ui.available_width(), row_h),
-                        egui::Sense::click(),
-                    );
-                    if resp.hovered() && !selected {
-                        ui.painter().rect_filled(
-                            rect,
-                            CornerRadius::same(8),
-                            Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 10),
-                        );
-                    }
-                    let txt_color = if selected {
-                        TEXT_PRIMARY
-                    } else if resp.hovered() {
-                        TEXT_PRIMARY
-                    } else {
-                        TEXT_MUTED
-                    };
-                    ui.painter().text(
-                        egui::pos2(rect.left() + 12.0, rect.center().y),
-                        egui::Align2::LEFT_CENTER,
-                        label,
-                        egui::FontId::proportional(13.5),
-                        txt_color,
-                    );
-                    if resp.clicked() {
+                    let btn = egui::Button::new(
+                        RichText::new(label)
+                            .strong()
+                            .color(if selected { ACCENT_CYAN } else { TEXT_PRIMARY }),
+                    )
+                    .fill(if selected { BG_CYAN_TINT } else { BG_ELEVATED })
+                    .min_size(egui::vec2(124.0, 32.0));
+                    if ui.add(btn).clicked() {
                         self.state.deck_tab = tab;
                         if tab == DeckTab::Devices {
                             self.worker.send(UiCommand::RefreshDevices);
                         }
                     }
-                    ui.add_space(row_gap);
                 }
             });
 
@@ -1117,39 +907,30 @@ impl ParadoxApp {
     }
 
     fn render_deck_tab(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Control deck");
+        ui.heading("Control Deck");
         ui.add_space(6.0);
 
         // Screen share toggle + telemetry cards
         ui.horizontal(|ui| {
             let stream_label = if self.state.streaming {
-                "Stop screen share"
+                "Stop Live Screen Share"
             } else {
-                "Share screen"
+                "Start Live Screen Share"
             };
             let stream_btn = egui::Button::new(
                 RichText::new(stream_label)
                     .strong()
                     .color(if self.state.streaming {
-                        ACCENT_AMBER
-                    } else {
                         Color32::WHITE
+                    } else {
+                        BG_OBSIDIAN
                     }),
             )
             .fill(if self.state.streaming {
-                BG_AMBER_TINT
+                ACCENT_AMBER
             } else {
                 ACCENT_EMERALD
-            })
-            .stroke(Stroke::new(
-                1.0_f32,
-                if self.state.streaming {
-                    ACCENT_AMBER.gamma_multiply(0.55)
-                } else {
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 34)
-                },
-            ))
-            .corner_radius(CornerRadius::same(8));
+            });
             if ui.add(stream_btn).clicked() {
                 self.state.streaming = !self.state.streaming;
                 self.worker.send(UiCommand::SetStreaming {
@@ -1157,31 +938,36 @@ impl ParadoxApp {
                 });
             }
 
-            stat_card(ui, "Frames sent", &self.state.frames_sent.to_string(), TEXT_PRIMARY);
+            stat_card(ui, "Frames Sent", &self.state.frames_sent.to_string(), ACCENT_CYAN);
             stat_card(
                 ui,
-                "Skipped",
+                "Static Skipped",
                 &self.state.frames_skipped.to_string(),
                 ACCENT_EMERALD,
             );
             stat_card(
                 ui,
-                "Saved",
+                "Byte Savings",
                 &format!("{:.1}%", self.state.byte_savings_pct),
                 ACCENT_CYAN,
             );
             stat_card(
                 ui,
-                "Last change",
+                "Last Change",
                 &format!("{:.2}%", self.state.last_change_pct),
                 TEXT_PRIMARY,
             );
         });
 
-        ui.add_space(8.0);
+        ui.add_space(6.0);
         ui.horizontal(|ui| {
+            let ov_label = if self.state.cursor_overlay_enabled {
+                "Cursor Overlay: ON"
+            } else {
+                "Cursor Overlay: OFF"
+            };
             let ov_btn = egui::Button::new(
-                RichText::new("Cursor overlay").small().color(
+                RichText::new(ov_label).small().strong().color(
                     if self.state.cursor_overlay_enabled {
                         ACCENT_CYAN
                     } else {
@@ -1193,14 +979,18 @@ impl ParadoxApp {
                 BG_CYAN_TINT
             } else {
                 BG_ELEVATED
-            })
-            .corner_radius(CornerRadius::same(99));
+            });
             if ui.add(ov_btn).clicked() {
                 self.toggle_cursor_overlay();
             }
 
+            let speak_label = if self.state.auto_speak {
+                "Auto-Speak: ON"
+            } else {
+                "Auto-Speak: OFF"
+            };
             let speak_btn = egui::Button::new(
-                RichText::new("Auto-speak").small().color(
+                RichText::new(speak_label).small().strong().color(
                     if self.state.auto_speak {
                         ACCENT_EMERALD
                     } else {
@@ -1212,14 +1002,18 @@ impl ParadoxApp {
                 BG_EMERALD_TINT
             } else {
                 BG_ELEVATED
-            })
-            .corner_radius(CornerRadius::same(99));
+            });
             if ui.add(speak_btn).clicked() {
                 self.toggle_auto_speak();
             }
 
+            let mic_auto_label = if self.state.always_on_mic {
+                "Auto-Mic: ON"
+            } else {
+                "Auto-Mic: OFF"
+            };
             let mic_auto_btn = egui::Button::new(
-                RichText::new("Auto-mic").small().color(
+                RichText::new(mic_auto_label).small().strong().color(
                     if self.state.always_on_mic {
                         ACCENT_EMERALD
                     } else {
@@ -1231,14 +1025,13 @@ impl ParadoxApp {
                 BG_EMERALD_TINT
             } else {
                 BG_ELEVATED
-            })
-            .corner_radius(CornerRadius::same(99));
+            });
             if ui.add(mic_auto_btn).clicked() {
                 self.toggle_always_on_mic();
             }
 
             ui.label(
-                RichText::new(format!("Voice · {}", self.state.audio_status))
+                RichText::new(format!("Voice: {}", self.state.audio_status))
                     .small()
                     .color(TEXT_MUTED),
             );
@@ -1246,32 +1039,31 @@ impl ParadoxApp {
 
         ui.add_space(10.0);
 
-        // Quick prompt / command bar with voice button
+        // Quick prompt / command bar with push-to-talk / click-to-talk Mic button
         Frame::new()
             .fill(BG_SURFACE)
             .stroke(Stroke::new(1.0_f32, BORDER_SLATE))
-            .corner_radius(CornerRadius::same(12))
-            .inner_margin(Margin::same(12))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::same(10))
             .show(ui, |ui| {
                 ui.label(
-                    RichText::new("Ask or run a command  ·  Ctrl+Space for voice")
+                    RichText::new("Quick Prompt / Command  (Ctrl+Space: Voice)")
                         .small()
                         .color(TEXT_MUTED),
                 );
-                ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     let input_w = (ui.available_width() - 190.0).max(160.0);
                     let resp = ui.add(
                         egui::TextEdit::singleline(&mut self.state.prompt_input)
                             .desired_width(input_w)
-                            .hint_text("Message Paradox…"),
+                            .hint_text("Ask PARADOX or issue a command..."),
                     );
                     let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                     let send_clicked = ui.button("Send").clicked();
                     if (enter || send_clicked) && !self.state.prompt_input.trim().is_empty() {
                         let msg = std::mem::take(&mut self.state.prompt_input);
                         self.state
-                            .push_log(LogLevel::Info, "You", msg.clone());
+                            .push_log(LogLevel::Info, "YOU", msg.clone());
                         self.worker.send(UiCommand::SendChat { message: msg });
                     }
                     let mic_btn = voice_mic_button(self.state.voice_state, ui.input(|i| i.time));
@@ -1282,12 +1074,12 @@ impl ParadoxApp {
             });
 
         ui.add_space(10.0);
-        ui.label(RichText::new("Activity").strong());
+        ui.label(RichText::new("Activity Log").strong());
         Frame::new()
             .fill(BG_SURFACE)
             .stroke(Stroke::new(1.0_f32, BORDER_SLATE))
-            .corner_radius(CornerRadius::same(12))
-            .inner_margin(Margin::same(12))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::same(10))
             .show(ui, |ui| {
                 ScrollArea::vertical()
                     .stick_to_bottom(true)
@@ -1305,12 +1097,12 @@ impl ParadoxApp {
                             };
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(
-                                    RichText::new(entry.tag)
-                                        .small()
+                                    RichText::new(format!("[{}]", entry.tag))
+                                        .monospace()
                                         .strong()
                                         .color(color),
                                 );
-                                ui.label(RichText::new(&entry.text).size(12.5).color(TEXT_PRIMARY));
+                                ui.label(RichText::new(&entry.text).monospace().size(12.0));
                             });
                         }
                     });
@@ -1484,21 +1276,16 @@ impl ParadoxApp {
     }
 
     fn render_orb(&mut self, ctx: &egui::Context) {
-        let border_color = match self.state.conn_state {
-            ConnState::Connected => Color32::from_rgba_unmultiplied(0x3B, 0x93, 0xFF, 110),
-            ConnState::Connecting => ACCENT_AMBER.gamma_multiply(0.65),
-            ConnState::Disconnected => ACCENT_RED.gamma_multiply(0.65),
-        };
         egui::CentralPanel::default()
             .frame(
                 Frame::new()
-                    .fill(Color32::from_rgba_unmultiplied(0x11, 0x15, 0x1D, 242))
-                    .stroke(Stroke::new(1.0_f32, border_color))
-                    .corner_radius(CornerRadius::same(16))
-                    .inner_margin(Margin::symmetric(14, 9)),
+                    .fill(BG_OBSIDIAN)
+                    .stroke(Stroke::new(1.5_f32, ACCENT_CYAN))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::symmetric(12, 8)),
             )
             .show(ctx, |ui| {
-                // Row 1: Calm status halo + Paradox + Live/Paused + Cursor + Auto-mic + Expand
+                // Row 1: E2EE dot + PARADOX + LIVE/PAUSED + CUR + AUTO-MIC + Expand
                 ui.horizontal(|ui| {
                     let dot_color = match self.state.conn_state {
                         ConnState::Connected => ACCENT_EMERALD,
@@ -1506,26 +1293,23 @@ impl ParadoxApp {
                         ConnState::Disconnected => ACCENT_RED,
                     };
                     let (dot_rect, _) =
-                        ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
+                        ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
                     ui.painter()
-                        .circle_filled(dot_rect.center(), 6.0, dot_color.gamma_multiply(0.24));
-                    ui.painter()
-                        .circle_filled(dot_rect.center(), 3.6, dot_color);
+                        .circle_filled(dot_rect.center(), 4.5, dot_color);
                     ui.label(
-                        RichText::new("Paradox")
+                        RichText::new("PARADOX")
                             .strong()
-                            .size(13.5)
-                            .color(TEXT_PRIMARY),
+                            .size(13.0)
+                            .color(ACCENT_CYAN),
                     );
-                    let live_txt = if self.state.streaming { "Live" } else { "Paused" };
+                    let live_txt = if self.state.streaming { "LIVE" } else { "PAUSED" };
                     let live_btn = egui::Button::new(
                         RichText::new(live_txt)
                             .small()
                             .strong()
-                            .color(if self.state.streaming { ACCENT_EMERALD } else { TEXT_MUTED }),
+                            .color(if self.state.streaming { BG_OBSIDIAN } else { TEXT_MUTED }),
                     )
-                    .fill(if self.state.streaming { BG_EMERALD_TINT } else { BG_ELEVATED })
-                    .corner_radius(CornerRadius::same(99));
+                    .fill(if self.state.streaming { ACCENT_EMERALD } else { BG_ELEVATED });
                     if ui.add(live_btn).clicked() {
                         self.state.streaming = !self.state.streaming;
                         self.worker.send(UiCommand::SetStreaming {
@@ -1533,23 +1317,23 @@ impl ParadoxApp {
                         });
                     }
                     let cur_btn = egui::Button::new(
-                        RichText::new("Cursor")
+                        RichText::new("CUR")
                             .small()
                             .color(if self.state.cursor_overlay_enabled { ACCENT_CYAN } else { TEXT_MUTED }),
                     )
-                    .fill(if self.state.cursor_overlay_enabled { BG_CYAN_TINT } else { BG_ELEVATED })
-                    .corner_radius(CornerRadius::same(99));
+                    .fill(BG_ELEVATED);
                     if ui.add(cur_btn).clicked() {
                         self.toggle_cursor_overlay();
                     }
                     let auto_mic_txt = if self.state.always_on_mic {
-                        "Auto-mic"
+                        "AUTO-MIC ON"
                     } else {
-                        "Mic off"
+                        "MIC MUTED"
                     };
                     let auto_mic_btn = egui::Button::new(
                         RichText::new(auto_mic_txt)
                             .small()
+                            .strong()
                             .color(if self.state.always_on_mic {
                                 ACCENT_EMERALD
                             } else {
@@ -1560,8 +1344,7 @@ impl ParadoxApp {
                         BG_EMERALD_TINT
                     } else {
                         BG_ELEVATED
-                    })
-                    .corner_radius(CornerRadius::same(99));
+                    });
                     if ui.add(auto_mic_btn).clicked() {
                         self.toggle_always_on_mic();
                     }
@@ -1574,40 +1357,37 @@ impl ParadoxApp {
 
                 ui.add_space(6.0);
 
-                // Row 2: Inline fluid chat bar + Send + Mic + Stop
+                // Row 2: Skydive-style inline chat bar + Send + Mic + STOP
                 ui.horizontal(|ui| {
                     let input_w = (ui.available_width() - 224.0).max(150.0);
                     let resp = ui.add(
                         egui::TextEdit::singleline(&mut self.state.prompt_input)
                             .desired_width(input_w)
-                            .hint_text("Ask or give a command…"),
+                            .hint_text("Talk or type a command..."),
                     );
                     let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                     let send_btn = egui::Button::new(
-                        RichText::new("Send").strong().color(Color32::WHITE),
+                        RichText::new("Send").strong().color(BG_OBSIDIAN),
                     )
                     .fill(ACCENT_CYAN)
-                    .corner_radius(CornerRadius::same(8))
-                    .min_size(egui::vec2(54.0, 27.0));
+                    .min_size(egui::vec2(52.0, 26.0));
                     let send_clicked = ui.add(send_btn).clicked();
                     if (enter || send_clicked) && !self.state.prompt_input.trim().is_empty() {
                         let msg = std::mem::take(&mut self.state.prompt_input);
                         self.state.last_caption = msg.clone();
-                        self.state.push_log(LogLevel::Info, "You", msg.clone());
+                        self.state.push_log(LogLevel::Info, "YOU", msg.clone());
                         self.worker.send(UiCommand::SendChat { message: msg });
                     }
                     let mic_btn =
-                        voice_mic_button_sized(self.state.voice_state, ui.input(|i| i.time), [82.0, 27.0]);
+                        voice_mic_button_sized(self.state.voice_state, ui.input(|i| i.time), [84.0, 26.0]);
                     if ui.add(mic_btn).clicked() {
                         self.toggle_voice_record();
                     }
                     let stop_btn = egui::Button::new(
-                        RichText::new("Stop").strong().color(ACCENT_RED),
+                        RichText::new("STOP").strong().color(Color32::WHITE),
                     )
-                    .fill(BG_RED_TINT)
-                    .stroke(Stroke::new(1.0_f32, ACCENT_RED.gamma_multiply(0.5)))
-                    .corner_radius(CornerRadius::same(8))
-                    .min_size(egui::vec2(54.0, 27.0));
+                    .fill(ACCENT_RED)
+                    .min_size(egui::vec2(56.0, 26.0));
                     if ui.add(stop_btn).clicked() {
                         self.worker.send(UiCommand::SendBargeIn {
                             reason: "orb_stop_button".into(),
@@ -1617,15 +1397,16 @@ impl ParadoxApp {
 
                 ui.add_space(5.0);
 
-                // Row 3: Single-line calm status / transcript + stream efficiency
+                // Row 3: Single-line live status / transcript / reply + stream telemetry
                 let caption = truncate_caption(&self.state.last_caption, 66);
                 let tele = match self.state.rtt_ms {
-                    Some(ms) => format!("{ms:.0} ms · {:.0}% saved · {caption}", self.state.byte_savings_pct),
+                    Some(ms) => format!("{ms:.0}ms · {:.0}% saved · {caption}", self.state.byte_savings_pct),
                     None => caption,
                 };
                 ui.label(
                     RichText::new(truncate_caption(&tele, 78))
                         .small()
+                        .monospace()
                         .color(TEXT_MUTED),
                 );
             });
@@ -1636,39 +1417,25 @@ impl ParadoxApp {
             return;
         };
 
-        // Dim background layer to focus attention (§12 Dim to focus)
-        let scrim_t = self.state.approval_anim.value().clamp(0.0, 1.0);
-        let scrim_alpha = (SCRIM_DIM.a() as f32 * scrim_t).round() as u8;
-        let scrim = Color32::from_rgba_unmultiplied(SCRIM_DIM.r(), SCRIM_DIM.g(), SCRIM_DIM.b(), scrim_alpha);
-        let screen_rect = ctx.screen_rect();
-        egui::Area::new(egui::Id::new("approval_scrim"))
-            .order(egui::Order::Middle)
-            .fixed_pos(screen_rect.min)
-            .show(ctx, |ui| {
-                ui.allocate_exact_size(screen_rect.size(), egui::Sense::click());
-                ui.painter().rect_filled(screen_rect, CornerRadius::ZERO, scrim);
-            });
-
         let pretty_args = serde_json::to_string_pretty(&req.args)
             .unwrap_or_else(|_| req.args.to_string());
 
-        let y_offset = (1.0 - scrim_t) * 14.0;
         let mut decision: Option<bool> = None;
-        egui::Window::new("Confirm action")
+        egui::Window::new("Action Approval Required")
             .collapsible(false)
             .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, y_offset))
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .fixed_size(egui::vec2(480.0, 320.0))
             .frame(
                 Frame::window(&ctx.style())
                     .fill(BG_SURFACE)
-                    .stroke(Stroke::new(1.5_f32, ACCENT_AMBER.gamma_multiply(0.85)))
-                    .corner_radius(CornerRadius::same(14))
-                    .inner_margin(Margin::same(18)),
+                    .stroke(Stroke::new(2.0_f32, ACCENT_AMBER))
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(Margin::same(16)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    pill(ui, BG_AMBER_TINT, ACCENT_AMBER, "Approval required");
+                    pill(ui, BG_AMBER_TINT, ACCENT_AMBER, "CONFIRMATION REQUIRED");
                     pill(
                         ui,
                         BG_RED_TINT,
@@ -1756,38 +1523,8 @@ impl eframe::App for ParadoxApp {
         self.handle_escape_keys(ctx);
         self.handle_ptt_shortcut(ctx);
 
-        // Advance critically-damped UI springs; request frames only while animating.
-        let now = Instant::now();
-        let dt = self
-            .last_frame_at
-            .map(|prev| now.duration_since(prev).as_secs_f32())
-            .unwrap_or(1.0 / 60.0)
-            .clamp(0.0, 0.05);
-        self.last_frame_at = Some(now);
-
-        let nav_target = match self.state.deck_tab {
-            DeckTab::Deck => 0.0,
-            DeckTab::Devices => 1.0,
-            DeckTab::Security => 2.0,
-        };
-        self.state.nav_indicator_idx.set_target(nav_target);
-        self.state.nav_indicator_idx.step(dt);
-
-        self.state
-            .approval_anim
-            .set_target(if self.state.pending_approval.is_some() { 1.0 } else { 0.0 });
-        self.state.approval_anim.step(dt);
-
-        self.state
-            .orb_anim
-            .set_target(if self.state.orb_mode { 1.0 } else { 0.0 });
-        self.state.orb_anim.step(dt);
-
-        let animating = !self.state.nav_indicator_idx.is_settled(0.005)
-            || !self.state.approval_anim.is_settled(0.005)
-            || !self.state.orb_anim.is_settled(0.005);
-        if animating || self.state.voice_state == VoiceUiState::Recording {
-            ctx.request_repaint_after(Duration::from_millis(if animating { 16 } else { 60 }));
+        if self.state.voice_state == VoiceUiState::Recording {
+            ctx.request_repaint_after(Duration::from_millis(120));
         }
 
         if self.state.profile.is_none() {
@@ -1802,7 +1539,7 @@ impl eframe::App for ParadoxApp {
 }
 
 fn voice_mic_button(state: VoiceUiState, time_s: f64) -> egui::Button<'static> {
-    voice_mic_button_sized(state, time_s, [92.0, 27.0])
+    voice_mic_button_sized(state, time_s, [92.0, 26.0])
 }
 
 fn voice_mic_button_sized(
@@ -1810,29 +1547,20 @@ fn voice_mic_button_sized(
     time_s: f64,
     size: [f32; 2],
 ) -> egui::Button<'static> {
-    let (label, fill, stroke_c, fg) = match state {
-        VoiceUiState::Idle | VoiceUiState::Error => {
-            ("Mic", ACCENT_CYAN, Color32::from_rgba_unmultiplied(255, 255, 255, 34), Color32::WHITE)
-        }
+    let (label, fill, fg) = match state {
+        VoiceUiState::Idle | VoiceUiState::Error => ("MIC", ACCENT_CYAN, BG_OBSIDIAN),
         VoiceUiState::Recording => {
-            // Calm breathing warmth instead of harsh strobe.
-            let pulse = (time_s * 3.0).sin() * 0.5 + 0.5;
-            let r = (0xD2 as f64 + pulse * (0xFF - 0xD2) as f64) as u8;
-            let g = (0x3A as f64 + pulse * (0x4F - 0x3A) as f64) as u8;
-            let b = (0x34 as f64 + pulse * (0x45 - 0x34) as f64) as u8;
-            ("Listening", Color32::from_rgb(r, g, b), Color32::from_rgba_unmultiplied(255, 255, 255, 45), Color32::WHITE)
+            let pulse = (time_s * 6.0).sin() * 0.5 + 0.5;
+            let r = (0xC9 as f64 + pulse * (0xEF - 0xC9) as f64) as u8;
+            let g = (0x2A as f64 + pulse * (0x44 - 0x2A) as f64) as u8;
+            let b = (0x2A as f64 + pulse * (0x44 - 0x2A) as f64) as u8;
+            ("LISTENING", Color32::from_rgb(r, g, b), Color32::WHITE)
         }
-        VoiceUiState::Transcribing => {
-            ("Thinking", BG_AMBER_TINT, ACCENT_AMBER, ACCENT_AMBER)
-        }
-        VoiceUiState::Speaking => {
-            ("Speaking", BG_EMERALD_TINT, ACCENT_EMERALD, ACCENT_EMERALD)
-        }
+        VoiceUiState::Transcribing => ("THINKING", ACCENT_AMBER, BG_OBSIDIAN),
+        VoiceUiState::Speaking => ("SPEAKING", ACCENT_EMERALD, BG_OBSIDIAN),
     };
     egui::Button::new(RichText::new(label).strong().color(fg))
         .fill(fill)
-        .stroke(Stroke::new(1.0_f32, stroke_c))
-        .corner_radius(CornerRadius::same(8))
         .min_size(egui::vec2(size[0], size[1]))
 }
 
@@ -1866,8 +1594,8 @@ fn banner(ui: &mut egui::Ui, bg: Color32, fg: Color32, msg: &str) {
 fn pill(ui: &mut egui::Ui, bg: Color32, fg: Color32, text: &str) {
     Frame::new()
         .fill(bg)
-        .stroke(Stroke::new(1.0_f32, fg.gamma_multiply(0.38)))
-        .corner_radius(CornerRadius::same(99))
+        .stroke(Stroke::new(1.0_f32, fg))
+        .corner_radius(CornerRadius::same(12))
         .inner_margin(Margin::symmetric(10, 4))
         .show(ui, |ui| {
             ui.label(RichText::new(text).small().strong().color(fg));
@@ -1878,12 +1606,12 @@ fn stat_card(ui: &mut egui::Ui, label: &str, value: &str, color: Color32) {
     Frame::new()
         .fill(BG_SURFACE)
         .stroke(Stroke::new(1.0_f32, BORDER_SLATE))
-        .corner_radius(CornerRadius::same(12))
-        .inner_margin(Margin::symmetric(14, 10))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(12, 8))
         .show(ui, |ui| {
             ui.vertical(|ui| {
                 ui.label(RichText::new(label).small().color(TEXT_MUTED));
-                ui.label(RichText::new(value).size(17.0).strong().monospace().color(color));
+                ui.label(RichText::new(value).size(16.0).strong().monospace().color(color));
             });
         });
 }
