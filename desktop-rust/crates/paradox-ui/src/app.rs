@@ -24,8 +24,9 @@ pub const HARDCODED_API_URL: &str = "https://8787-agrhu4dmxkbw3xlawnatjc4caq.ins
 const DOUBLE_ESC_WINDOW: Duration = Duration::from_millis(450);
 const WINDOW_RESTORE_SAFETY_TIMEOUT: Duration = Duration::from_secs(4);
 const PTT_HOLD_THRESHOLD: Duration = Duration::from_millis(350);
-const ORB_SIZE: egui::Vec2 = egui::vec2(580.0, 108.0);
-const ORB_MIN_SIZE: egui::Vec2 = egui::vec2(420.0, 96.0);
+const ORB_SIZE: egui::Vec2 = egui::vec2(620.0, 240.0);
+const ORB_COMPACT_SIZE: egui::Vec2 = egui::vec2(620.0, 114.0);
+const ORB_MIN_SIZE: egui::Vec2 = egui::vec2(460.0, 108.0);
 const DECK_SIZE: egui::Vec2 = egui::vec2(980.0, 680.0);
 const DECK_MIN_SIZE: egui::Vec2 = egui::vec2(720.0, 520.0);
 const DEFAULT_VOICE_LANG: &str = "en-IN";
@@ -119,6 +120,8 @@ pub struct ParadoxAppState {
 
     // Phase 2 & 3: Floating Chat Bar, Cursor Overlay, Auto-Hide & Always-On Voice
     orb_mode: bool,
+    orb_chat_open: bool,
+    chat_busy: bool,
     cursor_overlay_enabled: bool,
     auto_speak: bool,
     always_on_mic: bool,
@@ -189,6 +192,8 @@ impl ParadoxAppState {
             orb_anim: SpringValue::new(0.0, 1.0, 0.26),
 
             orb_mode: false,
+            orb_chat_open: true,
+            chat_busy: false,
             cursor_overlay_enabled: true,
             auto_speak: true,
             always_on_mic: true,
@@ -545,13 +550,19 @@ impl ParadoxApp {
                         .state
                         .push_log(LogLevel::Error, "TARGET", format!("Switch failed: {e}")),
                 },
-                UiEvent::ChatReplyResult(res) => match res {
-                    Ok(reply) => {
-                        self.state.last_caption = reply.clone();
-                        self.state.push_log(LogLevel::Success, "CHAT", reply);
+                UiEvent::ChatReplyResult(res) => {
+                    self.state.chat_busy = false;
+                    match res {
+                        Ok(reply) => {
+                            self.state.last_caption = reply.clone();
+                            self.state.push_log(LogLevel::Success, "CHAT", reply);
+                        }
+                        Err(e) => {
+                            self.state.last_caption = format!("Error: {e}");
+                            self.state.push_log(LogLevel::Error, "CHAT", e);
+                        }
                     }
-                    Err(e) => self.state.push_log(LogLevel::Error, "CHAT", e),
-                },
+                }
                 UiEvent::VoiceState(st) => {
                     self.state.voice_state = st;
                 }
@@ -1373,7 +1384,7 @@ impl ParadoxApp {
                             .size(13.5)
                             .color(TEXT_PRIMARY),
                     );
-                    let live_txt = if self.state.streaming { "Live" } else { "Paused" };
+                    let live_txt = if self.state.streaming { "Screen Live" } else { "Screen Off" };
                     let live_btn = egui::Button::new(
                         RichText::new(live_txt)
                             .small()
@@ -1422,11 +1433,86 @@ impl ParadoxApp {
                         self.toggle_always_on_mic();
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.button(RichText::new("Expand").small()).clicked() {
+                        if ui.button(RichText::new("Deck").small()).clicked() {
                             self.set_orb_mode(ctx, false);
+                        }
+                        let hist_lbl = if self.state.orb_chat_open { "Hide Chat" } else { "Chat" };
+                        if ui.button(RichText::new(hist_lbl).small()).clicked() {
+                            self.state.orb_chat_open = !self.state.orb_chat_open;
+                            let target = if self.state.orb_chat_open {
+                                ORB_SIZE
+                            } else {
+                                ORB_COMPACT_SIZE
+                            };
+                            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(target));
                         }
                     });
                 });
+
+                if self.state.orb_chat_open {
+                    ui.add_space(6.0);
+                    Frame::new()
+                        .fill(BG_OBSIDIAN)
+                        .stroke(Stroke::new(1.0_f32, BORDER_SLATE))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::same(8))
+                        .show(ui, |ui| {
+                            let chat_h = (ui.available_height() - 62.0).clamp(64.0, 260.0);
+                            ScrollArea::vertical()
+                                .max_height(chat_h)
+                                .stick_to_bottom(true)
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    let mut shown = 0usize;
+                                    for entry in self.state.logs.iter().filter(|e| {
+                                        let t = e.tag.to_ascii_lowercase();
+                                        matches!(t.as_str(), "you" | "voice you" | "chat" | "voice ai" | "err" | "error")
+                                    }) {
+                                        shown += 1;
+                                        let t_low = entry.tag.to_ascii_lowercase();
+                                        let is_user = matches!(t_low.as_str(), "you" | "voice you");
+                                        let is_err = matches!(t_low.as_str(), "err" | "error");
+                                        let tag_color = if is_user {
+                                            ACCENT_CYAN
+                                        } else if is_err {
+                                            ACCENT_RED
+                                        } else {
+                                            ACCENT_EMERALD
+                                        };
+                                        let speaker = if is_user { "You" } else if is_err { "Error" } else { "Paradox" };
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.label(
+                                                RichText::new(format!("{speaker}:"))
+                                                    .small()
+                                                    .strong()
+                                                    .color(tag_color),
+                                            );
+                                            ui.label(
+                                                RichText::new(&entry.text)
+                                                    .small()
+                                                    .color(TEXT_PRIMARY),
+                                            );
+                                        });
+                                        ui.add_space(3.0);
+                                    }
+                                    if shown == 0 {
+                                        ui.label(
+                                            RichText::new("Type or speak any command — Paradox will glide the cursor & reply here.")
+                                                .small()
+                                                .color(TEXT_MUTED),
+                                        );
+                                    }
+                                    if self.state.chat_busy {
+                                        ui.label(
+                                            RichText::new("Paradox is thinking…")
+                                                .small()
+                                                .italics()
+                                                .color(ACCENT_AMBER),
+                                        );
+                                    }
+                                });
+                        });
+                }
 
                 ui.add_space(6.0);
 
@@ -1441,6 +1527,7 @@ impl ParadoxApp {
                         .corner_radius(CornerRadius::same(8))
                         .min_size(egui::vec2(54.0, 27.0));
                         if ui.add(stop_btn).clicked() {
+                            self.state.chat_busy = false;
                             self.worker.send(UiCommand::SendBargeIn {
                                 reason: "orb_stop_button".into(),
                             });
@@ -1451,37 +1538,48 @@ impl ParadoxApp {
                             self.toggle_voice_record();
                         }
                         let send_btn = egui::Button::new(
-                            RichText::new("Send").strong().color(Color32::WHITE),
+                            RichText::new(if self.state.chat_busy { "…" } else { "Send" })
+                                .strong()
+                                .color(Color32::WHITE),
                         )
                         .fill(ACCENT_CYAN)
                         .corner_radius(CornerRadius::same(8))
                         .min_size(egui::vec2(54.0, 27.0));
-                        let send_clicked = ui.add(send_btn).clicked();
+                        let send_clicked = ui.add_enabled(!self.state.chat_busy, send_btn).clicked();
                         let resp = ui.add(
                             egui::TextEdit::singleline(&mut self.state.prompt_input)
                                 .desired_width(ui.available_width())
-                                .hint_text("Ask or give a command…"),
+                                .hint_text("Ask or give a command (Enter to send)…"),
                         );
                         let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                        if (enter || send_clicked) && !self.state.prompt_input.trim().is_empty() {
+                        if (enter || send_clicked)
+                            && !self.state.chat_busy
+                            && !self.state.prompt_input.trim().is_empty()
+                        {
                             let msg = std::mem::take(&mut self.state.prompt_input);
+                            self.state.chat_busy = true;
                             self.state.last_caption = msg.clone();
                             self.state.push_log(LogLevel::Info, "You", msg.clone());
                             self.worker.send(UiCommand::SendChat { message: msg });
+                            resp.request_focus();
                         }
                     });
                 });
 
-                ui.add_space(5.0);
+                ui.add_space(4.0);
 
-                // Row 3: Single-line calm status / transcript + stream efficiency
-                let caption = truncate_caption(&self.state.last_caption, 66);
+                // Row 3: Compact live screen & latency telemetry
+                let screen_note = if self.state.streaming {
+                    format!("All screens live ({:.0}% delta saved)", self.state.byte_savings_pct)
+                } else {
+                    "Screen stream paused".to_string()
+                };
                 let tele = match self.state.rtt_ms {
-                    Some(ms) => format!("{ms:.0} ms · {:.0}% saved · {caption}", self.state.byte_savings_pct),
-                    None => caption,
+                    Some(ms) => format!("{ms:.0} ms · {screen_note}"),
+                    None => screen_note,
                 };
                 ui.label(
-                    RichText::new(truncate_caption(&tele, 78))
+                    RichText::new(truncate_caption(&tele, 86))
                         .small()
                         .color(TEXT_MUTED),
                 );
