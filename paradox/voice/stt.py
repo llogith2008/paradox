@@ -2,10 +2,49 @@
 
 from __future__ import annotations
 
+import io
 import os
 import tempfile
+import wave
 from pathlib import Path
 from typing import Any
+
+import numpy as np
+
+
+def _decode_audio_to_f32_16k(audio_bytes: bytes, suffix: str) -> np.ndarray | None:
+    """Decode audio bytes to 16 kHz mono float32 PCM without faster-whisper's av metadata_errors bug."""
+    if suffix == ".wav":
+        try:
+            with wave.open(io.BytesIO(audio_bytes), "rb") as wf:
+                if wf.getsampwidth() == 2 and wf.getnchannels() == 1 and wf.getframerate() == 16000:
+                    raw = wf.readframes(wf.getnframes())
+                    if not raw:
+                        return np.zeros(0, dtype=np.float32)
+                    return np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+        except Exception:
+            pass
+
+    try:
+        import av
+
+        resampler = av.AudioResampler(format="s16", layout="mono", rate=16000)
+        chunks: list[np.ndarray] = []
+        with av.open(io.BytesIO(audio_bytes)) as container:
+            audio_streams = [s for s in container.streams if s.type == "audio"]
+            if not audio_streams:
+                return np.zeros(0, dtype=np.float32)
+            for frame in container.decode(audio_streams[0]):
+                for resampled in resampler.resample(frame):
+                    arr = resampled.to_ndarray()
+                    chunks.append(arr.reshape(-1))
+        for resampled in resampler.resample(None):
+            chunks.append(resampled.to_ndarray().reshape(-1))
+        if not chunks:
+            return np.zeros(0, dtype=np.float32)
+        return np.concatenate(chunks).astype(np.float32) / 32768.0
+    except Exception:
+        return None
 
 
 def _map_whisper_lang(stt_lang: str) -> str | None:
@@ -39,16 +78,25 @@ class OfflineSTTEngine:
         if not audio_bytes:
             return {"ok": False, "text": "", "error": "Empty audio payload."}
 
-        safe_suffix = suffix if suffix.startswith(".") else f".{suffix}"
-        with tempfile.NamedTemporaryFile(suffix=safe_suffix, delete=False) as tmp:
-            tmp.write(audio_bytes)
-            tmp_path = Path(tmp.name)
+        safe_suffix = (suffix if suffix.startswith(".") else f".{suffix}").lower()
+        audio_np = _decode_audio_to_f32_16k(audio_bytes, safe_suffix)
+        tmp_path: Path | None = None
+        if audio_np is None:
+            with tempfile.NamedTemporaryFile(suffix=safe_suffix, delete=False) as tmp:
+                tmp.write(audio_bytes)
+                tmp_path = Path(tmp.name)
 
         try:
             model = self._get_model()
             lang_hint = _map_whisper_lang(stt_lang)
+            if audio_np is not None:
+                if audio_np.size == 0:
+                    return {"ok": True, "text": "", "language": lang_hint or "en", "model": self.model_size}
+                source: Any = audio_np
+            else:
+                source = str(tmp_path)
             segments, info = model.transcribe(
-                str(tmp_path),
+                source,
                 language=lang_hint,
                 vad_filter=False,
                 beam_size=1,
@@ -63,7 +111,8 @@ class OfflineSTTEngine:
         except Exception as exc:
             return {"ok": False, "text": "", "error": str(exc)}
         finally:
-            try:
-                tmp_path.unlink(missing_ok=True)
-            except Exception:
-                pass
+            if tmp_path is not None:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except Exception:
+                    pass

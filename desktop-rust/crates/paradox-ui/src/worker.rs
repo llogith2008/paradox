@@ -1099,7 +1099,7 @@ fn spawn_node_session(
         device_name: profile.device_name.clone(),
         identity,
         pinned_server_pub,
-        stream_fps: 2.0,
+        stream_fps: 1.0,
         enable_stream: false,
         auto_reconnect: true,
     };

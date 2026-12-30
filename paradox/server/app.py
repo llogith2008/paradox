@@ -376,6 +376,14 @@ def create_app(
                 stt_lang=stt_lang,
                 suffix=suffix,
             )
+            if not stt_res.get("ok"):
+                err_msg = str(stt_res.get("error") or "Speech transcription failed.")
+                logger.warning("Node voice STT failed for device %s: %s", session.device_id, err_msg)
+                await node_bridge.send_json_message(
+                    {"type": "error", "code": "stt_failed", "message": err_msg[:200]},
+                    device_id=session.device_id,
+                )
+                return
             text = str(stt_res.get("text") or "").strip()
             lang = str(stt_res.get("language") or stt_lang)
             stopped = bool(text and is_stop_phrase(text))

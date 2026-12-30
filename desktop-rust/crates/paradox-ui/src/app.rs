@@ -416,12 +416,14 @@ impl ParadoxApp {
                         }
                         self.state.byte_savings_pct = byte_savings_rate * 100.0;
                         self.state.last_change_pct = change_ratio * 100.0;
-                        if !skipped {
+                        // Only log every 20th sent frame to avoid a self-repaint feedback loop inside the Activity Log.
+                        if !skipped && (self.state.frames_sent == 1 || self.state.frames_sent % 20 == 0) {
                             self.state.push_log(
                                 LogLevel::Info,
                                 "DELTA",
                                 format!(
-                                    "Sent {} B (saved {:.1}%, Δ {:.2}%)",
+                                    "Sent frame #{} ({} B, saved {:.1}%, Δ {:.2}%)",
+                                    self.state.frames_sent,
                                     bytes,
                                     self.state.byte_savings_pct,
                                     self.state.last_change_pct
