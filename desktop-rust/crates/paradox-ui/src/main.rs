@@ -38,6 +38,8 @@ fn main() {
         }
     }
 
+    overlay::ensure_dpi_aware();
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("PARADOX — Encrypted Desktop Companion")

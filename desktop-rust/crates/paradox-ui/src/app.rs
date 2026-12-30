@@ -115,6 +115,8 @@ pub struct ParadoxAppState {
     cursor_overlay_enabled: bool,
     auto_speak: bool,
     always_on_mic: bool,
+    capture_exclusion_attempts: u8,
+    capture_excluded: bool,
     voice_state: VoiceUiState,
     voice_lang: String,
     audio_status: String,
@@ -175,6 +177,8 @@ impl ParadoxAppState {
             cursor_overlay_enabled: true,
             auto_speak: true,
             always_on_mic: true,
+            capture_exclusion_attempts: 0,
+            capture_excluded: false,
             voice_state: VoiceUiState::Idle,
             voice_lang: DEFAULT_VOICE_LANG.to_string(),
             audio_status: "Ready".to_string(),
@@ -1662,6 +1666,18 @@ impl ParadoxApp {
 
 impl eframe::App for ParadoxApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if !self.state.capture_excluded && self.state.capture_exclusion_attempts < 5 {
+            self.state.capture_exclusion_attempts += 1;
+            if crate::overlay::apply_main_window_capture_exclusion() {
+                self.state.capture_excluded = true;
+                self.state.push_log(
+                    LogLevel::Info,
+                    "WIN",
+                    "Main window excluded from screenshots & live stream (WDA_EXCLUDEFROMCAPTURE)."
+                        .into(),
+                );
+            }
+        }
         self.drain_events(ctx);
         self.enforce_visibility_safety_timer(ctx);
         self.handle_escape_keys(ctx);

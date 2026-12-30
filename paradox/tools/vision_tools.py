@@ -25,24 +25,129 @@ from paradox.vision.screen import ScreenCaptureManager, VisionScreenAnalyzer, ex
 _NO_CHANGE_WARNING = " WARNING: screen pixels did NOT visibly change after action."
 
 
-def compute_frame_changed(before_bytes: bytes, after_bytes: bytes) -> bool:
-    """Return True if two screenshots differ visibly via dHash or grayscale pixel diff."""
+def compute_frame_diff_info(
+    before_bytes: bytes,
+    after_bytes: bytes,
+    *,
+    roi_center: tuple[int, int] | None = None,
+    roi_radius: int = 90,
+) -> dict[str, Any]:
+    """Compare two screenshots across both the full frame and an optional click ROI."""
     if not before_bytes or not after_bytes:
-        return False
+        return {"changed": False, "full_changed": False, "roi_changed": False, "bbox": None, "mean_diff": 0.0}
     try:
         with Image.open(io.BytesIO(before_bytes)) as b_im, Image.open(io.BytesIO(after_bytes)) as a_im:
             h1 = compute_dhash(b_im)
             h2 = compute_dhash(a_im)
-            if hamming_distance(h1, h2) >= 2:
-                return True
-            b_arr = np.asarray(b_im.convert("L").resize((128, 128), Image.Resampling.BILINEAR), dtype=np.float32)
-            a_arr = np.asarray(a_im.convert("L").resize((128, 128), Image.Resampling.BILINEAR), dtype=np.float32)
-            diff = np.abs(a_arr - b_arr)
-            mean_diff = float(diff.mean())
-            changed_frac = float((diff > 12.0).mean())
-            return mean_diff >= 1.5 or changed_frac >= 0.002
+            full_changed = hamming_distance(h1, h2) >= 2
+            bw, bh = b_im.size
+            b_gray = np.asarray(b_im.convert("L"), dtype=np.float32)
+            a_gray = np.asarray(
+                a_im.convert("L").resize((bw, bh), Image.Resampling.BILINEAR) if a_im.size != (bw, bh) else a_im.convert("L"),
+                dtype=np.float32,
+            )
+            diff_full = np.abs(a_gray - b_gray)
+            mean_diff = float(diff_full.mean())
+            changed_frac = float((diff_full > 12.0).mean())
+            if mean_diff >= 1.5 or changed_frac >= 0.002:
+                full_changed = True
+
+            roi_changed = False
+            if roi_center is not None and bw > 0 and bh > 0:
+                cx, cy = int(roi_center[0]), int(roi_center[1])
+                r = max(16, int(roi_radius))
+                x0, x1 = max(0, cx - r), min(bw, cx + r)
+                y0, y1 = max(0, cy - r), min(bh, cy + r)
+                if x1 > x0 and y1 > y0:
+                    roi = diff_full[y0:y1, x0:x1]
+                    if float(roi.mean()) >= 1.2 or float((roi > 15.0).mean()) >= 0.004:
+                        roi_changed = True
+
+            bbox: list[int] | None = None
+            ys, xs = np.where(diff_full > 28.0)
+            if xs.size >= 4:
+                bbox = [int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())]
+
+            return {
+                "changed": bool(full_changed or roi_changed),
+                "full_changed": bool(full_changed),
+                "roi_changed": bool(roi_changed),
+                "bbox": bbox,
+                "mean_diff": round(mean_diff, 3),
+            }
     except Exception:
-        return False
+        return {"changed": False, "full_changed": False, "roi_changed": False, "bbox": None, "mean_diff": 0.0}
+
+
+def compute_frame_changed(before_bytes: bytes, after_bytes: bytes) -> bool:
+    """Return True if two screenshots differ visibly via dHash or grayscale pixel diff."""
+    return bool(compute_frame_diff_info(before_bytes, after_bytes)["changed"])
+
+
+def detect_canvas_bounds(img_bytes: bytes) -> list[int] | None:
+    """Detect the largest contiguous bright drawing canvas rectangle ([x1, y1, x2, y2]) in pixels."""
+    if not img_bytes:
+        return None
+    try:
+        with Image.open(io.BytesIO(img_bytes)) as im:
+            rgb = np.asarray(im.convert("RGB"))
+        h, w, _ = rgb.shape
+        if w < 200 or h < 200:
+            return None
+        white = (rgb[:, :, 0] > 245) & (rgb[:, :, 1] > 245) & (rgb[:, :, 2] > 245)
+        row_hits = np.where(white.sum(axis=1) > w * 0.45)[0]
+        if row_hits.size < int(h * 0.2):
+            return None
+        best_r0 = best_r1 = int(row_hits[0])
+        cur_r0 = prev_r = int(row_hits[0])
+        for r in row_hits[1:]:
+            ri = int(r)
+            if ri <= prev_r + 3:
+                prev_r = ri
+            else:
+                if (prev_r - cur_r0) > (best_r1 - best_r0):
+                    best_r0, best_r1 = cur_r0, prev_r
+                cur_r0 = prev_r = ri
+        if (prev_r - cur_r0) > (best_r1 - best_r0):
+            best_r0, best_r1 = cur_r0, prev_r
+        if (best_r1 - best_r0) < int(h * 0.2):
+            return None
+        band = white[best_r0 : best_r1 + 1, :]
+        col_hits = np.where(band.sum(axis=0) > band.shape[0] * 0.45)[0]
+        if col_hits.size < int(w * 0.3):
+            return None
+        x0, x1 = int(col_hits[0]), int(col_hits[-1])
+        if (x1 - x0) < int(w * 0.3):
+            return None
+        return [x0, best_r0, x1, best_r1]
+    except Exception:
+        return None
+
+
+def _render_zoomed_crop(
+    img_bytes: bytes,
+    cx: int,
+    cy: int,
+    *,
+    crop_w: int,
+    crop_h: int,
+    upscale: int = 2,
+) -> tuple[bytes, int, int, int, int]:
+    """Crop a clean zoomed region centered around (cx, cy) for normalized 0..1000 refinement."""
+    with Image.open(io.BytesIO(img_bytes)) as im:
+        rgb = im.convert("RGB")
+        w, h = rgb.size
+        cw = min(w, max(240, int(crop_w)))
+        ch = min(h, max(180, int(crop_h)))
+        x0 = max(0, min(w - cw, int(cx) - cw // 2))
+        y0 = max(0, min(h - ch, int(cy) - ch // 2))
+        x1, y1 = x0 + cw, y0 + ch
+        crop = rgb.crop((x0, y0, x1, y1))
+        scale = max(1, min(3, int(upscale)))
+        out = crop.resize((cw * scale, ch * scale), Image.Resampling.LANCZOS)
+        buf = io.BytesIO()
+        out.save(buf, format="JPEG", quality=92)
+        return buf.getvalue(), x0, y0, x1, y1
 
 _RESTRICTED_PAGE_RE = re.compile(
     r"\b(proctored|certification\s+exam|final\s+exam|compliance\s+training|graded\s+quiz|recaptcha|hcaptcha|turnstile|verify\s+you\s+are\s+human)\b",
@@ -110,11 +215,13 @@ def register_vision_tools(
                     pass
 
     async def _capture_remote_with_hide(reason: str = "screenshot") -> tuple[bool, bytes, int, int, str, str | None]:
-        if reason in {"screenshot", "identify_target", "vision_analysis"} and hasattr(node_bridge, "screenshot_bytes"):
+        # Always capture a fresh frame for click grounding and vision analysis so stale stream frames
+        # or uncovered/pre-action buffers never poison coordinates.
+        if reason == "screenshot" and hasattr(node_bridge, "screenshot_bytes"):
             sess = node_bridge.get_session() if hasattr(node_bridge, "get_session") else None
             if sess is not None and getattr(sess, "last_full_frame_bytes", b""):
                 try:
-                    cached = await node_bridge.screenshot_bytes(prefer_cached=True, max_age_sec=1.5)
+                    cached = await node_bridge.screenshot_bytes(prefer_cached=True, max_age_sec=0.8)
                     if cached[0] and cached[4].startswith("live_stream:"):
                         return cached
                 except TypeError:
@@ -123,11 +230,17 @@ def register_vision_tools(
             return await node_bridge.screenshot_bytes()
 
     async def _emit_cursor(x: int, y: int, label: str = "", action: str = "move", duration_ms: int = 900) -> None:
-        if node_bridge is not None and hasattr(node_bridge, "send_overlay_cursor"):
-            try:
-                await node_bridge.send_overlay_cursor(int(x), int(y), label=label, action=action, duration_ms=duration_ms)
-            except Exception:
-                pass
+        if node_bridge is None or not hasattr(node_bridge, "send_overlay_cursor"):
+            return
+        # New Rust clients advertise 'local_overlay' and animate directly inside RPC dispatch (no duplicate ripple).
+        sess = node_bridge.get_session() if hasattr(node_bridge, "get_session") else None
+        caps = (sess.metadata.get("capabilities") or []) if (sess is not None and isinstance(sess.metadata, dict)) else []
+        if "local_overlay" in caps:
+            return
+        try:
+            await node_bridge.send_overlay_cursor(int(x), int(y), label=label, action=action, duration_ms=duration_ms)
+        except Exception:
+            pass
 
     async def _remote_identify_ui_target(target_description: str) -> dict[str, Any]:
         ok_s, raw, w, h, src, err = await _capture_remote_with_hide("identify_target")
@@ -135,9 +248,7 @@ def register_vision_tools(
             return {"ok": False, "found": False, "error": err or "Remote screenshot failed."}
         if w <= 0 or h <= 0:
             try:
-                import io as _io
-                from PIL import Image as _Image
-                with _Image.open(_io.BytesIO(raw)) as _im:
+                with Image.open(io.BytesIO(raw)) as _im:
                     w, h = _im.size
             except Exception:
                 return {"ok": False, "found": False, "error": "Remote screenshot dimensions missing."}
@@ -147,6 +258,7 @@ def register_vision_tools(
             '{"found": true/false, "confidence": 0.0-1.0, "x_norm": 0-1000, "y_norm": 0-1000, '
             '"element_label": "short label", "reason": "brief explanation"}\n'
             "Use normalized coordinates where (0,0) is top-left and (1000,1000) is bottom-right. "
+            "Be careful to distinguish adjacent toolbar icons (e.g. Pencil vs Fill bucket vs Eraser). "
             "If you are not sure the element is clearly visible, set found=false and confidence=0.0."
         )
         resp = await router.analyze_image(prompt=prompt, image_bytes=raw, mime_type="image/jpeg")
@@ -161,7 +273,7 @@ def register_vision_tools(
         confidence = float(parsed.get("confidence", 0.0))
         x_norm = float(parsed.get("x_norm", -1))
         y_norm = float(parsed.get("y_norm", -1))
-        if not found or confidence < 0.65 or not (0 <= x_norm <= 1000 and 0 <= y_norm <= 1000):
+        if not found or confidence < 0.55 or not (0 <= x_norm <= 1000 and 0 <= y_norm <= 1000):
             return {
                 "ok": False,
                 "found": False,
@@ -170,6 +282,67 @@ def register_vision_tools(
             }
         px = max(0, min(w - 1, round((x_norm / 1000.0) * w)))
         py = max(0, min(h - 1, round((y_norm / 1000.0) * h)))
+        label = str(parsed.get("element_label") or target_description)
+        reason = str(parsed.get("reason") or "")
+        refined = False
+
+        # Pass 2: Clean 2x zoomed crop refined with VLM-native normalized 0..1000 coordinates.
+        if w >= 640 and h >= 480:
+            try:
+                crop_w = min(w, max(440, int(w * 0.24)))
+                crop_h = min(h, max(240, int(h * 0.24)))
+                crop_bytes, x0, y0, x1, y1 = await asyncio.to_thread(
+                    _render_zoomed_crop,
+                    raw,
+                    px,
+                    py,
+                    crop_w=crop_w,
+                    crop_h=crop_h,
+                    upscale=2,
+                )
+                refine_prompt = (
+                    f"Locate the EXACT center of UI element: '{target_description}' in this zoomed image.\n"
+                    "Return ONLY JSON:\n"
+                    '{"found": true/false, "confidence": 0.0-1.0, "x_norm": 0-1000, "y_norm": 0-1000, '
+                    '"element_label": "short label", "reason": "brief explanation"}\n'
+                    "Use normalized 0-1000 coordinates relative to THIS cropped image "
+                    "((0,0) is top-left, (1000,1000) is bottom-right). "
+                    "If the requested element is NOT clearly visible inside this crop, set found=false."
+                )
+                r2 = await router.analyze_image(prompt=refine_prompt, image_bytes=crop_bytes, mime_type="image/jpeg")
+                m2 = _json_block_re.search(r2.text or "")
+                if m2:
+                    p2 = json.loads(m2.group(0))
+                    if not bool(p2.get("found")):
+                        return {
+                            "ok": False,
+                            "found": False,
+                            "confidence": float(p2.get("confidence", 0.0)),
+                            "reason": p2.get("reason", f"Zoom verification did not find '{target_description}' inside x={x0}..{x1}, y={y0}..{y1}."),
+                        }
+                    c2 = float(p2.get("confidence", 0.0))
+                    xn2 = float(p2.get("x_norm", -1))
+                    yn2 = float(p2.get("y_norm", -1))
+                    if c2 >= 0.65 and 0 <= xn2 <= 1000 and 0 <= yn2 <= 1000:
+                        rx = round(x0 + (xn2 / 1000.0) * (x1 - x0))
+                        ry = round(y0 + (yn2 / 1000.0) * (y1 - y0))
+                        px = max(0, min(w - 1, rx))
+                        py = max(0, min(h - 1, ry))
+                        confidence = max(confidence, c2)
+                        label = str(p2.get("element_label") or label)
+                        reason = str(p2.get("reason") or reason)
+                        refined = True
+            except Exception:
+                pass
+
+        if confidence < 0.65:
+            return {
+                "ok": False,
+                "found": False,
+                "confidence": confidence,
+                "reason": reason or "Target confidence below threshold after verification.",
+            }
+
         return {
             "ok": True,
             "found": True,
@@ -179,8 +352,9 @@ def register_vision_tools(
             "width": w,
             "height": h,
             "source": src,
-            "element_label": str(parsed.get("element_label") or target_description),
-            "reason": str(parsed.get("reason") or ""),
+            "refined": refined,
+            "element_label": label,
+            "reason": reason,
             "_raw_bytes": raw,
         }
 
@@ -267,22 +441,35 @@ def register_vision_tools(
                 msg = str(err or "Remote screenshot failed.")
                 return ToolResult(ok=False, tool="VISION_ANALYSIS", summary=msg, error=msg)
             ocr_text = await asyncio.to_thread(extract_ocr_text, raw, 1800)
+            canvas_bounds = await asyncio.to_thread(detect_canvas_bounds, raw)
+            bounds_note = (
+                f"\nDetected bright canvas bounds (exact pixels): x_min={canvas_bounds[0]}, y_min={canvas_bounds[1]}, "
+                f"x_max={canvas_bounds[2]}, y_max={canvas_bounds[3]}."
+                if canvas_bounds
+                else ""
+            )
             prompt = (
                 f"Analyze this paired laptop screenshot ({w}x{h}). "
-                f"User request: {question}\n"
-                "Be concise, accurate, and mention visible text, windows, or UI controls."
+                f"User request: {question}{bounds_note}\n"
+                "Be concise, accurate, and mention visible text, windows, or UI controls. "
+                "When locating areas or icons, give pixel coordinates (x, y) within 0.."
+                f"{w}x0..{h}."
             )
             resp = await router.analyze_image(prompt=prompt, image_bytes=raw, mime_type="image/jpeg")
+            summary_text = resp.text + (
+                f"\n[canvas_bounds={canvas_bounds}, screen_size={w}x{h}]" if canvas_bounds else f"\n[screen_size={w}x{h}]"
+            )
             dev_id = node_bridge.default_target
             return ToolResult(
                 ok=True,
                 tool="VISION_ANALYSIS",
-                summary=resp.text,
+                summary=summary_text,
                 data={
                     "ok": True,
                     "device_id": dev_id,
                     "width": w,
                     "height": h,
+                    "canvas_bounds": canvas_bounds,
                     "source": src,
                     "analysis": resp.text,
                     "ocr_preview": ocr_text[:500],
@@ -369,7 +556,12 @@ def register_vision_tools(
             v_fname = ""
             if v_ok and v_raw:
                 _vp, v_fname = await asyncio.to_thread(_save_latest_laptop_shot, v_raw)
-            screen_changed = compute_frame_changed(before_raw, v_raw) if (before_raw and v_ok and v_raw) else False
+            diff_info = (
+                compute_frame_diff_info(before_raw, v_raw, roi_center=(int(chosen_x), int(chosen_y)))
+                if (before_raw and v_ok and v_raw)
+                else {"changed": False, "bbox": None}
+            )
+            screen_changed = bool(diff_info["changed"])
             summary = (
                 f"Performed {btn} click at ({chosen_x}, {chosen_y}) on paired laptop '{res.get('device_id', '')}'"
                 + (f" on '{identified.get('element_label', target)}'" if target.strip() else "")
@@ -388,6 +580,7 @@ def register_vision_tools(
                     "identified": identified,
                     "verified": v_ok,
                     "screen_changed": screen_changed,
+                    "changed_bbox": diff_info.get("bbox"),
                     "artifact_url": f"/api/vision/artifact/screenshots/{v_fname}" if v_fname else "",
                     "remote": res,
                 },
@@ -487,9 +680,17 @@ def register_vision_tools(
             v_fname = ""
             if v_ok and v_raw:
                 _vp, v_fname = await asyncio.to_thread(_save_latest_laptop_shot, v_raw)
-            screen_changed = compute_frame_changed(b_raw, v_raw) if (b_ok and b_raw and v_ok and v_raw) else False
+            diff_info = (
+                compute_frame_diff_info(b_raw, v_raw)
+                if (b_ok and b_raw and v_ok and v_raw)
+                else {"changed": False, "bbox": None}
+            )
+            screen_changed = bool(diff_info["changed"])
+            bbox = diff_info.get("bbox")
+            bbox_note = f" Changed region: {bbox}." if bbox else ""
             summary = (
                 f"Dragged ({ix1}, {iy1}) -> ({ix2}, {iy2}) ({btn}) on paired laptop '{res.get('device_id', '')}'."
+                + bbox_note
                 + (_NO_CHANGE_WARNING if (b_ok and v_ok and not screen_changed) else "")
             )
             return ToolResult(
@@ -507,6 +708,7 @@ def register_vision_tools(
                     "device_id": res.get("device_id", ""),
                     "verified": v_ok,
                     "screen_changed": screen_changed,
+                    "changed_bbox": bbox,
                     "artifact_url": f"/api/vision/artifact/screenshots/{v_fname}" if v_fname else "",
                     "remote": res,
                 },
@@ -607,9 +809,17 @@ def register_vision_tools(
             v_fname = ""
             if v_ok and v_raw:
                 _vp, v_fname = await asyncio.to_thread(_save_latest_laptop_shot, v_raw)
-            screen_changed = compute_frame_changed(b_raw, v_raw) if (b_ok and b_raw and v_ok and v_raw) else False
+            diff_info = (
+                compute_frame_diff_info(b_raw, v_raw)
+                if (b_ok and b_raw and v_ok and v_raw)
+                else {"changed": False, "bbox": None}
+            )
+            screen_changed = bool(diff_info["changed"])
+            bbox = diff_info.get("bbox")
+            bbox_note = f" Changed region: {bbox}." if bbox else ""
             summary = (
                 f"Drew path across {len(clean_pts)} point(s) on paired laptop '{res.get('device_id', '')}'."
+                + bbox_note
                 + (_NO_CHANGE_WARNING if (b_ok and v_ok and not screen_changed) else "")
             )
             return ToolResult(
@@ -624,6 +834,7 @@ def register_vision_tools(
                     "device_id": res.get("device_id", ""),
                     "verified": v_ok,
                     "screen_changed": screen_changed,
+                    "changed_bbox": bbox,
                     "artifact_url": f"/api/vision/artifact/screenshots/{v_fname}" if v_fname else "",
                     "remote": res,
                 },

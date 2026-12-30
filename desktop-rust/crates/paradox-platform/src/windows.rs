@@ -11,7 +11,9 @@ use std::sync::{Mutex, Once};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{BOOL, CloseHandle, GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM};
+use windows_sys::Win32::Foundation::{
+    BOOL, CloseHandle, GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, POINT,
+};
 use windows_sys::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
     ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CAPTUREBLT, DIB_RGB_COLORS,
@@ -39,10 +41,11 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, EnumWindows, GetForegroundWindow, GetSystemMetrics, GetWindowTextLengthW,
-    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, SetForegroundWindow,
-    ShowWindow, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_RESTORE, SW_SHOWNORMAL, WHEEL_DELTA,
+    BringWindowToTop, EnumWindows, GetCursorPos, GetForegroundWindow, GetSystemMetrics,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+    SetCursorPos, SetForegroundWindow, ShowWindow, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN,
+    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_RESTORE, SW_SHOWNORMAL,
+    WHEEL_DELTA,
 };
 
 use crate::command::{run_shell_command, safe_list_dir, safe_read_file, safe_write_file};
@@ -58,6 +61,10 @@ const CF_UNICODETEXT: u32 = 13;
 const START_MENU_MAX_DEPTH: usize = 4;
 const START_MENU_MAX_ENTRIES: usize = 2_000;
 const APP_CACHE_TTL: Duration = Duration::from_secs(60);
+const CLICK_HOVER_SETTLE: Duration = Duration::from_millis(25);
+const CLICK_DOWN_SETTLE: Duration = Duration::from_millis(25);
+const DOUBLE_CLICK_GAP: Duration = Duration::from_millis(40);
+const DRAG_PRE_SETTLE: Duration = Duration::from_millis(25);
 const DRAG_STEP_DELAY: Duration = Duration::from_millis(12);
 const DRAG_DOWN_SETTLE: Duration = Duration::from_millis(30);
 const DRAG_UP_SETTLE: Duration = Duration::from_millis(15);
@@ -302,7 +309,26 @@ fn move_mouse_abs(x: i32, y: i32) -> Result<(), PlatformError> {
         ny,
         0,
         MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
-    )])
+    )])?;
+    let mut pt = POINT { x: 0, y: 0 };
+    if unsafe { GetCursorPos(&mut pt) } != 0
+        && ((pt.x - x).abs() > 2 || (pt.y - y).abs() > 2)
+    {
+        // Fallback to direct physical virtual-screen positioning if SendInput drifted or rounded.
+        let _ = unsafe { SetCursorPos(x, y) };
+        if unsafe { GetCursorPos(&mut pt) } != 0
+            && ((pt.x - x).abs() > 10 || (pt.y - y).abs() > 10)
+        {
+            tracing::warn!(
+                target_x = x,
+                target_y = y,
+                actual_x = pt.x,
+                actual_y = pt.y,
+                "cursor move landed off-target (possible UIPI elevation boundary)"
+            );
+        }
+    }
+    Ok(())
 }
 
 /// RAII guard guaranteeing a pressed mouse button is released even on intermediate error.
@@ -706,22 +732,20 @@ impl PlatformBackend for WindowsPlatform {
         button: MouseButton,
         double: bool,
     ) -> Result<(), PlatformError> {
-        let (nx, ny) = normalize_absolute(x, y);
         let (down, up) = mouse_button_flags(button);
-        let mut events = Vec::with_capacity(if double { 5 } else { 3 });
-        events.push(mouse_input(
-            nx,
-            ny,
-            0,
-            MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
-        ));
-        events.push(mouse_input(0, 0, 0, down));
-        events.push(mouse_input(0, 0, 0, up));
+        // Move and settle first so WinUI3/UWP, Electron, and browser hit-testing registers hover.
+        move_mouse_abs(x, y)?;
+        thread::sleep(CLICK_HOVER_SETTLE);
+        let guard = MouseButtonGuard::press(down, up)?;
+        thread::sleep(CLICK_DOWN_SETTLE);
+        guard.release()?;
         if double {
-            events.push(mouse_input(0, 0, 0, down));
-            events.push(mouse_input(0, 0, 0, up));
+            thread::sleep(DOUBLE_CLICK_GAP);
+            let guard2 = MouseButtonGuard::press(down, up)?;
+            thread::sleep(CLICK_DOWN_SETTLE);
+            guard2.release()?;
         }
-        send_inputs(&events)
+        Ok(())
     }
 
     fn move_mouse(&self, x: i32, y: i32) -> Result<(), PlatformError> {
@@ -912,6 +936,7 @@ impl PlatformBackend for WindowsPlatform {
         let clamped_steps = steps.clamp(1, 200);
         let (down, up) = mouse_button_flags(button);
         move_mouse_abs(x1, y1)?;
+        thread::sleep(DRAG_PRE_SETTLE);
         let guard = MouseButtonGuard::press(down, up)?;
         thread::sleep(DRAG_DOWN_SETTLE);
         for (px, py) in interpolate_segment(x1, y1, x2, y2, clamped_steps) {
@@ -937,6 +962,7 @@ impl PlatformBackend for WindowsPlatform {
         let clamped_steps = steps_per_segment.clamp(1, 200);
         let (down, up) = mouse_button_flags(button);
         move_mouse_abs(points[0][0], points[0][1])?;
+        thread::sleep(DRAG_PRE_SETTLE);
         let guard = MouseButtonGuard::press(down, up)?;
         thread::sleep(DRAG_DOWN_SETTLE);
         for seg in points.windows(2) {

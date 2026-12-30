@@ -337,7 +337,7 @@ impl NodeClient {
         // Step 2: Send encrypted NodeRegister (MSG_JSON).
         let plat_info = platform.info();
         let mut capabilities = plat_info.capabilities;
-        for cap in ["drag", "draw", "windows", "apps", "voice_audio"] {
+        for cap in ["drag", "draw", "windows", "apps", "voice_audio", "local_overlay"] {
             if !capabilities.iter().any(|c| c == cap) {
                 capabilities.push(cap.to_string());
             }
@@ -1014,7 +1014,7 @@ async fn handle_rpc_request<A: ApprovalCallback + 'static>(
     }
 
     let (norm_action, norm_args) = normalize_rpc_action(&action, args);
-    emit_local_overlay_events(&events, &norm_action, &norm_args);
+    let overlay_end = emit_local_overlay_events(&events, &norm_action, &norm_args);
     let exec_res = tokio::task::spawn_blocking(move || {
         dispatch_action(platform.as_ref(), &norm_action, &norm_args)
     })
@@ -1025,6 +1025,15 @@ async fn handle_rpc_request<A: ApprovalCallback + 'static>(
 
     match exec_res {
         Ok(Ok(data)) => {
+            if let Some((end_x, end_y, end_label, end_action)) = overlay_end {
+                let _ = events.send(NodeEvent::OverlayCursor {
+                    x: end_x,
+                    y: end_y,
+                    label: end_label,
+                    action: end_action,
+                    duration_ms: 900,
+                });
+            }
             send_rpc_response(
                 &outbound_tx,
                 &events,
@@ -1117,10 +1126,8 @@ fn emit_local_overlay_events(
     events: &mpsc::UnboundedSender<NodeEvent>,
     action: &str,
     args: &Value,
-) {
-    let Some(obj) = args.as_object() else {
-        return;
-    };
+) -> Option<(i32, i32, String, String)> {
+    let obj = args.as_object()?;
     match action {
         "click_screen" => {
             if let (Some(x), Some(y)) =
@@ -1136,6 +1143,7 @@ fn emit_local_overlay_events(
                     duration_ms: 900,
                 });
             }
+            None
         }
         "move_mouse" => {
             if let (Some(x), Some(y)) =
@@ -1149,6 +1157,7 @@ fn emit_local_overlay_events(
                     duration_ms: 700,
                 });
             }
+            None
         }
         "drag_mouse" => {
             if let (Some(x1), Some(y1), Some(x2), Some(y2)) = (
@@ -1162,50 +1171,51 @@ fn emit_local_overlay_events(
                     label: "DRAG".to_string(),
                 });
                 let _ = events.send(NodeEvent::OverlayCursor {
-                    x: x2,
-                    y: y2,
+                    x: x1,
+                    y: y1,
                     label: "DRAG".to_string(),
                     action: "drag".to_string(),
                     duration_ms: 1_100,
                 });
+                return Some((x2, y2, "DRAG".to_string(), "drag".to_string()));
             }
+            None
         }
         "draw_path" => {
-            let Some(arr) = obj.get("points").and_then(Value::as_array) else {
-                return;
-            };
+            let arr = obj.get("points").and_then(Value::as_array)?;
             let mut pts = Vec::with_capacity(arr.len().min(500));
             for item in arr.iter().take(500) {
-                let Some(pair) = item.as_array() else {
-                    return;
-                };
+                let pair = item.as_array()?;
                 if pair.len() != 2 {
-                    return;
+                    return None;
                 }
                 let (Some(x), Some(y)) = (pair[0].as_i64(), pair[1].as_i64()) else {
-                    return;
+                    return None;
                 };
                 if !(0..=32_767).contains(&x) || !(0..=32_767).contains(&y) {
-                    return;
+                    return None;
                 }
                 pts.push([x as i32, y as i32]);
             }
             if pts.len() >= 2 {
+                let first = pts[0];
                 let last = pts[pts.len() - 1];
                 let _ = events.send(NodeEvent::OverlayTrail {
                     points: pts,
                     label: "DRAW".to_string(),
                 });
                 let _ = events.send(NodeEvent::OverlayCursor {
-                    x: last[0],
-                    y: last[1],
+                    x: first[0],
+                    y: first[1],
                     label: "DRAW".to_string(),
                     action: "draw".to_string(),
                     duration_ms: 1_400,
                 });
+                return Some((last[0], last[1], "DRAW".to_string(), "draw".to_string()));
             }
+            None
         }
-        _ => {}
+        _ => None,
     }
 }
 
@@ -1378,32 +1388,34 @@ mod tests {
             NodeEvent::OverlayCursor { x: 10, y: 20, action, .. } if action == "move"
         ));
 
-        emit_local_overlay_events(
+        let drag_end = emit_local_overlay_events(
             &tx,
             "drag_mouse",
             &json!({"x1": 1, "y1": 2, "x2": 100, "y2": 200}),
         );
+        assert_eq!(drag_end, Some((100, 200, "DRAG".to_string(), "drag".to_string())));
         assert!(matches!(
             rx.try_recv().unwrap(),
             NodeEvent::OverlayTrail { points, label } if points == vec![[1, 2], [100, 200]] && label == "DRAG"
         ));
         assert!(matches!(
             rx.try_recv().unwrap(),
-            NodeEvent::OverlayCursor { x: 100, y: 200, action, .. } if action == "drag"
+            NodeEvent::OverlayCursor { x: 1, y: 2, action, .. } if action == "drag"
         ));
 
-        emit_local_overlay_events(
+        let draw_end = emit_local_overlay_events(
             &tx,
             "draw_path",
             &json!({"points": [[5, 6], [7, 8], [9, 10]]}),
         );
+        assert_eq!(draw_end, Some((9, 10, "DRAW".to_string(), "draw".to_string())));
         assert!(matches!(
             rx.try_recv().unwrap(),
             NodeEvent::OverlayTrail { points, label } if points.len() == 3 && label == "DRAW"
         ));
         assert!(matches!(
             rx.try_recv().unwrap(),
-            NodeEvent::OverlayCursor { x: 9, y: 10, action, .. } if action == "draw"
+            NodeEvent::OverlayCursor { x: 5, y: 6, action, .. } if action == "draw"
         ));
 
         // Out-of-bounds or malformed payloads emit nothing.
@@ -1446,7 +1458,7 @@ mod tests {
             let reg: NodeMessage = serde_json::from_slice(&reg_pt).unwrap();
             match reg {
                 NodeMessage::NodeRegister { capabilities, .. } => {
-                    for cap in ["drag", "draw", "windows", "apps", "voice_audio"] {
+                    for cap in ["drag", "draw", "windows", "apps", "voice_audio", "local_overlay"] {
                         assert!(
                             capabilities.iter().any(|c| c == cap),
                             "missing capability {cap} in {capabilities:?}"

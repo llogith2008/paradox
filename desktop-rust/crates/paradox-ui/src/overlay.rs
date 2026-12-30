@@ -444,6 +444,26 @@ impl CursorOverlayHandle {
     }
 }
 
+/// Enable Per-Monitor DPI Awareness v2 before creating the `eframe` window on Windows.
+pub fn ensure_dpi_aware() {
+    #[cfg(target_os = "windows")]
+    win32::ensure_dpi_aware();
+}
+
+/// Exclude PARADOX's own top-level window(s) from GDI capture (`WDA_EXCLUDEFROMCAPTURE`)
+/// so screenshots and live streams never see the floating bar covering target apps.
+/// Returns `true` when at least one main window accepted capture exclusion.
+pub fn apply_main_window_capture_exclusion() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        return win32::exclude_current_process_windows();
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
 /// Premultiplied-alpha BGRA32 pixel canvas suitable for Win32 `UpdateLayeredWindow`.
 #[cfg(any(target_os = "windows", test))]
 pub(crate) struct PixelCanvas {
@@ -828,13 +848,14 @@ mod win32 {
         BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ,
     };
     use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetSystemMetrics,
-        PeekMessageW, RegisterClassW, SetWindowPos, ShowWindow, TranslateMessage,
-        UpdateLayeredWindow, HWND_TOPMOST, MSG, PM_REMOVE, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-        SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, ULW_ALPHA,
-        WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-        WS_EX_TRANSPARENT, WS_POPUP,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows,
+        GetSystemMetrics, GetWindowThreadProcessId, IsWindowVisible, PeekMessageW, RegisterClassW,
+        SetWindowPos, ShowWindow, TranslateMessage, UpdateLayeredWindow, HWND_TOPMOST, MSG,
+        PM_REMOVE, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+        SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, ULW_ALPHA, WNDCLASSW, WS_EX_LAYERED,
+        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
     };
 
     use super::{
@@ -843,6 +864,54 @@ mod win32 {
     };
 
     type SetWindowDisplayAffinityFn = unsafe extern "system" fn(HWND, u32) -> BOOL;
+    type SetDpiCtxFn = unsafe extern "system" fn(isize) -> i32;
+
+    pub(super) fn ensure_dpi_aware() {
+        static DPI_ONCE: std::sync::Once = std::sync::Once::new();
+        DPI_ONCE.call_once(|| unsafe {
+            let user32 = utf16_nul("user32.dll");
+            let module = GetModuleHandleW(user32.as_ptr());
+            if module.is_null() {
+                return;
+            }
+            if let Some(proc_addr) =
+                GetProcAddress(module, b"SetProcessDpiAwarenessContext\0".as_ptr())
+            {
+                let set_dpi: SetDpiCtxFn = std::mem::transmute(proc_addr);
+                // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
+                let _ = set_dpi(-4);
+            }
+        });
+    }
+
+    struct ExcludeCtx {
+        pid: u32,
+        excluded_count: usize,
+    }
+
+    unsafe extern "system" fn exclude_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        if lparam == 0 {
+            return 0;
+        }
+        let ctx = &mut *(lparam as *mut ExcludeCtx);
+        let mut win_pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut win_pid);
+        if win_pid == ctx.pid && IsWindowVisible(hwnd) != 0 && apply_exclude_from_capture(hwnd) {
+            ctx.excluded_count += 1;
+        }
+        1
+    }
+
+    pub(super) fn exclude_current_process_windows() -> bool {
+        let mut ctx = ExcludeCtx {
+            pid: unsafe { GetCurrentProcessId() },
+            excluded_count: 0,
+        };
+        unsafe {
+            let _ = EnumWindows(Some(exclude_window_proc), (&mut ctx as *mut ExcludeCtx) as LPARAM);
+        }
+        ctx.excluded_count > 0
+    }
 
     unsafe extern "system" fn overlay_wndproc(
         hwnd: HWND,
@@ -859,16 +928,16 @@ mod win32 {
 
     /// Dynamically look up `SetWindowDisplayAffinity` so older Windows builds without
     /// `WDA_EXCLUDEFROMCAPTURE` (Win10 < 2004) degrade gracefully instead of failing to load.
-    fn apply_exclude_from_capture(hwnd: HWND) {
+    fn apply_exclude_from_capture(hwnd: HWND) -> bool {
         unsafe {
             let user32 = utf16_nul("user32.dll");
             let module = GetModuleHandleW(user32.as_ptr());
             if module.is_null() {
-                return;
+                return false;
             }
             let Some(proc_addr) = GetProcAddress(module, b"SetWindowDisplayAffinity\0".as_ptr())
             else {
-                return;
+                return false;
             };
             let set_affinity: SetWindowDisplayAffinityFn = std::mem::transmute(proc_addr);
             let ok = set_affinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
@@ -876,6 +945,9 @@ mod win32 {
                 tracing::debug!(
                     "SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) returned 0; continuing"
                 );
+                false
+            } else {
+                true
             }
         }
     }
@@ -1058,7 +1130,8 @@ mod win32 {
         }
 
         // CRITICAL: exclude overlay from Win32 GDI screenshots / screen sharing.
-        apply_exclude_from_capture(hwnd);
+        ensure_dpi_aware();
+        let _ = apply_exclude_from_capture(hwnd);
 
         let mut shown = false;
         let mut surface: Option<DibSurface> = None;

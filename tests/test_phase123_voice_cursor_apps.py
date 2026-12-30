@@ -336,7 +336,7 @@ def test_drag_draw_click_screen_changed_overlay_and_visibility(tmp_path: Path) -
     assert compute_frame_changed(b"", drawn) is False
 
     async def _run() -> None:
-        app = create_app(db_path=tmp_path / "v.db", settings_path=tmp_path / "vs.json", enable_telemetry_loop=False)
+        app = create_app(db_path=tmp_path / "v.db", settings_path=tmp_path / "vs.json", screenshots_dir=tmp_path / "shots", enable_telemetry_loop=False)
         reg = app.state.paradox["registry"]
         nb = app.state.paradox["node_bridge"]
         s_cipher, c_cipher = _make_cipher_pair("win-3", "sid-3")

@@ -529,7 +529,10 @@ def register_app_tools(
             data={"windows": wins, "atspi_ok": res.get("atspi_ok")},
         )
 
-    async def switch_window(title_query: str) -> ToolResult:
+    async def switch_window(title_query: str = "", query: str = "", window: str = "") -> ToolResult:
+        title_query = (title_query or query or window or "").strip()
+        if not title_query:
+            return ToolResult(ok=False, tool="SWITCH_WINDOW", summary="Missing window title query.", error="title_query is required.")
         if _use_laptop():
             blocked = _require_laptop("SWITCH_WINDOW")
             if blocked is not None:
