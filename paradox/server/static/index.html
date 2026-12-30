@@ -4,7 +4,8 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Paradox — Desktop Assistant</title>
-  <link rel="stylesheet" href="/static/styles.css?v=40" />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='12' fill='%233b82f6'/%3E%3Ccircle cx='16' cy='16' r='5' fill='%23ffffff'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="/static/styles.css?v=42" />
 </head>
 <body data-state="idle">
   <header class="topbar">
@@ -49,11 +50,12 @@
     <!-- Left Sidebar -->
     <aside class="sidebar" aria-label="System status and controls">
       <section class="side-section">
-        <button type="button" class="section-head collapsible-head" data-collapse="telemetryGroup">
+        <button type="button" class="section-head collapsible-head" data-collapse="telemetryGroup" aria-expanded="true">
           <span>System</span>
-          <span class="tag" id="osBadge">Linux</span>
+          <span class="head-meta"><span class="tag" id="osBadge">Linux</span><span class="chevron" aria-hidden="true"></span></span>
         </button>
-        <div id="telemetryGroup">
+        <div id="telemetryGroup" class="collapsible-body">
+          <div class="collapsible-inner">
           <div class="status-grid" role="status" aria-live="polite">
             <div class="status-item" id="indListening"><span class="led"></span>Listening</div>
             <div class="status-item" id="indThinking"><span class="led"></span>Thinking</div>
@@ -79,6 +81,7 @@
               <div class="metric-row"><span>Battery</span><span class="tabular" id="valBatt">--%</span></div>
               <div class="bar"><div class="fill" id="barBatt"></div></div>
             </div>
+          </div>
           </div>
         </div>
       </section>
@@ -131,10 +134,12 @@
       </section>
 
       <section class="side-section">
-        <button type="button" class="section-head collapsible-head" data-collapse="voiceGroup">
+        <button type="button" class="section-head collapsible-head" data-collapse="voiceGroup" aria-expanded="true">
           <span>Voice</span>
+          <span class="chevron" aria-hidden="true"></span>
         </button>
-        <div class="toggle-list" id="voiceGroup">
+        <div id="voiceGroup" class="collapsible-body">
+          <div class="collapsible-inner toggle-list">
           <label class="toggle-row"><span>Continuous listening</span><input type="checkbox" id="toggleContinuous" checked /></label>
           <label class="toggle-row"><span>Wake word ("Paradox")</span><input type="checkbox" id="toggleWakeWord" /></label>
           <label class="toggle-row"><span>Spoken replies</span><input type="checkbox" id="toggleVoiceReply" checked /></label>
@@ -146,6 +151,7 @@
               <option value="en-US">English (US)</option>
               <option value="ta-IN">Tamil</option>
             </select>
+          </div>
           </div>
         </div>
       </section>
@@ -187,9 +193,10 @@
       </div>
 
       <div class="session-tabs" id="sessionTabs" role="tablist">
-        <button type="button" class="session-tab active" data-session="general" role="tab">General</button>
-        <button type="button" class="session-tab" data-session="coding" role="tab">Coding</button>
-        <button type="button" class="session-tab" data-session="college" role="tab">College</button>
+        <span class="tab-indicator" id="sessionTabIndicator" aria-hidden="true"></span>
+        <button type="button" class="session-tab active" data-session="general" role="tab" aria-selected="true">General</button>
+        <button type="button" class="session-tab" data-session="coding" role="tab" aria-selected="false">Coding</button>
+        <button type="button" class="session-tab" data-session="college" role="tab" aria-selected="false">College</button>
       </div>
 
       <div class="task-panel hidden" id="taskPanel">
@@ -552,6 +559,7 @@
 
   <div class="toast-stack" id="toastStack" aria-live="polite"></div>
 
-  <script src="/static/app.js?v=40"></script>
+  <script src="/static/fluid.js?v=42"></script>
+  <script src="/static/app.js?v=42"></script>
 </body>
 </html>

@@ -3,21 +3,22 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>PARADOX Closed-Loop Aim Trainer</title>
+  <title>Paradox — Aim Trainer</title>
   <style>
     :root {
-      --bg: #0d1117;
-      --surface: #141922;
-      --border: rgba(255, 255, 255, 0.1);
-      --text: #edf2f7;
-      --muted: #8b98a9;
+      --bg: #0c0f14;
+      --surface: rgba(20, 24, 32, 0.80);
+      --border: rgba(255, 255, 255, 0.10);
+      --hairline: rgba(255, 255, 255, 0.14);
+      --text: #f3f5f8;
+      --muted: #93a0b2;
       --accent: #3b82f6;
-      --target: #22c55e;
+      --target: #30d158;
     }
     * { box-sizing: border-box; }
     body {
       margin: 0;
-      font-family: Inter, system-ui, sans-serif;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", system-ui, sans-serif;
       background: var(--bg);
       color: var(--text);
       min-height: 100vh;
@@ -25,6 +26,7 @@
       flex-direction: column;
       align-items: center;
       padding: 20px;
+      -webkit-font-smoothing: antialiased;
     }
     header {
       width: 100%;
@@ -32,10 +34,17 @@
       display: flex;
       justify-content: space-between;
       align-items: center;
-      margin-bottom: 16px;
+      margin-bottom: 14px;
+      padding: 10px 14px;
+      border-radius: 12px;
+      background: var(--surface);
+      backdrop-filter: blur(20px) saturate(180%);
+      -webkit-backdrop-filter: blur(20px) saturate(180%);
+      border: 1px solid var(--border);
+      box-shadow: 0 1px 0 var(--hairline) inset;
     }
-    h1 { font-size: 18px; margin: 0; font-weight: 600; }
-    .meta { color: var(--muted); font-size: 13px; font-family: "JetBrains Mono", monospace; }
+    h1 { font-size: 1rem; margin: 0; font-weight: 600; letter-spacing: -0.02em; }
+    .meta { color: var(--muted); font-size: 0.78rem; font-variant-numeric: tabular-nums; }
     #arena {
       position: relative;
       width: 100%;
@@ -43,10 +52,12 @@
       height: 520px;
       background: var(--surface);
       border: 1px solid var(--border);
-      border-radius: 12px;
+      border-radius: 16px;
       overflow: hidden;
       cursor: crosshair;
       user-select: none;
+      touch-action: manipulation;
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.36);
     }
     #target {
       position: absolute;
@@ -54,11 +65,14 @@
       height: 54px;
       border-radius: 50%;
       background: radial-gradient(circle at center, #fff 0 18%, var(--target) 19% 65%, #166534 66% 100%);
-      border: 2px solid #bbf7d0;
-      transform: translate(-50%, -50%);
+      border: 2px solid rgba(255, 255, 255, 0.75);
+      box-shadow: 0 6px 20px rgba(48, 209, 88, 0.35);
+      transform: translate(-50%, -50%) scale(1);
       cursor: pointer;
       display: none;
+      transition: transform 90ms cubic-bezier(0.22, 1, 0.36, 1);
     }
+    #target:active { transform: translate(-50%, -50%) scale(0.90); }
     .controls {
       width: 100%;
       max-width: 960px;
@@ -70,24 +84,36 @@
     button {
       background: var(--accent);
       color: #fff;
-      border: 0;
-      border-radius: 8px;
-      padding: 10px 18px;
-      font-size: 14px;
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      border-radius: 9px;
+      padding: 9px 18px;
+      font-size: 0.85rem;
       font-weight: 600;
+      letter-spacing: -0.01em;
       cursor: pointer;
+      transition: transform 100ms cubic-bezier(0.2, 0.8, 0.2, 1), filter 120ms ease;
+      box-shadow: 0 1px 0 rgba(255, 255, 255, 0.22) inset;
     }
+    button:hover { filter: brightness(1.07); }
+    button:active { transform: scale(0.96); }
     #stats {
       margin-left: auto;
-      font-family: "JetBrains Mono", monospace;
-      font-size: 13px;
+      font-family: "SF Mono", "JetBrains Mono", ui-monospace, monospace;
+      font-variant-numeric: tabular-nums;
+      font-size: 0.8rem;
       color: var(--muted);
+    }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { transition: none !important; }
+    }
+    @media (prefers-reduced-transparency: reduce) {
+      header { background: #141820; backdrop-filter: none; -webkit-backdrop-filter: none; }
     }
   </style>
 </head>
 <body>
   <header>
-    <h1>PARADOX Closed-Loop Aim Trainer</h1>
+    <h1>Paradox Closed-Loop Aim Trainer</h1>
     <div class="meta">10 targets · ms/target reaction benchmark</div>
   </header>
   <div id="arena">
@@ -118,6 +144,10 @@
       target.style.left = `${x}px`;
       target.style.top = `${y}px`;
       target.style.display = "block";
+      target.animate?.(
+        [{ transform: "translate(-50%, -50%) scale(0.7)", opacity: 0 }, { transform: "translate(-50%, -50%) scale(1)", opacity: 1 }],
+        { duration: 180, easing: "cubic-bezier(0.22, 1, 0.36, 1)" }
+      );
       spawnTs = performance.now();
     }
 
@@ -148,7 +178,7 @@
       }
     }
 
-    startBtn.addEventListener("click", () => {
+    startBtn.addEventListener("pointerdown", () => {
       running = true;
       remaining = TOTAL;
       misses = 0;
@@ -157,7 +187,7 @@
       spawn();
     });
 
-    target.addEventListener("click", (e) => {
+    target.addEventListener("pointerdown", (e) => {
       e.stopPropagation();
       if (!running) return;
       times.push(performance.now() - spawnTs);
@@ -170,7 +200,7 @@
       }
     });
 
-    arena.addEventListener("click", () => {
+    arena.addEventListener("pointerdown", () => {
       if (running) misses += 1;
     });
   </script>
