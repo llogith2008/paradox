@@ -1905,7 +1905,7 @@ mod tests {
         assert!(!st.orb_mode);
         assert!(st.cursor_overlay_enabled);
         assert!(st.auto_speak);
-        assert!(st.always_on_mic);
+        assert!(!st.always_on_mic);
         assert_eq!(st.voice_state, VoiceUiState::Idle);
         assert_eq!(st.voice_lang, "en-IN");
         assert!(st.overlay_hidden_since.is_none());
