@@ -433,14 +433,54 @@ def test_flashcua_ril_streaming_and_device_reuse(tmp_path: Any, monkeypatch: pyt
     bad = asyncio.run(SkydiveCursorAgent(router=_LyingRouter(), node_bridge=nb_flat).run_goal("draw a house", max_steps=3))
     assert bad["ok"] is False and "No visible pixel change" in bad["error"]
 
-    # 9. "next open whatsapp ..." routes to SKYDIVE_CURSOR_TASK & coordinate grid annotates cleanly
+    # 9. "next open whatsapp ..." and "do again , open ms paint ..." route to SKYDIVE_CURSOR_TASK & coordinate grid annotates cleanly
     fp4 = _match_fast_path_plan('next open whatsapp and send hai to "LOGITH V"')
     assert fp4 is not None and fp4["steps"][0]["tool"] == "SKYDIVE_CURSOR_TASK"
+    fp5 = _match_fast_path_plan("do again , open ms paint and draw a house and paint it")
+    assert fp5 is not None and fp5["steps"][0]["tool"] == "SKYDIVE_CURSOR_TASK"
     from paradox.tools.vision_tools import annotate_coordinate_grid
 
     grid_bytes = annotate_coordinate_grid(a_buf.getvalue(), max_width=960)
     assert grid_bytes and grid_bytes != a_buf.getvalue()
     with Image.open(io.BytesIO(grid_bytes)) as gim:
         assert gim.size == (960, 960)
+
+    # 10. CLICK_SCREEN(target="Red swatch", x=0, y=0) resolves target visually instead of blindly clicking (0, 0)
+    from paradox.ai.base import ModelResponse
+
+    reg_click = ToolRegistry()
+    nb_click = _StubNodeBridge()
+    seen_prompts: list[str] = []
+
+    async def _shot_1080(**kwargs: Any):
+        return (True, a_buf.getvalue(), 1920, 1080, "live_stream:test", None)
+
+    nb_click.screenshot_bytes = _shot_1080  # type: ignore[attr-defined]
+
+    class _TargetRouter:
+        async def analyze_image(self, *, prompt: str, image_bytes: bytes, mime_type: str = "image/jpeg") -> ModelResponse:
+            seen_prompts.append(prompt)
+            return ModelResponse(
+                text='{"found": true, "confidence": 0.95, "x_norm": 500, "y_norm": 100, "element_label": "Red swatch", "reason": "ok"}',
+                provider="modal_qwen",
+                model="qwen4-35b-a3b",
+                latency_ms=40,
+            )
+
+    register_vision_tools(
+        reg_click,
+        router=_TargetRouter(),  # type: ignore[arg-type]
+        screen_mgr=SimpleNamespace(),  # type: ignore[arg-type]
+        input_ctrl=SimpleNamespace(),  # type: ignore[arg-type]
+        camera_mgr=SimpleNamespace(),  # type: ignore[arg-type]
+        node_bridge=nb_click,
+    )
+    click_res = asyncio.run(
+        reg_click.execute("CLICK_SCREEN", {"target": "Red swatch", "x": 0, "y": 0, "fast": True, "verify": False})
+    )
+    assert click_res.ok is True
+    assert len(seen_prompts) == 1 and "ruler ticks" in seen_prompts[0]
+    click_calls = [args for act, args in nb_click.calls if act == "click"]
+    assert click_calls and (click_calls[0]["x"], click_calls[0]["y"]) == (960, 108)
 
 

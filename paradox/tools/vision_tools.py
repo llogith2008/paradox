@@ -394,11 +394,13 @@ def register_vision_tools(
             "Return ONLY a JSON object with this exact schema:\n"
             '{"found": true/false, "confidence": 0.0-1.0, "x_norm": 0-1000, "y_norm": 0-1000, '
             '"element_label": "short label", "reason": "brief explanation"}\n'
-            "Use normalized coordinates where (0,0) is top-left and (1000,1000) is bottom-right. "
+            "Use normalized coordinates where (0,0) is top-left and (1000,1000) is bottom-right "
+            "(read the cyan 0..1000 ruler ticks on the top and left edges for exact positions!). "
             "Be careful to distinguish adjacent toolbar icons (e.g. Pencil vs Fill bucket vs Eraser). "
             "If you are not sure the element is clearly visible, set found=false and confidence=0.0."
         )
-        resp = await router.analyze_image(prompt=prompt, image_bytes=raw, mime_type="image/jpeg")
+        grid_raw = annotate_coordinate_grid(raw, max_width=960)
+        resp = await router.analyze_image(prompt=prompt, image_bytes=grid_raw, mime_type="image/jpeg")
         match = _json_block_re.search(resp.text or "")
         if not match:
             return {"ok": False, "found": False, "error": "Vision model did not return structured coordinates.", "raw": resp.text}
@@ -648,7 +650,14 @@ def register_vision_tools(
         chosen_y = y
         identified: dict[str, Any] = {}
         before_raw = b""
-        if target.strip() and (chosen_x is None or chosen_y is None):
+        # Treat (0, 0) / non-positive placeholder coords as unset whenever a UI target label is provided
+        # so the planner never blindly clicks the top-left (0, 0) window system menu!
+        coords_missing = (
+            chosen_x is None
+            or chosen_y is None
+            or (target.strip() and int(chosen_x) <= 0 and int(chosen_y) <= 0)
+        )
+        if target.strip() and coords_missing:
             identified = (
                 await _remote_identify_ui_target(target.strip())
                 if _use_laptop()
@@ -956,6 +965,22 @@ def register_vision_tools(
                 return blocked
             async with _hide_companion_during("draw_action"):
                 b_ok, b_raw, _bw, _bh, _bsrc, _berr = await node_bridge.screenshot_bytes()
+                # Auto-detect normalized 0..1000 coordinates emitted by VLMs on >1200px displays so
+                # shapes don't shrink/clip into the top-left corner of the white canvas!
+                if b_ok and b_raw and _bw > 1200 and _bh > 700 and all(
+                    0 <= px <= 1000 and 0 <= py <= 1000 for px, py in clean_pts
+                ):
+                    cb = detect_canvas_bounds(b_raw)
+                    if cb and len(cb) == 4:
+                        cx0, cy0, cx1, cy1 = cb
+                        raw_in = sum(1 for px, py in clean_pts if cx0 <= px <= cx1 and cy0 <= py <= cy1)
+                        scaled_pts = [
+                            [max(0, min(_bw - 1, round((px / 1000.0) * _bw))), max(0, min(_bh - 1, round((py / 1000.0) * _bh)))]
+                            for px, py in clean_pts
+                        ]
+                        scaled_in = sum(1 for px, py in scaled_pts if cx0 <= px <= cx1 and cy0 <= py <= cy1)
+                        if scaled_in > raw_in:
+                            clean_pts = scaled_pts
                 await _emit_cursor(
                     clean_pts[0][0],
                     clean_pts[0][1],
@@ -1102,7 +1127,7 @@ def register_vision_tools(
 
         chosen_x, chosen_y = x, y
         identified: dict[str, Any] = {}
-        if chosen_x is None or chosen_y is None:
+        if chosen_x is None or chosen_y is None or (int(chosen_x) <= 0 and int(chosen_y) <= 0):
             identified = (
                 await _remote_identify_ui_target(target.strip() or "answer input field")
                 if laptop_active

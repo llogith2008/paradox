@@ -516,9 +516,11 @@ class SkydiveCursorAgent:
                     ]
 
             # Hybrid Global Anchor + Padded Delta ROI:
-            # Refresh full global frame on step 1, every 4th step, or after any stall/rejection.
+            # Refresh full global frame on step 1, every 4th step, drawing/toolbar tasks (which need
+            # both the top ribbon and canvas simultaneously), or after any stall/rejection.
             use_roi = (
-                pending_roi_bytes is not None
+                not wants_canvas
+                and pending_roi_bytes is not None
                 and pending_roi_norm is not None
                 and step_idx > 1
                 and (step_idx % 4 != 0)
