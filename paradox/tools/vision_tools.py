@@ -1195,11 +1195,19 @@ def register_vision_tools(
 
         answer_text = text.strip()
         if not answer_text:
-            solved = await router.analyze_image(
-                prompt=f"{question}\nReply with ONLY the exact clean code or answer text (no extra explanation).",
-                image_bytes=img_bytes,
-                mime_type=img_mime,
-            )
+            try:
+                solved = await router.analyze_image(
+                    prompt=f"{question}\nReply with ONLY the exact clean code or answer text (no extra explanation).",
+                    image_bytes=img_bytes,
+                    mime_type=img_mime,
+                    tier="expert",
+                )
+            except TypeError:
+                solved = await router.analyze_image(
+                    prompt=f"{question}\nReply with ONLY the exact clean code or answer text (no extra explanation).",
+                    image_bytes=img_bytes,
+                    mime_type=img_mime,
+                )
             answer_text = re.sub(r"^```[a-zA-Z0-9_-]*\n|\n```$", "", solved.text.strip()).strip()
             if not answer_text:
                 return ToolResult(ok=False, tool="SCREEN_TYPE_ANSWER", summary="Could not generate a clear answer from the screen.", error="Empty answer.")

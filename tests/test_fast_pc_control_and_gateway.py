@@ -258,10 +258,10 @@ def test_modal_qwen_provider_and_skydive_cursor_loop(monkeypatch: pytest.MonkeyP
     assert hdrs["Modal-Key"] == "wk-id"
     assert hdrs["Modal-Secret"] == "ws-sec"
 
-    # 2. Cursor-first mode routes "open chrome" to SKYDIVE_CURSOR_TASK
+    # 2. Pure "open chrome" uses Role 1 native OPEN_APP (zero taskbar misclicks); compound GUI uses SKYDIVE_CURSOR_TASK
     monkeypatch.setenv("PARADOX_CURSOR_FIRST", "1")
     fp = _match_fast_path_plan("open chrome")
-    assert fp is not None and fp["steps"][0]["tool"] == "SKYDIVE_CURSOR_TASK"
+    assert fp is not None and fp["steps"][0]["tool"] == "OPEN_APP"
 
     # 3. SkydiveCursorAgent runs closed-loop click/batch -> done
     import io

@@ -836,6 +836,10 @@ def create_app(
             "primary_model": settings.primary_model,
             "fallback_provider": settings.fallback_provider,
             "fallback_model": settings.fallback_model,
+            "vision_fast_provider": settings.vision_provider,
+            "vision_fast_model": settings.vision_model,
+            "vision_expert_provider": settings.vision_expert_provider,
+            "vision_expert_model": settings.vision_expert_model,
             "online": tel["online"],
         }
 

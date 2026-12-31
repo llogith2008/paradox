@@ -38,6 +38,11 @@ class ModelRouter:
                 proxy_token_secret=keys.get("modal_proxy_token_secret", ""),
                 default_model=keys.get("llm_model", "") or "qwen4-35b-a3b",
             ),
+            "expert_vision": ModalQwenProvider(
+                base_url=keys.get("vision_expert_base_url", ""),
+                api_key=keys.get("vision_expert_api_key", ""),
+                default_model=os.environ.get("PARADOX_VISION_EXPERT_MODEL", "").strip() or "qwen4-35b-a3b",
+            ),
             "gemini": GeminiProvider(keys["gemini"]),
             "nvidia": NvidiaProvider(keys["nvidia"]),
             "groq": GroqProvider(keys.get("groq", "")),
@@ -286,14 +291,24 @@ class ModelRouter:
                     return
         raise ProviderError("router", "All AI stream providers failed: " + " | ".join(errors))
 
-    def _vision_attempts(self) -> list[tuple[str, str, bool]]:
-        return [
-            (self.settings.vision_provider, self.settings.vision_model, False),
-            ("modal_qwen", os.environ.get("LLM_MODEL", "").strip() or "qwen4-35b-a3b", True),
-            (self.settings.vision_fallback_provider, self.settings.vision_fallback_model, True),
-            ("gemini", "gemini-3.1-flash-lite", True),
-            ("nvidia", "nvidia/nemotron-3.5-super-vl-120b-a12b", True),
-        ]
+    def _vision_attempts(self, tier: str = "fast") -> list[tuple[str, str, bool]]:
+        norm_tier = (tier or "fast").strip().lower()
+        if norm_tier == "expert":
+            raw: list[tuple[str, str, bool]] = [
+                (self.settings.vision_expert_provider, self.settings.vision_expert_model, False),
+                ("gemini", "gemini-3-flash-preview", True),
+                ("nvidia", "nvidia/nemotron-3.5-super-vl-120b-a12b", True),
+                (self.settings.vision_fallback_provider, self.settings.vision_fallback_model, True),
+                (self.settings.vision_provider, self.settings.vision_model, True),
+            ]
+        else:
+            raw = [
+                (self.settings.vision_provider, self.settings.vision_model, False),
+                (self.settings.vision_fallback_provider, self.settings.vision_fallback_model, True),
+                ("gemini", "gemini-3.1-flash-lite", True),
+                ("nvidia", "nvidia/nemotron-3.5-super-vl-120b-a12b", True),
+            ]
+        return self.health.rank_attempts(raw)
 
     async def stream_analyze_image(
         self,
@@ -302,12 +317,15 @@ class ModelRouter:
         image_bytes: bytes,
         mime_type: str = "image/jpeg",
         max_tokens: int = 160,
+        tier: str = "fast",
     ) -> AsyncIterator[str]:
-        """Stream vision tokens from the first healthy provider (non-streaming providers yield one chunk)."""
-        timeout = float(max(self.settings.request_timeout_sec, 25))
+        """Stream vision tokens from the requested tier ('fast' or 'expert') with automatic fallback."""
+        norm_tier = (tier or "fast").strip().lower()
+        base_timeout = float(max(self.settings.request_timeout_sec, 25))
+        timeout = min(base_timeout, 20.0) if norm_tier == "expert" else base_timeout
         errors: list[str] = []
         seen: set[tuple[str, str]] = set()
-        for prov_name, model_id, _is_fallback in self._vision_attempts():
+        for prov_name, model_id, _is_fallback in self._vision_attempts(tier=norm_tier):
             if (prov_name, model_id) in seen:
                 continue
             seen.add((prov_name, model_id))
@@ -316,8 +334,10 @@ class ModelRouter:
                 errors.append(f"{prov_name}/{model_id}: not configured")
                 continue
             self.last_vision_provider = f"{prov_name}/{model_id}"
+            self.last_vision_tier = norm_tier
             stream_fn = getattr(provider, "stream_analyze_image", None)
             emitted = False
+            t0 = time.perf_counter()
             try:
                 if stream_fn is not None:
                     async for piece in stream_fn(
@@ -340,9 +360,13 @@ class ModelRouter:
                     )
                     emitted = True
                     yield resp.text
+                self.health.record_success(prov_name, model_id, int((time.perf_counter() - t0) * 1000))
                 return
             except ProviderError as exc:
-                logger.warning("Vision stream attempt failed (%s/%s): %s", prov_name, model_id, exc)
+                self.health.record_failure(
+                    prov_name, model_id, status_code=exc.status_code, retry_after=exc.retry_after
+                )
+                logger.warning("Vision stream attempt failed (%s/%s, tier=%s): %s", prov_name, model_id, norm_tier, exc)
                 errors.append(str(exc))
                 if emitted:
                     return
@@ -354,10 +378,13 @@ class ModelRouter:
         prompt: str,
         image_bytes: bytes,
         mime_type: str = "image/png",
+        tier: str = "fast",
     ) -> ModelResponse:
-        """Analyze an image using primary vision model with automatic fallback."""
-        timeout = float(max(self.settings.request_timeout_sec, 30))
-        attempts = self._vision_attempts()
+        """Analyze an image using the requested tier ('fast' or 'expert') with automatic fallback."""
+        norm_tier = (tier or "fast").strip().lower()
+        base_timeout = float(max(self.settings.request_timeout_sec, 30))
+        timeout = min(base_timeout, 20.0) if norm_tier == "expert" else base_timeout
+        attempts = self._vision_attempts(tier=norm_tier)
         errors: list[str] = []
         seen: set[tuple[str, str]] = set()
         for prov_name, model_id, is_fallback in attempts:
@@ -368,6 +395,7 @@ class ModelRouter:
             if provider is None or not provider.is_configured():
                 errors.append(f"{prov_name}/{model_id}: not configured")
                 continue
+            t0 = time.perf_counter()
             try:
                 resp = await provider.analyze_image(
                     model=model_id,
@@ -376,9 +404,16 @@ class ModelRouter:
                     mime_type=mime_type,
                     timeout_sec=timeout,
                 )
+                call_ms = resp.latency_ms or int((time.perf_counter() - t0) * 1000)
+                self.health.record_success(prov_name, model_id, call_ms)
+                self.last_vision_provider = f"{prov_name}/{model_id}"
+                self.last_vision_tier = norm_tier
                 resp.used_fallback = is_fallback
                 return resp
             except ProviderError as exc:
-                logger.warning("Vision attempt failed (%s/%s): %s", prov_name, model_id, exc)
+                self.health.record_failure(
+                    prov_name, model_id, status_code=exc.status_code, retry_after=exc.retry_after
+                )
+                logger.warning("Vision attempt failed (%s/%s, tier=%s): %s", prov_name, model_id, norm_tier, exc)
                 errors.append(str(exc))
         raise ProviderError("router", "All vision providers failed: " + " | ".join(errors))

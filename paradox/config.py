@@ -239,6 +239,25 @@ class ParadoxSettings:
         if os.environ.get("MODAL_BASE_URL", "").strip()
         else "gemini-3.1-flash-lite",
     )
+    vision_expert_provider: str = os.environ.get(
+        "PARADOX_VISION_EXPERT_PROVIDER",
+        "expert_vision"
+        if os.environ.get("VISION_EXPERT_BASE_URL", "").strip()
+        else (
+            "nvidia"
+            if os.environ.get("NVIDIA_API_KEY", "").strip()
+            else ("gemini" if os.environ.get("GEMINI_API_KEY", "").strip() else "modal_qwen")
+        ),
+    )
+    vision_expert_model: str = os.environ.get(
+        "PARADOX_VISION_EXPERT_MODEL",
+        "nvidia/nemotron-3.5-super-vl-120b-a12b"
+        if (
+            not os.environ.get("VISION_EXPERT_BASE_URL", "").strip()
+            and os.environ.get("NVIDIA_API_KEY", "").strip()
+        )
+        else "gemini-3-flash-preview",
+    )
     vision_fallback_provider: str = "gemini"
     vision_fallback_model: str = "gemini-3.1-flash-lite"
     temperature: float = 0.65
@@ -282,6 +301,8 @@ def get_api_keys() -> dict[str, str]:
         "modal_proxy_token_id": os.environ.get("MODAL_PROXY_TOKEN_ID", "").strip(),
         "modal_proxy_token_secret": os.environ.get("MODAL_PROXY_TOKEN_SECRET", "").strip(),
         "llm_model": os.environ.get("LLM_MODEL", "").strip(),
+        "vision_expert_base_url": os.environ.get("VISION_EXPERT_BASE_URL", "").strip(),
+        "vision_expert_api_key": os.environ.get("VISION_EXPERT_API_KEY", "").strip(),
     }
 
 
@@ -310,6 +331,12 @@ ALLOWED_ENV_KEYS: frozenset[str] = frozenset(
         "PARADOX_DEFAULT_MODEL",
         "PARADOX_FALLBACK_PROVIDER",
         "PARADOX_FALLBACK_MODEL",
+        "PARADOX_VISION_PROVIDER",
+        "PARADOX_VISION_MODEL",
+        "PARADOX_VISION_EXPERT_PROVIDER",
+        "PARADOX_VISION_EXPERT_MODEL",
+        "VISION_EXPERT_BASE_URL",
+        "VISION_EXPERT_API_KEY",
         "PARADOX_WHISPER_MODEL",
         "CALENDAR_ICS_URL",
         "PARADOX_API_TOKEN",
@@ -325,6 +352,7 @@ SECRET_ENV_KEYS: frozenset[str] = frozenset(
         "APEX_MIND_API_KEY",
         "FLASHCUA_API_KEY",
         "GROUNDING_API_KEY",
+        "VISION_EXPERT_API_KEY",
         "PARADOX_API_TOKEN",
     }
 )

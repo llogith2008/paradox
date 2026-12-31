@@ -245,12 +245,54 @@ def _match_fast_path_plan(text: str) -> dict[str, Any] | None:
                 "goal": f"Run terminal command: {cmd_txt[:80]}",
                 "steps": [{"tool": "RUN_TERMINAL", "args": {"command": cmd_txt}, "reason": "Fast-path terminal command"}],
             }
-    cursor_first = os.environ.get("PARADOX_CURSOR_FIRST", "").strip() == "1"
-    if cursor_first and (_FAST_CURSOR_OPEN_RE.match(q) or _FAST_CURSOR_GUI_RE.match(q)):
+
+    # Role 1: Deterministic API / Terminal-first Host Router (<1ms, zero vision tokens).
+    # Intercepts unambiguous window switches, direct URLs, safe read-only terminal queries,
+    # and pure app opens BEFORE delegating compound GUI interactions to SKYDIVE_CURSOR_TASK.
+    m_sw = re.match(
+        r"^(?:switch\s+(?:window\s+)?to|focus(?:\s+on)?|bring\s+.+?\s+to\s+(?:the\s+)?front)(.*)$",
+        q,
+        re.IGNORECASE,
+    )
+    if m_sw:
+        m_bring = re.match(r"^bring\s+(.+?)\s+to\s+(?:the\s+)?front[.!?]*$", q, re.IGNORECASE)
+        target_win = (m_bring.group(1) if m_bring else m_sw.group(1)).strip(" .!?\"'")
+        if target_win and len(target_win) <= 60:
+            return {
+                "goal": f"Switch to {target_win}",
+                "steps": [{"tool": "SWITCH_WINDOW", "args": {"title_query": target_win}, "reason": "Host router window switch"}],
+            }
+
+    m_url = re.match(
+        r"^(?:open|go\s+to|visit|navigate\s+to|browse)\s+"
+        r"(https?://\S+|(?:[a-z0-9-]+\.)+(?:com|org|net|io|dev|ai|edu|gov|in|app|tech)(?:/\S*)?)"
+        r"(?:\s+in\s+(?:chrome|edge|browser))?[.!?]*$",
+        q,
+        re.IGNORECASE,
+    )
+    if m_url:
+        raw_url = m_url.group(1).strip().rstrip(".,;!?")
+        full_url = raw_url if raw_url.startswith(("http://", "https://")) else f"https://{raw_url}"
         return {
-            "goal": q,
-            "steps": [{"tool": "SKYDIVE_CURSOR_TASK", "args": {"goal": q, "max_steps": 16}, "reason": "Cursor-first Skydive execution"}],
+            "goal": f"Open {full_url}",
+            "steps": [{"tool": "OPEN_URL", "args": {"url": full_url}, "reason": "Host router direct URL open"}],
         }
+
+    _ro_terminal_map: list[tuple[str, str, str]] = [
+        (r"^(?:check|show|get)\s+winget(?:\s+version)?[.!?]*$", "winget --version", "Check winget availability"),
+        (r"^(?:list|show)\s+(?:running\s+)?process(?:es)?[.!?]*$", "get-process | select-object -first 20 name,id", "List running processes"),
+        (r"^(?:check|show|get)\s+(?:my\s+)?ip(?:\s+address)?[.!?]*$", "ipconfig", "Check IP address"),
+        (r"^(?:check|show|get)\s+(?:free\s+)?disk\s+space[.!?]*$", "get-volume", "Check disk space"),
+        (r"^(?:check|show|get)\s+python\s+version[.!?]*$", "python --version", "Check Python version"),
+    ]
+    for pat, ro_cmd, ro_goal in _ro_terminal_map:
+        if re.match(pat, q, re.IGNORECASE):
+            return {
+                "goal": ro_goal,
+                "steps": [{"tool": "RUN_TERMINAL", "args": {"command": ro_cmd}, "reason": "Host router read-only terminal"}],
+            }
+
+    # Pure app launch (no follow-up action verb) routes natively via OPEN_APP for zero taskbar misclicks.
     m_open = _FAST_OPEN_APP_RE.match(q)
     if m_open:
         app_q = m_open.group(1).strip()
@@ -277,8 +319,15 @@ def _match_fast_path_plan(text: str) -> dict[str, Any] | None:
         ):
             return {
                 "goal": f"Open {app_q}",
-                "steps": [{"tool": "OPEN_APP", "args": {"app_name": app_q}, "reason": "Fast-path app launch"}],
+                "steps": [{"tool": "OPEN_APP", "args": {"app_name": app_q}, "reason": "Host router native app launch"}],
             }
+
+    cursor_first = os.environ.get("PARADOX_CURSOR_FIRST", "").strip() == "1"
+    if cursor_first and (_FAST_CURSOR_OPEN_RE.match(q) or _FAST_CURSOR_GUI_RE.match(q)):
+        return {
+            "goal": q,
+            "steps": [{"tool": "SKYDIVE_CURSOR_TASK", "args": {"goal": q, "max_steps": 16}, "reason": "Cursor-first Skydive execution"}],
+        }
     return None
 
 

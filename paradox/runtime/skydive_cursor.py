@@ -381,7 +381,12 @@ class SkydiveCursorAgent:
             '{"pass": true/false, "observed": "short factual description of what is visibly on screen", "missing": "what must be fixed if pass=false else empty"}'
         )
         try:
-            resp = await analyze_fn(prompt=audit_prompt, image_bytes=clean_frame, mime_type="image/jpeg")
+            try:
+                resp = await analyze_fn(
+                    prompt=audit_prompt, image_bytes=clean_frame, mime_type="image/jpeg", tier="expert"
+                )
+            except TypeError:
+                resp = await analyze_fn(prompt=audit_prompt, image_bytes=clean_frame, mime_type="image/jpeg")
             parsed = _parse_cursor_response(getattr(resp, "text", "") or "")
             if not parsed or "pass" not in parsed:
                 return None
@@ -591,6 +596,8 @@ class SkydiveCursorAgent:
         h: int,
         device_id: str | None,
         os_name: str,
+        *,
+        tier: str = "fast",
     ) -> dict[str, Any]:
         """Stream the VLM reply and dispatch each action while later ones are still decoding.
 
@@ -616,7 +623,10 @@ class SkydiveCursorAgent:
 
         if stream_fn is not None:
             parser = StreamingRILParser()
-            gen = stream_fn(prompt=prompt, image_bytes=raw, mime_type="image/jpeg", max_tokens=160)
+            try:
+                gen = stream_fn(prompt=prompt, image_bytes=raw, mime_type="image/jpeg", max_tokens=160, tier=tier)
+            except TypeError:
+                gen = stream_fn(prompt=prompt, image_bytes=raw, mime_type="image/jpeg", max_tokens=160)
             async with contextlib.aclosing(gen):
                 async for piece in gen:
                     full_text.append(piece)
@@ -650,7 +660,10 @@ class SkydiveCursorAgent:
                 items = self._items_from_text(text)
                 held, labels, done_summary = self._items_to_batch(items, w, h, os_name)
         else:
-            resp = await self.router.analyze_image(prompt=prompt, image_bytes=raw, mime_type="image/jpeg")
+            try:
+                resp = await self.router.analyze_image(prompt=prompt, image_bytes=raw, mime_type="image/jpeg", tier=tier)
+            except TypeError:
+                resp = await self.router.analyze_image(prompt=prompt, image_bytes=raw, mime_type="image/jpeg")
             provider = f"{getattr(resp, 'provider', '')}/{getattr(resp, 'model', '')}"
             text = resp.text or ""
             items = self._items_from_text(text)
@@ -675,6 +688,7 @@ class SkydiveCursorAgent:
             "vlm_ms": vlm_ms,
             "action_ts": action_ts,
             "provider": provider,
+            "tier": tier,
         }
 
     def _items_from_text(self, text: str) -> list[dict[str, Any]]:
@@ -737,6 +751,13 @@ class SkydiveCursorAgent:
 
         def _elapsed() -> int:
             return int((time.perf_counter() - t_start) * 1000)
+
+        def _tier_counts() -> dict[str, int]:
+            fast_n = sum(1 for it in history if it.get("action") == "actions" and it.get("tier") != "expert")
+            expert_n = sum(1 for it in history if it.get("action") == "actions" and it.get("tier") == "expert")
+            return {"fast_steps": fast_n, "expert_steps": expert_n}
+
+        escalate_next = False
 
         ok_f, raw, w, h, err = await self._grab_frame(device_id, prefer_cached=True)
         if not ok_f:
@@ -823,12 +844,23 @@ class SkydiveCursorAgent:
                 reject_done_note=reject_done_note,
                 loop_warning=loop_warning,
             )
+            use_expert = (
+                escalate_next
+                or (wants_canvas and step_idx == 1)
+                or no_change_streak >= 1
+                or same_target_streak == 2
+                or bool(reject_done_note)
+            )
+            step_tier = "expert" if use_expert else "fast"
+            escalate_next = False
             reject_done_note = ""
             loop_warning = ""
             try:
-                out = await self._decide_and_execute(prompt, frame_for_vlm, w, h, device_id, os_name)
+                out = await self._decide_and_execute(
+                    prompt, frame_for_vlm, w, h, device_id, os_name, tier=step_tier
+                )
             except Exception as exc:  # provider exhaustion etc.
-                return {"ok": False, "goal": goal, "error": str(exc), "steps": history, "elapsed_ms": _elapsed()}
+                return {"ok": False, "goal": goal, "error": str(exc), "steps": history, "elapsed_ms": _elapsed(), **_tier_counts()}
 
             labels = out["labels"]
             if out["error"]:
@@ -897,6 +929,7 @@ class SkydiveCursorAgent:
                             "steps": history,
                             "elapsed_ms": _elapsed(),
                             "provider": out["provider"],
+                            **_tier_counts(),
                         }
                     if audit.get("observed"):
                         summary = audit["observed"]
@@ -911,10 +944,12 @@ class SkydiveCursorAgent:
                     "steps": history,
                     "elapsed_ms": _elapsed(),
                     "provider": out["provider"],
+                    **_tier_counts(),
                 }
 
             if not labels:
-                history.append({"step": step_idx, "action": "parse_error", "detail": out["text"][:140], "changed": False})
+                history.append({"step": step_idx, "action": "parse_error", "detail": out["text"][:140], "changed": False, "tier": step_tier})
+                escalate_next = True
                 no_change_streak += 1
                 pending_roi_bytes = None
                 pending_roi_norm = None
@@ -996,16 +1031,18 @@ class SkydiveCursorAgent:
                     "batch_len": sum(len(s) for s in out["executed"]),
                     "changed": changed,
                     "used_roi": use_roi,
+                    "tier": step_tier,
                     "provider": out["provider"],
                     "vlm_ms": out["vlm_ms"],
                 }
             )
+            s2_badge = "[S2] " if step_tier == "expert" else ""
             await self._emit(
                 on_step,
                 {
                     "step": step_idx,
                     "max_steps": clamped_steps,
-                    "text": f"Step {step_idx}/{clamped_steps}: {detail} ({out['vlm_ms']} ms{' · ROI' if use_roi else ''})",
+                    "text": f"Step {step_idx}/{clamped_steps}: {s2_badge}{detail} ({out['vlm_ms']} ms{' · ROI' if use_roi else ''})",
                 },
             )
 
@@ -1025,6 +1062,7 @@ class SkydiveCursorAgent:
                     "error": f"Stopped repeat-click loop on '{detail}' after {target_counts.get(primary_target, sig_counts[sig]) if primary_target is not None else sig_counts[sig]} tries without finishing '{goal}'.",
                     "steps": history,
                     "elapsed_ms": _elapsed(),
+                    **_tier_counts(),
                 }
             if no_change_streak >= 4:
                 break
@@ -1036,6 +1074,7 @@ class SkydiveCursorAgent:
             "summary": f"Executed {len(history)} cursor step(s) toward '{goal}'.",
             "steps": history,
             "elapsed_ms": _elapsed(),
+            **_tier_counts(),
         }
 
     # ------------------------------------------------------------------ item -> batch
