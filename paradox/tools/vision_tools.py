@@ -147,10 +147,11 @@ def annotate_coordinate_grid(
     image_bytes: bytes,
     *,
     roi_norm: list[int] | None = None,
+    cursor_norm: tuple[int, int] | None = None,
     max_width: int = 960,
     quality: int = 74,
 ) -> bytes:
-    """Overlay a lightweight 0..1000 coordinate ruler grid onto the VLM image copy.
+    """Overlay a lightweight 0..1000 coordinate ruler grid (+ optional cursor crosshair) onto the VLM image copy.
 
     Eliminates VLM eyeball coordinate drift (±70 -> <±10 units) without touching the
     user's real screen. For ROI crops, labels show exact full-screen 0..1000 values.
@@ -202,6 +203,22 @@ def annotate_coordinate_grid(
             lbl = str(gy)
             draw.rectangle([1, py - 6, 27, py + 6], fill=(0, 0, 0, 175))
             draw.text((3, py - 5), lbl, fill=(0, 245, 255, 255))
+
+        # Skydive-style live cursor feedback: draw a magenta crosshair at the last cursor position
+        # so the VLM immediately sees whether the previous click landed on target or missed.
+        if cursor_norm is not None and len(cursor_norm) == 2:
+            cx_n, cy_n = int(cursor_norm[0]), int(cursor_norm[1])
+            if x0_n <= cx_n <= x1_n and y0_n <= cy_n <= y1_n:
+                cpx = int(round(((cx_n - x0_n) / float(span_x)) * w))
+                cpy = int(round(((cy_n - y0_n) / float(span_y)) * h))
+                draw.ellipse([cpx - 11, cpy - 11, cpx + 11, cpy + 11], outline=(255, 0, 220, 235), width=2)
+                draw.line([(cpx - 16, cpy), (cpx + 16, cpy)], fill=(255, 0, 220, 235), width=2)
+                draw.line([(cpx, cpy - 16), (cpx, cpy + 16)], fill=(255, 0, 220, 235), width=2)
+                badge = f"@{cx_n},{cy_n}"
+                bx = max(2, min(w - 64, cpx + 12))
+                by = max(2, min(h - 14, cpy - 14))
+                draw.rectangle([bx - 2, by - 1, bx + len(badge) * 6 + 2, by + 11], fill=(0, 0, 0, 195))
+                draw.text((bx, by), badge, fill=(255, 110, 240, 255))
 
         out_im = Image.alpha_composite(rgb.convert("RGBA"), overlay).convert("RGB")
         buf = io.BytesIO()

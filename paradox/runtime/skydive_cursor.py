@@ -115,6 +115,36 @@ def parse_ril_items(text: str) -> list[dict[str, Any]]:
     return out
 
 
+def _extract_last_cursor_norm(
+    executed: list[list[dict[str, Any]]], w: int, h: int
+) -> tuple[int, int] | None:
+    """Return the normalized (0..1000) landing coordinates of the last pointer op in executed batches."""
+    if w <= 0 or h <= 0:
+        return None
+    for batch in reversed(executed):
+        for op in reversed(batch):
+            act = str(op.get("action") or "").lower()
+            args = op.get("args") or {}
+            px: Any = None
+            py: Any = None
+            if act in {"click", "move_mouse"} and "x" in args and "y" in args:
+                px, py = args.get("x"), args.get("y")
+            elif act == "drag_mouse" and "x2" in args and "y2" in args:
+                px, py = args.get("x2"), args.get("y2")
+            elif act == "draw_path":
+                pts = args.get("points") or []
+                if pts and isinstance(pts[-1], (list, tuple)) and len(pts[-1]) == 2:
+                    px, py = pts[-1][0], pts[-1][1]
+            if px is not None and py is not None:
+                try:
+                    nx = max(0, min(1000, round((float(px) / float(w)) * 1000.0)))
+                    ny = max(0, min(1000, round((float(py) / float(h)) * 1000.0)))
+                    return (nx, ny)
+                except (TypeError, ValueError):
+                    continue
+    return None
+
+
 def _item_label(item: dict[str, Any]) -> str:
     act = str(item.get("action") or "")
     if act in {"click", "move"}:
@@ -228,6 +258,7 @@ class SkydiveCursorAgent:
         os_name: str,
         canvas_norm: list[int] | None = None,
         roi_norm: list[int] | None = None,
+        cursor_norm: tuple[int, int] | None = None,
         ui_hint: str = "",
         reject_done_note: str = "",
     ) -> str:
@@ -261,6 +292,11 @@ class SkydiveCursorAgent:
                 f"Image is a zoomed DELTA ROI crop covering full-screen 0..1000 region "
                 f"[{roi_norm[0]},{roi_norm[1]}..{roi_norm[2]},{roi_norm[3]}] (output full-screen 0..1000 coords)."
             )
+        if cursor_norm is not None:
+            ctx_bits.append(
+                f"Last cursor position (magenta crosshair): ({cursor_norm[0]},{cursor_norm[1]}) — "
+                "if it missed your target, adjust directly from the crosshair."
+            )
         if ui_hint:
             ctx_bits.append(f"Foreground UI controls (0..1000 centers): {ui_hint}")
         ctx_block = ("\n" + "\n".join(ctx_bits)) if ctx_bits else ""
@@ -277,9 +313,9 @@ class SkydiveCursorAgent:
             "Rules:\n"
             f"- {launch_hint}\n"
             "- Drawing/Coloring in Paint: FIRST check the white canvas bounds and cyan ruler ticks. Keep ALL draw/drag "
-            "points strictly inside the white canvas with >=30 margin. To COLOR inside a closed shape, click the Fill/Bucket "
-            "tool + desired color swatch, then click INSIDE the shape (do NOT drag messy lines across it!). "
-            "Press «key esc» to commit a shape before switching tools.\n"
+            "points strictly inside the white canvas with >=30 margin. To COLOR inside a closed shape, FIRST verify "
+            "the Fill/Bucket tool (NOT Pencil!) is highlighted in Tools, then click the color swatch, then click INSIDE "
+            "the shape (do NOT drag messy lines across it!). Press «key esc» to commit a shape before switching tools.\n"
             "- Messaging apps (WhatsApp/Slack/etc.): click the message input box (e.g. 'Type a message'), then «type! \"msg\"» "
             "to type AND press Enter to send.\n"
             "- NEVER put «done» in the same reply as actions — execute actions first, inspect the next screenshot, and ONLY "
@@ -501,6 +537,7 @@ class SkydiveCursorAgent:
         wants_canvas = bool(re.search(r"\b(draw|paint|sketch|house|shape|canvas|colou?r)\b", goal, re.IGNORECASE))
         pending_roi_bytes: bytes | None = None
         pending_roi_norm: list[int] | None = None
+        last_cursor_norm: tuple[int, int] | None = None
 
         for step_idx in range(1, clamped_steps + 1):
             dt_ms = int((time.monotonic() - last_action_ts) * 1000)
@@ -530,6 +567,7 @@ class SkydiveCursorAgent:
             frame_for_vlm = annotate_coordinate_grid(
                 pending_roi_bytes if use_roi else raw,
                 roi_norm=pending_roi_norm if use_roi else None,
+                cursor_norm=last_cursor_norm,
             )
             roi_for_prompt = pending_roi_norm if use_roi else None
 
@@ -545,6 +583,7 @@ class SkydiveCursorAgent:
                 os_name=os_name,
                 canvas_norm=canvas_norm,
                 roi_norm=roi_for_prompt,
+                cursor_norm=last_cursor_norm,
                 ui_hint=ui_hint,
                 reject_done_note=reject_done_note,
             )
@@ -618,14 +657,26 @@ class SkydiveCursorAgent:
                 raw = raw_after
                 if aw > 0 and ah > 0:
                     w, h = aw, ah
+            new_cur = _extract_last_cursor_norm(out["executed"], w, h)
+            if new_cur is not None:
+                last_cursor_norm = new_cur
+
+            changed_frac = 0.0
             if changed:
                 changed_steps += 1
                 no_change_streak = 0
-                pending_roi_bytes, pending_roi_norm, _ = extract_delta_roi(prev_raw, raw)
+                pending_roi_bytes, pending_roi_norm, changed_frac = extract_delta_roi(prev_raw, raw)
             else:
                 no_change_streak += 1
                 pending_roi_bytes = None
                 pending_roi_norm = None
+
+            # Refresh foreground UIA controls right after launching an app or a major window transition
+            # so Paint/WhatsApp buttons are available to Qwen immediately instead of stale pre-launch hints.
+            if any(lbl.startswith("open ") for lbl in labels) or changed_frac > 0.25:
+                refreshed_ui = await self._fetch_ui_hint(device_id)
+                if refreshed_ui:
+                    ui_hint = refreshed_ui
             detail = "; ".join(labels)
             history.append(
                 {

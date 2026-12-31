@@ -483,4 +483,70 @@ def test_flashcua_ril_streaming_and_device_reuse(tmp_path: Any, monkeypatch: pyt
     click_calls = [args for act, args in nb_click.calls if act == "click"]
     assert click_calls and (click_calls[0]["x"], click_calls[0]["y"]) == (960, 108)
 
+    # 11. Skydive crosshair overlay renders cleanly & UIA hints refresh after «open mspaint»
+    cross_bytes = annotate_coordinate_grid(a_buf.getvalue(), cursor_norm=(500, 300), max_width=960)
+    assert cross_bytes and cross_bytes != grid_bytes
+    with Image.open(io.BytesIO(cross_bytes)) as cim:
+        assert cim.size == (960, 960)
+
+    ui_calls = 0
+    captured_prompts: list[str] = []
+    b_open0, b_open1 = io.BytesIO(), io.BytesIO()
+    Image.new("RGB", (64, 64), (10, 10, 10)).save(b_open0, format="JPEG")
+    Image.new("RGB", (64, 64), (240, 240, 240)).save(b_open1, format="JPEG")
+    nb_ui = _StubNodeBridge(caps=["batch_actions", "inspect_ui"])
+
+    async def _ui_shot(**kwargs: Any):
+        return (True, b_open0.getvalue(), 1000, 1000, "live_stream:test", None)
+
+    async def _ui_call_tool(device_id: str | None, action: str, args: dict[str, Any], **kwargs: Any):
+        nonlocal ui_calls
+        if action == "inspect_ui":
+            ui_calls += 1
+            return {
+                "ok": True,
+                "data": {
+                    "elements": [
+                        {"name": "Fill with color" if ui_calls >= 2 else "Desktop", "norm_rect": [100, 80, 140, 120]}
+                    ]
+                },
+            }
+        return {"ok": True, "data": {}}
+
+    async def _ui_batch(steps: list[dict[str, Any]], **kwargs: Any):
+        return {
+            "ok": True,
+            "device_id": nb_ui.default_target,
+            "data": {
+                "ok": True,
+                "executed": len(steps),
+                "total": len(steps),
+                "screenshot": {"width": 1000, "height": 1000, "jpeg_b64": base64.b64encode(b_open1.getvalue()).decode("ascii")},
+            },
+        }
+
+    nb_ui.screenshot_bytes = _ui_shot  # type: ignore[attr-defined]
+    nb_ui.call_tool = _ui_call_tool  # type: ignore[method-assign]
+    nb_ui.call_batch = _ui_batch  # type: ignore[method-assign]
+
+    ui_turns = iter([
+        ['«open mspaint» ', '«click 500,300»'],
+        ['«click 120,100»'],
+        ['«done "filled"»'],
+    ])
+
+    class _UiRefreshRouter:
+        last_vision_provider = "modal_qwen/qwen4-35b-a3b"
+
+        async def stream_analyze_image(self, *, prompt: str, **kwargs: Any):
+            captured_prompts.append(prompt)
+            for chunk in next(ui_turns):
+                yield chunk
+
+    res_ui = asyncio.run(SkydiveCursorAgent(router=_UiRefreshRouter(), node_bridge=nb_ui).run_goal("open paint and fill", max_steps=4))
+    assert res_ui["ok"] is True and res_ui["done"] is True
+    assert ui_calls >= 2
+    assert any("Last cursor position (magenta crosshair): (500,300)" in p for p in captured_prompts)
+    assert any("Fill with color[120,100]" in p for p in captured_prompts)
+
 
