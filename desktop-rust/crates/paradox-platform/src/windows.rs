@@ -1201,7 +1201,7 @@ impl PlatformBackend for WindowsPlatform {
         if hwnd == 0 {
             return Ok(Vec::new());
         }
-        let (vx, vy, vw, vh) = virtual_screen_bounds();
+        let (vx, vy, vw, vh) = virtual_screen_rect();
         let sw = vw.max(1);
         let sh = vh.max(1);
         let limit = max_elements.clamp(1, 50);
