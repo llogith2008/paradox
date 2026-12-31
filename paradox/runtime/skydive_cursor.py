@@ -323,6 +323,7 @@ class SkydiveCursorAgent:
             return before_raw, 0, 0, True
         return after_raw, w, h, False
 
+    @staticmethod
     def _extract_last_geometry(history: list[dict[str, Any]]) -> str:
         for it in reversed(history):
             det = str(it.get("detail") or "")
