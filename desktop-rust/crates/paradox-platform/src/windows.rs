@@ -70,7 +70,7 @@ const MODIFIER_SETTLE: Duration = Duration::from_millis(5);
 const TYPE_CHUNK_EVENTS: usize = 128;
 const DOUBLE_CLICK_GAP: Duration = Duration::from_millis(40);
 const DRAG_PRE_SETTLE: Duration = Duration::from_millis(25);
-const DRAG_STEP_DELAY: Duration = Duration::from_millis(12);
+const DRAG_STEP_DELAY: Duration = Duration::from_millis(5);
 const DRAG_DOWN_SETTLE: Duration = Duration::from_millis(30);
 const DRAG_UP_SETTLE: Duration = Duration::from_millis(15);
 const MAX_PATH_POINTS: usize = 500;
@@ -336,18 +336,29 @@ fn move_mouse_abs(x: i32, y: i32) -> Result<(), PlatformError> {
     Ok(())
 }
 
-/// Smoothly glide the real Win32 cursor across the screen in ~24ms (Skydive-style visible motion)
-/// when moving across >40px, improving hover hit-testing and visual trackability.
+/// Smoothly glide the real Win32 cursor across the screen using a distance-adaptive
+/// cubic smoothstep ease curve, improving hover hit-testing and visual trackability.
 fn glide_mouse_abs(x: i32, y: i32) -> Result<(), PlatformError> {
     let mut start = POINT { x, y };
     if unsafe { GetCursorPos(&mut start) } != 0 {
-        let dx = (x - start.x).abs();
-        let dy = (y - start.y).abs();
-        if dx.max(dy) > 40 {
-            let steps = 6u32;
-            for (px, py) in interpolate_segment(start.x, start.y, x, y, steps) {
+        let dx = (x - start.x) as f64;
+        let dy = (y - start.y) as f64;
+        let dist = (dx * dx + dy * dy).sqrt();
+        if dist > 24.0 {
+            let steps = ((dist / 45.0).round() as u32).clamp(10, 24);
+            for i in 1..=steps {
+                let (px, py) = if i == steps {
+                    (x, y)
+                } else {
+                    let t = i as f64 / steps as f64;
+                    let eased = t * t * (3.0 - 2.0 * t);
+                    (
+                        start.x + (dx * eased).round() as i32,
+                        start.y + (dy * eased).round() as i32,
+                    )
+                };
                 move_mouse_abs(px, py)?;
-                thread::sleep(Duration::from_millis(4));
+                thread::sleep(Duration::from_millis(3));
             }
             return Ok(());
         }
@@ -1064,7 +1075,7 @@ impl PlatformBackend for WindowsPlatform {
     ) -> Result<(), PlatformError> {
         let clamped_steps = steps.clamp(1, 200);
         let (down, up) = mouse_button_flags(button);
-        move_mouse_abs(x1, y1)?;
+        glide_mouse_abs(x1, y1)?;
         thread::sleep(DRAG_PRE_SETTLE);
         let guard = MouseButtonGuard::press(down, up)?;
         thread::sleep(DRAG_DOWN_SETTLE);
@@ -1090,7 +1101,7 @@ impl PlatformBackend for WindowsPlatform {
         }
         let clamped_steps = steps_per_segment.clamp(1, 200);
         let (down, up) = mouse_button_flags(button);
-        move_mouse_abs(points[0][0], points[0][1])?;
+        glide_mouse_abs(points[0][0], points[0][1])?;
         thread::sleep(DRAG_PRE_SETTLE);
         let guard = MouseButtonGuard::press(down, up)?;
         thread::sleep(DRAG_DOWN_SETTLE);

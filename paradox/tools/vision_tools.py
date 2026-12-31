@@ -49,7 +49,8 @@ def compute_frame_diff_info(
             diff_full = np.abs(a_gray - b_gray)
             mean_diff = float(diff_full.mean())
             changed_frac = float((diff_full > 12.0).mean())
-            if mean_diff >= 1.5 or changed_frac >= 0.002:
+            changed_px = int((diff_full > 25.0).sum())
+            if mean_diff >= 1.5 or changed_frac >= 0.002 or changed_px >= 40:
                 full_changed = True
 
             roi_changed = False
@@ -982,22 +983,6 @@ def register_vision_tools(
                 return blocked
             async with _hide_companion_during("draw_action"):
                 b_ok, b_raw, _bw, _bh, _bsrc, _berr = await node_bridge.screenshot_bytes()
-                # Auto-detect normalized 0..1000 coordinates emitted by VLMs on >1200px displays so
-                # shapes don't shrink/clip into the top-left corner of the white canvas!
-                if b_ok and b_raw and _bw > 1200 and _bh > 700 and all(
-                    0 <= px <= 1000 and 0 <= py <= 1000 for px, py in clean_pts
-                ):
-                    cb = detect_canvas_bounds(b_raw)
-                    if cb and len(cb) == 4:
-                        cx0, cy0, cx1, cy1 = cb
-                        raw_in = sum(1 for px, py in clean_pts if cx0 <= px <= cx1 and cy0 <= py <= cy1)
-                        scaled_pts = [
-                            [max(0, min(_bw - 1, round((px / 1000.0) * _bw))), max(0, min(_bh - 1, round((py / 1000.0) * _bh)))]
-                            for px, py in clean_pts
-                        ]
-                        scaled_in = sum(1 for px, py in scaled_pts if cx0 <= px <= cx1 and cy0 <= py <= cy1)
-                        if scaled_in > raw_in:
-                            clean_pts = scaled_pts
                 await _emit_cursor(
                     clean_pts[0][0],
                     clean_pts[0][1],

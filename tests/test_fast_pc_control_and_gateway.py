@@ -549,4 +549,18 @@ def test_flashcua_ril_streaming_and_device_reuse(tmp_path: Any, monkeypatch: pyt
     assert any("Last cursor position (magenta crosshair): (500,300)" in p for p in captured_prompts)
     assert any("Fill with color[120,100]" in p for p in captured_prompts)
 
+    # 12. Thin 2px black door (100x130 perimeter on 1920x1080 white canvas) registers as changed=True
+    from PIL import ImageDraw
+    from paradox.tools.vision_tools import compute_frame_diff_info
+
+    w_before = Image.new("RGB", (1920, 1080), (255, 255, 255))
+    w_after = w_before.copy()
+    d = ImageDraw.Draw(w_after)
+    d.rectangle([600, 470, 700, 600], outline=(0, 0, 0), width=2)
+    wb_buf, wa_buf = io.BytesIO(), io.BytesIO()
+    w_before.save(wb_buf, format="JPEG", quality=92)
+    w_after.save(wa_buf, format="JPEG", quality=92)
+    diff = compute_frame_diff_info(wb_buf.getvalue(), wa_buf.getvalue())
+    assert diff["changed"] is True and diff["full_changed"] is True
+
 
