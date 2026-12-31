@@ -65,6 +65,13 @@ _FAST_MEDIA_RE = re.compile(
     re.IGNORECASE,
 )
 _FAST_OPEN_APP_RE = re.compile(r"^(?:open|launch|start)\s+([a-zA-Z0-9 ._-]{2,28})[.!?]*$", re.IGNORECASE)
+_FAST_CURSOR_OPEN_RE = re.compile(r"^(?:open|launch|start)\s+.{2,110}$", re.IGNORECASE)
+_FAST_CURSOR_GUI_RE = re.compile(
+    r"^(?:in\s+(?:that|it|this|paint|chrome|edge|browser|there)\s+)?"
+    r"(?:please\s+|now\s+|try\s+to\s+|go\s+ahead\s+and\s+)*"
+    r"(?:draw|paint|sketch|colou?r|fill|click(?:\s+on)?|double[- ]?click|right[- ]?click|drag)\s+.+",
+    re.IGNORECASE,
+)
 
 
 def _match_fast_path_plan(text: str) -> dict[str, Any] | None:
@@ -131,13 +138,14 @@ def _match_fast_path_plan(text: str) -> dict[str, Any] | None:
     m_calc = re.match(r"^(?:calc(?:ulate)?|eval)\s+([0-9+\-*/().%\s]+)$", q, re.I)
     if m_calc:
         return {"goal": f"Calculate {m_calc.group(1).strip()}", "steps": [{"tool": "CALC_CONVERT", "args": {"expression": m_calc.group(1).strip()}, "reason": "Fast-path calculator"}]}
+    cursor_first = os.environ.get("PARADOX_CURSOR_FIRST", "").strip() == "1"
+    if cursor_first and (_FAST_CURSOR_OPEN_RE.match(q) or _FAST_CURSOR_GUI_RE.match(q)):
+        return {
+            "goal": q,
+            "steps": [{"tool": "SKYDIVE_CURSOR_TASK", "args": {"goal": q, "max_steps": 16}, "reason": "Cursor-first Skydive execution"}],
+        }
     m_open = _FAST_OPEN_APP_RE.match(q)
     if m_open:
-        if os.environ.get("PARADOX_CURSOR_FIRST", "").strip() == "1":
-            return {
-                "goal": q,
-                "steps": [{"tool": "SKYDIVE_CURSOR_TASK", "args": {"goal": q, "max_steps": 16}, "reason": "Cursor-first Skydive execution"}],
-            }
         app_q = m_open.group(1).strip()
         app_low = app_q.lower()
         words = app_low.split()
@@ -265,7 +273,7 @@ class ConversationManager:
                     st = str(ent.get("status") or "").strip()
                     summ = str(ent.get("summary") or "").strip()[:120]
                     if tool_n:
-                        recent_events.append(f"[{st}] {tool_n}: {summ}")
+                        recent_events.append(f"[PAST TURN — HISTORICAL ONLY] [{st}] {tool_n}: {summ}")
             except Exception:
                 pass
         if hasattr(self.store, "list_open_loops"):
@@ -468,20 +476,37 @@ class ConversationManager:
         task_dict: dict[str, Any] | None = None
         if self.planner is not None:
             plan = parse_plan_from_response(response.text)
-            if plan is None and re.search(
-                r"\b(create|build|make|generate|save|CREATE_GAME_OR_APP|CREATE_WEBSITE|PROJECT_CREATE|WRITE_FILE)\b",
-                cleaned,
-                re.IGNORECASE,
-            ) and re.search(
-                r"\b(ready|saved|created|built|wrapped|downloads|index\.html|\.html)\b",
-                response.text,
-                re.IGNORECASE,
-            ):
+            wants_file_action = bool(
+                re.search(
+                    r"\b(create|build|make|generate|save|CREATE_GAME_OR_APP|CREATE_WEBSITE|PROJECT_CREATE|WRITE_FILE)\b",
+                    cleaned,
+                    re.IGNORECASE,
+                )
+                and re.search(
+                    r"\b(ready|saved|created|built|wrapped|downloads|index\.html|\.html)\b",
+                    response.text,
+                    re.IGNORECASE,
+                )
+            )
+            wants_gui_action = bool(
+                re.search(
+                    r"\b(draw|paint|sketch|colou?r|click|type|open|scroll|drag|move|select|press|close|resize)\b",
+                    cleaned,
+                    re.IGNORECASE,
+                )
+                and re.search(
+                    r"\b(drew|drawn|painted|clicked|opened|completed|ran through|all \d+ steps|visible on|verified|canvas|house|should be there)\b",
+                    response.text,
+                    re.IGNORECASE,
+                )
+            )
+            if plan is None and (wants_file_action or wants_gui_action):
                 nudge = ChatMessage(
                     role="user",
                     content=(
-                        "SYSTEM CHECK: You did NOT output a <tool_call> or paradox-plan block, so NO tool ran and NO file was saved. "
-                        "Do not pretend it is done. Output ONLY the <tool_call> JSON now to actually execute the task."
+                        "SYSTEM CHECK: You did NOT output a ```paradox-plan``` or <tool_call> block, so ZERO tools ran "
+                        "and NOTHING happened on the laptop. Do NOT pretend it succeeded or reuse past turns. "
+                        "Output ONLY the ```paradox-plan``` JSON now to actually execute the task."
                     ),
                 )
                 retry_resp = await self.router.generate(
@@ -493,6 +518,11 @@ class ConversationManager:
                     plan = retry_plan
                     response = retry_resp
                     final_text = retry_resp.text
+                elif wants_gui_action and os.environ.get("PARADOX_CURSOR_FIRST", "").strip() == "1":
+                    plan = {
+                        "goal": cleaned,
+                        "steps": [{"tool": "SKYDIVE_CURSOR_TASK", "args": {"goal": cleaned, "max_steps": 16}, "reason": "Anti-hallucination cursor execution"}],
+                    }
             if plan is not None:
                 task, final_text = await self.planner.run_plan(
                     goal=plan["goal"],

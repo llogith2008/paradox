@@ -109,6 +109,15 @@ pub struct AppEntry {
     pub source: String,
 }
 
+/// Interactive UI element discovered via OS accessibility / UI Automation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UiElementInfo {
+    pub name: String,
+    pub control_type: String,
+    /// Normalized 0..1000 bounding box `[x0, y0, x1, y1]`.
+    pub norm_rect: [i32; 4],
+}
+
 /// Unified error type for platform backends, validation, and RPC dispatch.
 #[derive(Debug, Error)]
 pub enum PlatformError {
@@ -216,6 +225,11 @@ pub trait PlatformBackend: Send + Sync {
         Err(PlatformError::Unsupported(
             "list_apps is not supported on this backend".into(),
         ))
+    }
+
+    /// Inspect interactive UI controls of the foreground window (Windows UIA / AT-SPI).
+    fn inspect_ui(&self, _max_elements: usize) -> Result<Vec<UiElementInfo>, PlatformError> {
+        Ok(Vec::new())
     }
 
     /// Low-latency click (skips redundant hover/down settle sleeps when `fast=true`).

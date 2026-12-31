@@ -74,9 +74,73 @@ def compute_frame_diff_info(
                 "roi_changed": bool(roi_changed),
                 "bbox": bbox,
                 "mean_diff": round(mean_diff, 3),
+                "changed_frac": round(changed_frac, 4),
             }
     except Exception:
-        return {"changed": False, "full_changed": False, "roi_changed": False, "bbox": None, "mean_diff": 0.0}
+        return {"changed": False, "full_changed": False, "roi_changed": False, "bbox": None, "mean_diff": 0.0, "changed_frac": 0.0}
+
+
+def extract_delta_roi(
+    before_bytes: bytes,
+    after_bytes: bytes,
+    *,
+    pad_frac: float = 0.18,
+    min_size: int = 280,
+    max_width: int = 640,
+    quality: int = 72,
+) -> tuple[bytes | None, list[int] | None, float]:
+    """Crop a padded ROI around changed pixels between two frames.
+
+    Returns ``(roi_jpeg_bytes, norm_roi_0_1000, changed_frac)``.
+    Returns ``(None, None, changed_frac)`` when change is empty or too broad (>25%).
+    """
+    if not before_bytes or not after_bytes:
+        return None, None, 0.0
+    try:
+        with Image.open(io.BytesIO(before_bytes)) as b_im, Image.open(io.BytesIO(after_bytes)) as a_im:
+            aw, ah = a_im.size
+            if aw < 64 or ah < 64:
+                return None, None, 0.0
+            a_rgb = a_im.convert("RGB")
+            b_gray = np.asarray(
+                b_im.convert("L").resize((aw, ah), Image.Resampling.BILINEAR) if b_im.size != (aw, ah) else b_im.convert("L"),
+                dtype=np.float32,
+            )
+            a_gray = np.asarray(a_rgb.convert("L"), dtype=np.float32)
+            diff = np.abs(a_gray - b_gray)
+            changed_mask = diff > 20.0
+            changed_frac = float(changed_mask.mean())
+            if changed_frac < 0.001 or changed_frac > 0.25:
+                return None, None, round(changed_frac, 4)
+            ys, xs = np.where(changed_mask)
+            if xs.size < 8:
+                return None, None, round(changed_frac, 4)
+            x0, x1 = int(xs.min()), int(xs.max())
+            y0, y1 = int(ys.min()), int(ys.max())
+            pad_x = max(int(aw * pad_frac), min_size // 2)
+            pad_y = max(int(ah * pad_frac), min_size // 2)
+            rx0 = max(0, x0 - pad_x)
+            ry0 = max(0, y0 - pad_y)
+            rx1 = min(aw, x1 + pad_x)
+            ry1 = min(ah, y1 + pad_y)
+            # If padded ROI covers >60% of the screen, a full global frame is better.
+            if ((rx1 - rx0) * (ry1 - ry0)) / float(aw * ah) > 0.60:
+                return None, None, round(changed_frac, 4)
+            crop = a_rgb.crop((rx0, ry0, rx1, ry1))
+            cw, ch = crop.size
+            if cw > max_width > 0:
+                crop = crop.resize((max_width, max(1, round(ch * (max_width / float(cw))))), Image.Resampling.BILINEAR)
+            buf = io.BytesIO()
+            crop.save(buf, format="JPEG", quality=max(45, min(90, int(quality))), optimize=True)
+            norm_roi = [
+                round((rx0 / aw) * 1000),
+                round((ry0 / ah) * 1000),
+                round((rx1 / aw) * 1000),
+                round((ry1 / ah) * 1000),
+            ]
+            return buf.getvalue(), norm_roi, round(changed_frac, 4)
+    except Exception:
+        return None, None, 0.0
 
 
 def compute_frame_changed(before_bytes: bytes, after_bytes: bytes) -> bool:

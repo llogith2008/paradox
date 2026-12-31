@@ -46,6 +46,7 @@ _ACTION_TO_TOOL: dict[str, str] = {
     "clipboard_set": "CLIPBOARD_SET",
     "list_windows": "LIST_WINDOWS",
     "focus_window": "SWITCH_WINDOW",
+    "inspect_ui": "INSPECT_UI",
     "list_apps": "DISCOVER_APPS",
     "batch_actions": "BATCH_INPUT",
     "terminal_exec": "RUN_TERMINAL",

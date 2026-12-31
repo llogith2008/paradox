@@ -379,4 +379,43 @@ def test_flashcua_ril_streaming_and_device_reuse(tmp_path: Any, monkeypatch: pyt
     with Image.open(io.BytesIO(small_bytes)) as sim:
         assert sim.size == (960, 540)
 
+    # 6. Follow-up drawing commands ("in that try to draw a house") & long open commands route directly to SKYDIVE_CURSOR_TASK
+    fp2 = _match_fast_path_plan("in that try to draw a house")
+    assert fp2 is not None and fp2["steps"][0]["tool"] == "SKYDIVE_CURSOR_TASK"
+    fp3 = _match_fast_path_plan("Open ms paint and draw a house and colour it")
+    assert fp3 is not None and fp3["steps"][0]["tool"] == "SKYDIVE_CURSOR_TASK"
+
+    # 7. Delta ROI extractor crops only the padded changed region for localized edits
+    from paradox.tools.vision_tools import extract_delta_roi
+
+    b_im = Image.new("RGB", (1000, 1000), color=(30, 30, 30))
+    a_im = b_im.copy()
+    for px in range(420, 520):
+        for py in range(420, 520):
+            a_im.putpixel((px, py), (255, 255, 255))
+    b_buf, a_buf = io.BytesIO(), io.BytesIO()
+    b_im.save(b_buf, format="JPEG", quality=90)
+    a_im.save(a_buf, format="JPEG", quality=90)
+    roi_bytes, roi_norm, frac = extract_delta_roi(b_buf.getvalue(), a_buf.getvalue())
+    assert roi_bytes is not None and roi_norm is not None and 0.005 < frac < 0.1
+    with Image.open(io.BytesIO(roi_bytes)) as rim:
+        assert rim.size[0] < 700 and rim.size[1] < 700
+
+    # 8. SkydiveCursorAgent rejects false «done» when 0 steps visibly changed pixels
+    nb_flat = _StubNodeBridge()
+
+    async def _flat_shot(**kwargs: Any):
+        return (True, b_buf.getvalue(), 1000, 1000, "live_stream:test", None)
+
+    nb_flat.screenshot_bytes = _flat_shot  # type: ignore[attr-defined]
+
+    class _LyingRouter:
+        last_vision_provider = "modal_qwen/qwen4-35b-a3b"
+
+        async def stream_analyze_image(self, **kwargs: Any):
+            yield '«done "House is drawn"»'
+
+    bad = asyncio.run(SkydiveCursorAgent(router=_LyingRouter(), node_bridge=nb_flat).run_goal("draw a house", max_steps=3))
+    assert bad["ok"] is False and "No visible pixel change" in bad["error"]
+
 

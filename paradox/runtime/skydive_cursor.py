@@ -31,7 +31,11 @@ from typing import Any
 from PIL import Image
 
 from paradox.planner.ril import StreamingRILParser, parse_ril_command
-from paradox.tools.vision_tools import compute_frame_diff_info
+from paradox.tools.vision_tools import (
+    compute_frame_diff_info,
+    detect_canvas_bounds,
+    extract_delta_roi,
+)
 
 _JSON_BLOCK_RE = re.compile(r"\{[\s\S]*\}")
 _RIL_CMD_RE = re.compile(r"«\s*([^«»]+?)\s*»")
@@ -221,27 +225,47 @@ class SkydiveCursorAgent:
         history: list[dict[str, Any]],
         no_change_streak: int,
         os_name: str,
+        canvas_norm: list[int] | None = None,
+        roi_norm: list[int] | None = None,
+        ui_hint: str = "",
+        reject_done_note: str = "",
     ) -> str:
         hist_lines = [
             f"{i + 1}. {it.get('detail', it.get('action'))} (changed={it.get('changed')})"
             for i, it in enumerate(history[-6:])
         ]
         stall = ""
-        if no_change_streak >= 2:
+        if reject_done_note:
+            stall = f"\nVERIFICATION REJECTED: {reject_done_note}"
+        elif no_change_streak >= 2:
             stall = (
                 "\nSTALL: the last actions changed NOTHING on screen. Re-check: is the right window focused? "
                 "Is a popup/selection blocking (press «key esc»)? Is the right tool selected? Try a different target."
             )
         elif no_change_streak == 1:
-            stall = "\nNOTE: previous action produced no visible change; adjust coordinates."
+            stall = "\nNOTE: previous action produced no visible change; adjust coordinates or click the window first."
         launch_hint = (
             "«open name» launches an app via visible Win+R (much faster than the Start menu)."
             if os_name in {"", "windows"}
             else "«open name» launches an app via the visible app launcher."
         )
+        ctx_bits: list[str] = []
+        if canvas_norm:
+            ctx_bits.append(
+                f"Detected white canvas bounds (0..1000): x={canvas_norm[0]}..{canvas_norm[2]}, y={canvas_norm[1]}..{canvas_norm[3]} "
+                "(keep ALL draw/drag points strictly inside this box with >=25 margin!)"
+            )
+        if roi_norm:
+            ctx_bits.append(
+                f"Image is a zoomed DELTA ROI crop covering full-screen 0..1000 region "
+                f"[{roi_norm[0]},{roi_norm[1]}..{roi_norm[2]},{roi_norm[3]}] (output full-screen 0..1000 coords)."
+            )
+        if ui_hint:
+            ctx_bits.append(f"Foreground UI controls (0..1000 centers): {ui_hint}")
+        ctx_block = ("\n" + "\n".join(ctx_bits)) if ctx_bits else ""
         return (
             "You are PARADOX Skydive, a real-time CURSOR-ONLY computer-use agent.\n"
-            f"Screen {w}x{h} | step {step_idx}/{max_steps} | Δt={dt_ms}ms\n"
+            f"Screen {w}x{h} | step {step_idx}/{max_steps} | Δt={dt_ms}ms{ctx_block}\n"
             f"Goal: {goal}\n"
             "Done so far:\n" + ("\n".join(hist_lines) if hist_lines else "(nothing yet)") + stall + "\n\n"
             "Reply ONLY with 1-4 PARADOX-RIL commands. Coordinates are normalized 0..1000 "
@@ -259,6 +283,30 @@ class SkydiveCursorAgent:
             "- Batch obvious sequences (click a field then type) in one reply.\n"
             "- Say «done \"...\"» ONLY after visually verifying every requested element is visible inside the canvas."
         )
+
+    async def _fetch_ui_hint(self, device_id: str | None) -> str:
+        """Best-effort Windows UIA foreground control summary (~120 tokens, 0 image tokens)."""
+        has_cap = getattr(self.node_bridge, "session_has_capability", None)
+        if not callable(has_cap) or not has_cap("inspect_ui", device_id=device_id):
+            return ""
+        try:
+            res = await self.node_bridge.call_tool(
+                device_id, "inspect_ui", {"max_elements": 30}, timeout_s=2.0, confirmed=True
+            )
+            if not res.get("ok"):
+                return ""
+            elems = (res.get("data") or {}).get("elements") or []
+            parts: list[str] = []
+            for el in elems[:24]:
+                name = str(el.get("name") or "").strip()[:24]
+                r = el.get("norm_rect")
+                if name and isinstance(r, list) and len(r) == 4:
+                    cx = (int(r[0]) + int(r[2])) // 2
+                    cy = (int(r[1]) + int(r[3])) // 2
+                    parts.append(f"{name}[{cx},{cy}]")
+            return ", ".join(parts)
+        except Exception:
+            return ""
 
     # ------------------------------------------------------------------ execution helpers
     def _launch_steps(self, name: str, os_name: str) -> list[dict[str, Any]]:
@@ -434,6 +482,9 @@ class SkydiveCursorAgent:
         history: list[dict[str, Any]] = []
         sig_counts: dict[str, int] = {}
         no_change_streak = 0
+        changed_steps = 0
+        done_rejects = 0
+        reject_done_note = ""
         last_action_ts = time.monotonic()
         t_start = time.perf_counter()
 
@@ -444,8 +495,37 @@ class SkydiveCursorAgent:
         if not ok_f:
             return {"ok": False, "goal": goal, "error": err, "steps": history}
 
+        ui_hint = await self._fetch_ui_hint(device_id)
+        wants_canvas = bool(re.search(r"\b(draw|paint|sketch|house|shape|canvas|colou?r)\b", goal, re.IGNORECASE))
+        pending_roi_bytes: bytes | None = None
+        pending_roi_norm: list[int] | None = None
+
         for step_idx in range(1, clamped_steps + 1):
             dt_ms = int((time.monotonic() - last_action_ts) * 1000)
+            canvas_norm: list[int] | None = None
+            if wants_canvas and w > 0 and h > 0:
+                cb = detect_canvas_bounds(raw)
+                if cb and len(cb) == 4:
+                    canvas_norm = [
+                        round((cb[0] / w) * 1000),
+                        round((cb[1] / h) * 1000),
+                        round((cb[2] / w) * 1000),
+                        round((cb[3] / h) * 1000),
+                    ]
+
+            # Hybrid Global Anchor + Padded Delta ROI:
+            # Refresh full global frame on step 1, every 4th step, or after any stall/rejection.
+            use_roi = (
+                pending_roi_bytes is not None
+                and pending_roi_norm is not None
+                and step_idx > 1
+                and (step_idx % 4 != 0)
+                and no_change_streak == 0
+                and not reject_done_note
+            )
+            frame_for_vlm = pending_roi_bytes if use_roi else raw
+            roi_for_prompt = pending_roi_norm if use_roi else None
+
             prompt = self._build_prompt(
                 goal,
                 w=w,
@@ -456,9 +536,14 @@ class SkydiveCursorAgent:
                 history=history,
                 no_change_streak=no_change_streak,
                 os_name=os_name,
+                canvas_norm=canvas_norm,
+                roi_norm=roi_for_prompt,
+                ui_hint=ui_hint,
+                reject_done_note=reject_done_note,
             )
+            reject_done_note = ""
             try:
-                out = await self._decide_and_execute(prompt, raw, w, h, device_id, os_name)
+                out = await self._decide_and_execute(prompt, frame_for_vlm, w, h, device_id, os_name)
             except Exception as exc:  # provider exhaustion etc.
                 return {"ok": False, "goal": goal, "error": str(exc), "steps": history, "elapsed_ms": _elapsed()}
 
@@ -475,6 +560,26 @@ class SkydiveCursorAgent:
                 }
 
             if not labels and out["done_summary"] is not None:
+                # Anti-hallucination verification: never accept "done" if ZERO actions visibly changed the screen.
+                if changed_steps == 0 and done_rejects < 1:
+                    done_rejects += 1
+                    reject_done_note = (
+                        "0 actions have visibly changed the screen yet. Do NOT output «done» until you actually "
+                        "perform the requested cursor/drawing action and see pixel changes!"
+                    )
+                    pending_roi_bytes = None
+                    pending_roi_norm = None
+                    continue
+                if changed_steps == 0:
+                    return {
+                        "ok": False,
+                        "goal": goal,
+                        "done": False,
+                        "error": "No visible pixel change occurred on screen; refusing to report false completion.",
+                        "steps": history,
+                        "elapsed_ms": _elapsed(),
+                        "provider": out["provider"],
+                    }
                 summary = out["done_summary"] or f"Completed '{goal}' via cursor control."
                 await self._emit(on_step, {"step": step_idx, "max_steps": clamped_steps, "text": f"✔ {summary}"})
                 return {
@@ -490,6 +595,8 @@ class SkydiveCursorAgent:
             if not labels:
                 history.append({"step": step_idx, "action": "parse_error", "detail": out["text"][:140], "changed": False})
                 no_change_streak += 1
+                pending_roi_bytes = None
+                pending_roi_norm = None
                 if no_change_streak >= 3:
                     break
                 continue
@@ -497,13 +604,21 @@ class SkydiveCursorAgent:
             sig = json.dumps(out["executed"], sort_keys=True)
             sig_counts[sig] = sig_counts.get(sig, 0) + 1
 
-            raw_after, aw, ah, changed = await self._settle_frame(device_id, raw, out["last_res"], out["action_ts"])
+            prev_raw = raw
+            raw_after, aw, ah, changed = await self._settle_frame(device_id, prev_raw, out["last_res"], out["action_ts"])
             last_action_ts = time.monotonic()
             if raw_after:
                 raw = raw_after
                 if aw > 0 and ah > 0:
                     w, h = aw, ah
-            no_change_streak = 0 if changed else no_change_streak + 1
+            if changed:
+                changed_steps += 1
+                no_change_streak = 0
+                pending_roi_bytes, pending_roi_norm, _ = extract_delta_roi(prev_raw, raw)
+            else:
+                no_change_streak += 1
+                pending_roi_bytes = None
+                pending_roi_norm = None
             detail = "; ".join(labels)
             history.append(
                 {
@@ -512,6 +627,7 @@ class SkydiveCursorAgent:
                     "detail": detail,
                     "batch_len": sum(len(s) for s in out["executed"]),
                     "changed": changed,
+                    "used_roi": use_roi,
                     "provider": out["provider"],
                     "vlm_ms": out["vlm_ms"],
                 }
@@ -521,11 +637,25 @@ class SkydiveCursorAgent:
                 {
                     "step": step_idx,
                     "max_steps": clamped_steps,
-                    "text": f"Step {step_idx}/{clamped_steps}: {detail} ({out['vlm_ms']} ms)",
+                    "text": f"Step {step_idx}/{clamped_steps}: {detail} ({out['vlm_ms']} ms{' · ROI' if use_roi else ''})",
                 },
             )
 
             if out["done_summary"] is not None:
+                if changed_steps == 0:
+                    if done_rejects < 1:
+                        done_rejects += 1
+                        reject_done_note = "Previous action produced 0 visible pixel changes; do not claim done yet."
+                        continue
+                    return {
+                        "ok": False,
+                        "goal": goal,
+                        "done": False,
+                        "error": "No visible pixel change occurred on screen; refusing to report false completion.",
+                        "steps": history,
+                        "elapsed_ms": _elapsed(),
+                        "provider": out["provider"],
+                    }
                 summary = out["done_summary"] or f"Completed '{goal}' via cursor control."
                 await self._emit(on_step, {"step": step_idx, "max_steps": clamped_steps, "text": f"✔ {summary}"})
                 return {

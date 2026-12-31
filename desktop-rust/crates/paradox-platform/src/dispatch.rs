@@ -476,6 +476,16 @@ pub fn dispatch_action(
             let closed = backend.terminal_close(session_id)?;
             Ok(json!({ "ok": true, "closed": closed }))
         }
+        "inspect_ui" => {
+            ensure_obj_or_null(args)?;
+            let max_elements = args
+                .get("max_elements")
+                .and_then(Value::as_u64)
+                .unwrap_or(30)
+                .clamp(1, 64) as usize;
+            let elements = backend.inspect_ui(max_elements)?;
+            Ok(json!({ "elements": elements, "count": elements.len() }))
+        }
         other => Err(PlatformError::UnknownAction(other.to_string())),
     }
 }

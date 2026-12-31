@@ -16,8 +16,8 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
-    ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CAPTUREBLT, DIB_RGB_COLORS,
-    HBITMAP, HDC, SRCCOPY,
+    ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC,
+    SRCCOPY,
 };
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
@@ -54,7 +54,7 @@ use crate::terminal::{TerminalExecOutput, TerminalManager};
 use crate::{
     filter_and_sort_apps, interpolate_segment, match_text_score, AppEntry, CapturedFrame,
     CommandOutput, DirEntryInfo, MouseButton, PlatformBackend, PlatformError, PlatformInfo,
-    ScrollDir, WindowInfo,
+    ScrollDir, UiElementInfo, WindowInfo,
 };
 
 /// Win32 ABI constant for UTF-16 clipboard text (avoids pulling `Win32_System_Ole`).
@@ -669,6 +669,7 @@ impl PlatformBackend for WindowsPlatform {
             return Err(PlatformError::Capture("SelectObject returned null".into()));
         }
 
+        // Plain SRCCOPY avoids DWM layered-window composition stalls caused by CAPTUREBLT on Windows 11.
         let blt_ok = unsafe {
             BitBlt(
                 mem_dc.0,
@@ -679,7 +680,7 @@ impl PlatformBackend for WindowsPlatform {
                 screen_dc.0,
                 vx,
                 vy,
-                SRCCOPY | CAPTUREBLT,
+                SRCCOPY,
             )
         };
         if blt_ok == 0 {
@@ -1193,5 +1194,52 @@ impl PlatformBackend for WindowsPlatform {
             ));
         }
         Ok(filter_and_sort_apps(cached_windows_apps(), query))
+    }
+
+    fn inspect_ui(&self, max_elements: usize) -> Result<Vec<UiElementInfo>, PlatformError> {
+        let hwnd = unsafe { GetForegroundWindow() } as usize;
+        if hwnd == 0 {
+            return Ok(Vec::new());
+        }
+        let (vx, vy, vw, vh) = virtual_screen_bounds();
+        let sw = vw.max(1);
+        let sh = vh.max(1);
+        let limit = max_elements.clamp(1, 50);
+        let ps = format!(
+            "Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes; \
+             $root=[System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]{hwnd}); \
+             if(-not $root){{ '[]'; exit }}; \
+             $cond=[System.Windows.Automation.Condition]::TrueCondition; \
+             $nodes=$root.FindAll([System.Windows.Automation.TreeScope]::Descendants,$cond); \
+             $out=@(); \
+             foreach($n in $nodes){{ \
+               if($out.Count -ge {limit}){{ break }}; \
+               try{{ \
+                 $name=$n.Current.Name; if([string]::IsNullOrWhiteSpace($name)){{ continue }}; \
+                 $ct=$n.Current.ControlType.ProgrammaticName -replace '^ControlType\\.',''; \
+                 if($ct -notin @('Button','Edit','ComboBox','MenuItem','TabItem','ListItem','CheckBox','RadioButton','Slider','Hyperlink')){{ continue }}; \
+                 $r=$n.Current.BoundingRectangle; \
+                 if($r.IsEmpty -or $r.Width -lt 4 -or $r.Height -lt 4){{ continue }}; \
+                 $x0=[math]::Max(0,[math]::Min(1000,[int][math]::Round((($r.Left-({vx}))/{sw}.0)*1000))); \
+                 $y0=[math]::Max(0,[math]::Min(1000,[int][math]::Round((($r.Top-({vy}))/{sh}.0)*1000))); \
+                 $x1=[math]::Max(0,[math]::Min(1000,[int][math]::Round((($r.Right-({vx}))/{sw}.0)*1000))); \
+                 $y1=[math]::Max(0,[math]::Min(1000,[int][math]::Round((($r.Bottom-({vy}))/{sh}.0)*1000))); \
+                 $out += [pscustomobject]@{{name=$name.Trim();control_type=$ct;norm_rect=@($x0,$y0,$x1,$y1)}} \
+               }}catch{{}} \
+             }}; \
+             $out | ConvertTo-Json -Compress"
+        );
+        let res = run_shell_command(&format!("powershell -NoProfile -Command \"{}\"", ps.replace('"', "\\\"")), 2500)?;
+        let raw = res.stdout.trim();
+        if raw.is_empty() || raw == "null" {
+            return Ok(Vec::new());
+        }
+        if raw.starts_with('[') {
+            Ok(serde_json::from_str::<Vec<UiElementInfo>>(raw).unwrap_or_default())
+        } else if raw.starts_with('{') {
+            Ok(serde_json::from_str::<UiElementInfo>(raw).into_iter().collect())
+        } else {
+            Ok(Vec::new())
+        }
     }
 }
