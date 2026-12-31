@@ -1661,70 +1661,66 @@ impl ParadoxApp {
 
                 ui.add_space(6.0);
 
-                // Compact input row with reserved button widths (zero clipping)
+                // Compact input row: right-to-left layout guarantees Stop/Mic/Send NEVER clip even when Mic says "Thinking".
                 ui.horizontal(|ui| {
-                    let row_w = ui.available_width();
-                    let spacing = ui.spacing().item_spacing.x;
-                    let stop_w = 42.0_f32;
-                    let mic_w = 46.0_f32;
-                    let send_w = 46.0_f32;
-                    let input_w = (row_w - stop_w - mic_w - send_w - spacing * 3.0).max(90.0);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let stop_btn = egui::Button::new(
+                            RichText::new("Stop").small().strong().color(ACCENT_RED),
+                        )
+                        .fill(BG_RED_TINT)
+                        .stroke(Stroke::new(1.0_f32, ACCENT_RED.gamma_multiply(0.5)))
+                        .corner_radius(CornerRadius::same(8))
+                        .min_size(egui::vec2(42.0, 26.0));
+                        if ui.add(stop_btn).clicked() {
+                            self.state.chat_busy = false;
+                            self.worker.send(UiCommand::SendBargeIn {
+                                reason: "orb_stop_button".into(),
+                            });
+                        }
 
-                    let resp = ui.add(
-                        egui::TextEdit::singleline(&mut self.state.prompt_input)
-                            .desired_width(input_w)
-                            .hint_text("Message Paradox…"),
-                    );
-                    let focused = resp.has_focus();
-                    if focused != self.state.prompt_focused {
-                        self.state.prompt_focused = focused;
-                        self.worker.send(UiCommand::SetTypingActive(focused));
-                    }
-                    let send_btn = egui::Button::new(
-                        RichText::new(if self.state.chat_busy { "…" } else { "Send" })
-                            .small()
-                            .strong()
-                            .color(Color32::WHITE),
-                    )
-                    .fill(ACCENT_CYAN)
-                    .corner_radius(CornerRadius::same(8))
-                    .min_size(egui::vec2(send_w, 26.0));
-                    let send_clicked = ui.add_enabled(!self.state.chat_busy, send_btn).clicked();
+                        let mic_btn = voice_mic_button_sized(
+                            self.state.voice_state,
+                            time_s,
+                            [46.0, 26.0],
+                        );
+                        if ui.add(mic_btn).clicked() {
+                            self.toggle_voice_record();
+                        }
 
-                    let mic_btn = voice_mic_button_sized(
-                        self.state.voice_state,
-                        time_s,
-                        [mic_w, 26.0],
-                    );
-                    if ui.add(mic_btn).clicked() {
-                        self.toggle_voice_record();
-                    }
+                        let send_btn = egui::Button::new(
+                            RichText::new(if self.state.chat_busy { "…" } else { "Send" })
+                                .small()
+                                .strong()
+                                .color(Color32::WHITE),
+                        )
+                        .fill(ACCENT_CYAN)
+                        .corner_radius(CornerRadius::same(8))
+                        .min_size(egui::vec2(46.0, 26.0));
+                        let send_clicked = ui.add_enabled(!self.state.chat_busy, send_btn).clicked();
 
-                    let stop_btn = egui::Button::new(
-                        RichText::new("Stop").small().strong().color(ACCENT_RED),
-                    )
-                    .fill(BG_RED_TINT)
-                    .stroke(Stroke::new(1.0_f32, ACCENT_RED.gamma_multiply(0.5)))
-                    .corner_radius(CornerRadius::same(8))
-                    .min_size(egui::vec2(stop_w, 26.0));
-                    if ui.add(stop_btn).clicked() {
-                        self.state.chat_busy = false;
-                        self.worker.send(UiCommand::SendBargeIn {
-                            reason: "orb_stop_button".into(),
-                        });
-                    }
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut self.state.prompt_input)
+                                .desired_width(ui.available_width().max(80.0))
+                                .hint_text("Message Paradox…"),
+                        );
+                        let focused = resp.has_focus();
+                        if focused != self.state.prompt_focused {
+                            self.state.prompt_focused = focused;
+                            self.worker.send(UiCommand::SetTypingActive(focused));
+                        }
 
-                    let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                    if (enter || send_clicked)
-                        && !self.state.chat_busy
-                        && !self.state.prompt_input.trim().is_empty()
-                    {
-                        let msg = std::mem::take(&mut self.state.prompt_input);
-                        self.state.chat_busy = true;
-                        self.state.last_caption = msg.clone();
-                        self.state.push_log(LogLevel::Info, "You", msg.clone());
-                        self.worker.send(UiCommand::SendChat { message: msg });
-                    }
+                        let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                        if (enter || send_clicked)
+                            && !self.state.chat_busy
+                            && !self.state.prompt_input.trim().is_empty()
+                        {
+                            let msg = std::mem::take(&mut self.state.prompt_input);
+                            self.state.chat_busy = true;
+                            self.state.last_caption = msg.clone();
+                            self.state.push_log(LogLevel::Info, "You", msg.clone());
+                            self.worker.send(UiCommand::SendChat { message: msg });
+                        }
+                    });
                 });
             });
     }

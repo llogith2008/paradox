@@ -32,6 +32,7 @@ from PIL import Image
 
 from paradox.planner.ril import StreamingRILParser, parse_ril_command
 from paradox.tools.vision_tools import (
+    annotate_coordinate_grid,
     compute_frame_diff_info,
     detect_canvas_bounds,
     extract_delta_roi,
@@ -269,19 +270,20 @@ class SkydiveCursorAgent:
             f"Goal: {goal}\n"
             "Done so far:\n" + ("\n".join(hist_lines) if hist_lines else "(nothing yet)") + stall + "\n\n"
             "Reply ONLY with 1-4 PARADOX-RIL commands. Coordinates are normalized 0..1000 "
-            "(0,0 top-left; 1000,1000 bottom-right):\n"
+            "(read the cyan 0..1000 ruler ticks on the top and left edges of the image for exact positions!):\n"
             "«click x,y» «dclick x,y» «rclick x,y» «move x,y» «drag x1,y1 x2,y2» "
             "«draw x1,y1 x2,y2 x3,y3 ...» «type \"text\"» «type! \"text then Enter\"» «key ctrl+s» "
             "«scroll down 3» «wait 300» «open mspaint» «done \"what is now visible\"»\n"
             "Rules:\n"
             f"- {launch_hint}\n"
-            "- Drawing apps (MS Paint / canvas): FIRST check the exact white canvas rectangle on screen "
-            "(ignore dark gray margins outside the white paper!) and keep EVERY draw/drag coordinate strictly inside "
-            "the white canvas with >=30 margin from each edge. Batch multiple strokes in ONE reply using «draw» "
-            "(e.g. walls + roof together: «draw 380,620 380,450 560,450 560,620 380,620» «draw 370,450 470,340 570,450») "
-            "so a house finishes in 2-4 turns total instead of 12+ turns. Press «key esc» to commit a shape before switching tools.\n"
-            "- Batch obvious sequences (click a field then type) in one reply.\n"
-            "- Say «done \"...\"» ONLY after visually verifying every requested element is visible inside the canvas."
+            "- Drawing/Coloring in Paint: FIRST check the white canvas bounds and cyan ruler ticks. Keep ALL draw/drag "
+            "points strictly inside the white canvas with >=30 margin. To COLOR inside a closed shape, click the Fill/Bucket "
+            "tool + desired color swatch, then click INSIDE the shape (do NOT drag messy lines across it!). "
+            "Press «key esc» to commit a shape before switching tools.\n"
+            "- Messaging apps (WhatsApp/Slack/etc.): click the message input box (e.g. 'Type a message'), then «type! \"msg\"» "
+            "to type AND press Enter to send.\n"
+            "- NEVER put «done» in the same reply as actions — execute actions first, inspect the next screenshot, and ONLY "
+            "output «done \"...\"» alone on a verification turn once the result is visibly confirmed on screen."
         )
 
     async def _fetch_ui_hint(self, device_id: str | None) -> str:
@@ -291,13 +293,13 @@ class SkydiveCursorAgent:
             return ""
         try:
             res = await self.node_bridge.call_tool(
-                device_id, "inspect_ui", {"max_elements": 30}, timeout_s=2.0, confirmed=True
+                device_id, "inspect_ui", {"max_elements": 55}, timeout_s=2.5, confirmed=True
             )
             if not res.get("ok"):
                 return ""
             elems = (res.get("data") or {}).get("elements") or []
             parts: list[str] = []
-            for el in elems[:24]:
+            for el in elems[:48]:
                 name = str(el.get("name") or "").strip()[:24]
                 r = el.get("norm_rect")
                 if name and isinstance(r, list) and len(r) == 4:
@@ -523,7 +525,10 @@ class SkydiveCursorAgent:
                 and no_change_streak == 0
                 and not reject_done_note
             )
-            frame_for_vlm = pending_roi_bytes if use_roi else raw
+            frame_for_vlm = annotate_coordinate_grid(
+                pending_roi_bytes if use_roi else raw,
+                roi_norm=pending_roi_norm if use_roi else None,
+            )
             roi_for_prompt = pending_roi_norm if use_roi else None
 
             prompt = self._build_prompt(
@@ -641,32 +646,11 @@ class SkydiveCursorAgent:
                 },
             )
 
+            # Golden rule of closed-loop verification: if the model emitted actions AND «done» in the
+            # same turn, do NOT finish yet — let the next iteration inspect the post-action screenshot first!
             if out["done_summary"] is not None:
-                if changed_steps == 0:
-                    if done_rejects < 1:
-                        done_rejects += 1
-                        reject_done_note = "Previous action produced 0 visible pixel changes; do not claim done yet."
-                        continue
-                    return {
-                        "ok": False,
-                        "goal": goal,
-                        "done": False,
-                        "error": "No visible pixel change occurred on screen; refusing to report false completion.",
-                        "steps": history,
-                        "elapsed_ms": _elapsed(),
-                        "provider": out["provider"],
-                    }
-                summary = out["done_summary"] or f"Completed '{goal}' via cursor control."
-                await self._emit(on_step, {"step": step_idx, "max_steps": clamped_steps, "text": f"✔ {summary}"})
-                return {
-                    "ok": True,
-                    "goal": goal,
-                    "done": True,
-                    "summary": summary,
-                    "steps": history,
-                    "elapsed_ms": _elapsed(),
-                    "provider": out["provider"],
-                }
+                pending_roi_bytes = None
+                pending_roi_norm = None
 
             if not changed and sig_counts[sig] >= 3:
                 return {

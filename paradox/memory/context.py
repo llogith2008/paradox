@@ -65,7 +65,10 @@ _FAST_MEDIA_RE = re.compile(
     re.IGNORECASE,
 )
 _FAST_OPEN_APP_RE = re.compile(r"^(?:open|launch|start)\s+([a-zA-Z0-9 ._-]{2,28})[.!?]*$", re.IGNORECASE)
-_FAST_CURSOR_OPEN_RE = re.compile(r"^(?:open|launch|start)\s+.{2,110}$", re.IGNORECASE)
+_FAST_CURSOR_OPEN_RE = re.compile(
+    r"^(?:(?:ok|okay|now|next|then|please|also|hey|can\s+you)\s+)*(?:open|launch|start)\s+.{2,110}$",
+    re.IGNORECASE,
+)
 _FAST_CURSOR_GUI_RE = re.compile(
     r"^(?:in\s+(?:that|it|this|paint|chrome|edge|browser|there)\s+)?"
     r"(?:please\s+|now\s+|try\s+to\s+|go\s+ahead\s+and\s+)*"

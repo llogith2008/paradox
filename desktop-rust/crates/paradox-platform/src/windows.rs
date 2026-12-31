@@ -1204,7 +1204,7 @@ impl PlatformBackend for WindowsPlatform {
         let (vx, vy, vw, vh) = virtual_screen_rect();
         let sw = vw.max(1);
         let sh = vh.max(1);
-        let limit = max_elements.clamp(1, 50);
+        let limit = max_elements.clamp(1, 64);
         let ps = format!(
             "Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes; \
              $root=[System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]{hwnd}); \
@@ -1217,7 +1217,7 @@ impl PlatformBackend for WindowsPlatform {
                try{{ \
                  $name=$n.Current.Name; if([string]::IsNullOrWhiteSpace($name)){{ continue }}; \
                  $ct=$n.Current.ControlType.ProgrammaticName -replace '^ControlType\\.',''; \
-                 if($ct -notin @('Button','Edit','ComboBox','MenuItem','TabItem','ListItem','CheckBox','RadioButton','Slider','Hyperlink')){{ continue }}; \
+                 if($ct -notin @('Button','SplitButton','Edit','Document','ComboBox','MenuItem','TabItem','ListItem','CheckBox','RadioButton','Slider','Hyperlink')){{ continue }}; \
                  $r=$n.Current.BoundingRectangle; \
                  if($r.IsEmpty -or $r.Width -lt 4 -or $r.Height -lt 4){{ continue }}; \
                  $x0=[math]::Max(0,[math]::Min(1000,[int][math]::Round((($r.Left-({vx}))/{sw}.0)*1000))); \

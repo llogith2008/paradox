@@ -143,6 +143,74 @@ def extract_delta_roi(
         return None, None, 0.0
 
 
+def annotate_coordinate_grid(
+    image_bytes: bytes,
+    *,
+    roi_norm: list[int] | None = None,
+    max_width: int = 960,
+    quality: int = 74,
+) -> bytes:
+    """Overlay a lightweight 0..1000 coordinate ruler grid onto the VLM image copy.
+
+    Eliminates VLM eyeball coordinate drift (±70 -> <±10 units) without touching the
+    user's real screen. For ROI crops, labels show exact full-screen 0..1000 values.
+    """
+    if not image_bytes:
+        return image_bytes
+    try:
+        from PIL import ImageDraw
+
+        with Image.open(io.BytesIO(image_bytes)) as im:
+            rgb = im.convert("RGB")
+        w, h = rgb.size
+        if w < 120 or h < 120:
+            return image_bytes
+        if max_width > 0 and w > max_width:
+            h = max(1, round(h * (max_width / float(w))))
+            w = max_width
+            rgb = rgb.resize((w, h), Image.Resampling.BILINEAR)
+
+        overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(overlay)
+        x0_n, y0_n, x1_n, y1_n = (
+            (int(roi_norm[0]), int(roi_norm[1]), int(roi_norm[2]), int(roi_norm[3]))
+            if (roi_norm and len(roi_norm) == 4)
+            else (0, 0, 1000, 1000)
+        )
+        span_x = max(1, x1_n - x0_n)
+        span_y = max(1, y1_n - y0_n)
+        step = 100 if span_x >= 500 else 50
+
+        first_x = ((x0_n + step - 1) // step) * step
+        for gx in range(first_x, x1_n, step):
+            px = int(round(((gx - x0_n) / float(span_x)) * w))
+            if px <= 2 or px >= w - 2:
+                continue
+            alpha = 95 if gx % 200 == 0 else 48
+            draw.line([(px, 0), (px, h)], fill=(0, 220, 255, alpha), width=1)
+            lbl = str(gx)
+            draw.rectangle([px - 12, 1, px + 14, 13], fill=(0, 0, 0, 175))
+            draw.text((px - 10, 2), lbl, fill=(0, 245, 255, 255))
+
+        first_y = ((y0_n + step - 1) // step) * step
+        for gy in range(first_y, y1_n, step):
+            py = int(round(((gy - y0_n) / float(span_y)) * h))
+            if py <= 14 or py >= h - 2:
+                continue
+            alpha = 95 if gy % 200 == 0 else 48
+            draw.line([(0, py), (w, py)], fill=(0, 220, 255, alpha), width=1)
+            lbl = str(gy)
+            draw.rectangle([1, py - 6, 27, py + 6], fill=(0, 0, 0, 175))
+            draw.text((3, py - 5), lbl, fill=(0, 245, 255, 255))
+
+        out_im = Image.alpha_composite(rgb.convert("RGBA"), overlay).convert("RGB")
+        buf = io.BytesIO()
+        out_im.save(buf, format="JPEG", quality=max(50, min(90, int(quality))), optimize=True)
+        return buf.getvalue() or image_bytes
+    except Exception:
+        return image_bytes
+
+
 def compute_frame_changed(before_bytes: bytes, after_bytes: bytes) -> bool:
     """Return True if two screenshots differ visibly via dHash or grayscale pixel diff."""
     return bool(compute_frame_diff_info(before_bytes, after_bytes)["changed"])

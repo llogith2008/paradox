@@ -433,4 +433,14 @@ def test_flashcua_ril_streaming_and_device_reuse(tmp_path: Any, monkeypatch: pyt
     bad = asyncio.run(SkydiveCursorAgent(router=_LyingRouter(), node_bridge=nb_flat).run_goal("draw a house", max_steps=3))
     assert bad["ok"] is False and "No visible pixel change" in bad["error"]
 
+    # 9. "next open whatsapp ..." routes to SKYDIVE_CURSOR_TASK & coordinate grid annotates cleanly
+    fp4 = _match_fast_path_plan('next open whatsapp and send hai to "LOGITH V"')
+    assert fp4 is not None and fp4["steps"][0]["tool"] == "SKYDIVE_CURSOR_TASK"
+    from paradox.tools.vision_tools import annotate_coordinate_grid
+
+    grid_bytes = annotate_coordinate_grid(a_buf.getvalue(), max_width=960)
+    assert grid_bytes and grid_bytes != a_buf.getvalue()
+    with Image.open(io.BytesIO(grid_bytes)) as gim:
+        assert gim.size == (960, 960)
+
 
