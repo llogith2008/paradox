@@ -264,9 +264,18 @@ def test_modal_qwen_provider_and_skydive_cursor_loop(monkeypatch: pytest.MonkeyP
     assert fp is not None and fp["steps"][0]["tool"] == "SKYDIVE_CURSOR_TASK"
 
     # 3. SkydiveCursorAgent runs closed-loop click/batch -> done
+    import io
+    from PIL import Image
+
+    b0, b1 = io.BytesIO(), io.BytesIO()
+    Image.new("RGB", (64, 64), (20, 20, 20)).save(b0, format="JPEG")
+    Image.new("RGB", (64, 64), (220, 220, 220)).save(b1, format="JPEG")
+    shots = iter([b0.getvalue(), b1.getvalue(), b1.getvalue()])
     nb = _StubNodeBridge()
+
     async def _fake_shot(**kwargs: Any):
-        return (True, b"\xff\xd8\xff\xd9", 1920, 1080, "live_stream:test", None)
+        return (True, next(shots, b1.getvalue()), 1920, 1080, "live_stream:test", None)
+
     nb.screenshot_bytes = _fake_shot  # type: ignore[attr-defined]
 
     replies = iter([
@@ -307,12 +316,18 @@ def test_flashcua_ril_streaming_and_device_reuse(tmp_path: Any, monkeypatch: pyt
     assert fp is not None and fp["steps"][0]["args"]["max_steps"] == 16
 
     # 3. Streaming RIL dispatch + fused capture_after + Win+R launch + draw_path + live progress
+    import io
+    from PIL import Image
+
+    b_before, b_after = io.BytesIO(), io.BytesIO()
+    Image.new("RGB", (64, 64), (25, 25, 25)).save(b_before, format="JPEG")
+    Image.new("RGB", (64, 64), (235, 235, 235)).save(b_after, format="JPEG")
     nb = _StubNodeBridge()
     capture_flags: list[bool] = []
-    fake_jpg_b64 = base64.b64encode(b"\xff\xd8\xff\xe0\x00\x10JFIF\xff\xd9").decode("ascii")
+    fake_jpg_b64 = base64.b64encode(b_after.getvalue()).decode("ascii")
 
     async def _fake_shot(**kwargs: Any):
-        return (True, b"\xff\xd8\xff\xd9", 1000, 1000, "live_stream:test", None)
+        return (True, b_before.getvalue(), 1000, 1000, "live_stream:test", None)
 
     async def _fake_batch(steps: list[dict[str, Any]], **kwargs: Any):
         nb.batch_calls.append(list(steps))
