@@ -384,29 +384,55 @@ impl UiaWorker {
     fn spawn() -> Option<Self> {
         let script = concat!(
             "Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes; ",
-            "while($null -ne ($line=[Console]::In.ReadLine())){ ",
+            "if(-not ('ParadoxUia.Native' -as [type])){ ",
+            "  try { Add-Type -Namespace ParadoxUia -Name Native -MemberDefinition '[DllImport(\"user32.dll\", CharSet=CharSet.Unicode)] public static extern IntPtr FindWindowW(string cls, string title);' } catch {} ",
+            "}; ",
+            "$vis = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::IsOffscreenProperty, $false); ",
+            "$cts = @('Button','SplitButton','Edit','Document','ComboBox','MenuItem','TabItem','ListItem','CheckBox','RadioButton','Slider','Hyperlink'); ",
+            "[System.Windows.Automation.Condition[]]$typeConds = @($cts | ForEach-Object { New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::$_ ) }); ",
+            "$orCond = New-Object System.Windows.Automation.OrCondition($typeConds); ",
+            "$cond = New-Object System.Windows.Automation.AndCondition($vis, $orCond); ",
+            "function Collect-Uia($h, $cap, $vx, $vy, $sw, $sh, $out, $seen){ ",
+            "  if($h -eq [IntPtr]::Zero -or $out.Count -ge $cap){ return }; ",
             "  try{ ",
-            "    $p=$line -split ' '; if($p.Count -lt 6){ [Console]::Out.WriteLine('[]'); [Console]::Out.Flush(); continue }; ",
-            "    $hwnd=[IntPtr]([int64]$p[0]); $lim=[int]$p[1]; $vx=[double]$p[2]; $vy=[double]$p[3]; $sw=[double]$p[4]; $sh=[double]$p[5]; ",
-            "    $root=[System.Windows.Automation.AutomationElement]::FromHandle($hwnd); ",
-            "    if(-not $root){ [Console]::Out.WriteLine('[]'); [Console]::Out.Flush(); continue }; ",
-            "    $nodes=$root.FindAll([System.Windows.Automation.TreeScope]::Descendants,[System.Windows.Automation.Condition]::TrueCondition); ",
-            "    $out=@(); ",
+            "    $root=[System.Windows.Automation.AutomationElement]::FromHandle($h); ",
+            "    if(-not $root){ return }; ",
+            "    $nodes=$root.FindAll([System.Windows.Automation.TreeScope]::Descendants,$cond); ",
             "    foreach($n in $nodes){ ",
-            "      if($out.Count -ge $lim){ break }; ",
+            "      if($out.Count -ge $cap){ break }; ",
             "      try{ ",
             "        $name=$n.Current.Name; if([string]::IsNullOrWhiteSpace($name)){ continue }; ",
             "        $ct=$n.Current.ControlType.ProgrammaticName -replace '^ControlType\\.',''; ",
-            "        if($ct -notin @('Button','SplitButton','Edit','Document','ComboBox','MenuItem','TabItem','ListItem','CheckBox','RadioButton','Slider','Hyperlink')){ continue }; ",
             "        $r=$n.Current.BoundingRectangle; if($r.IsEmpty -or $r.Width -lt 4 -or $r.Height -lt 4){ continue }; ",
             "        $x0=[math]::Max(0,[math]::Min(1000,[int][math]::Round((($r.Left-$vx)/$sw)*1000))); ",
             "        $y0=[math]::Max(0,[math]::Min(1000,[int][math]::Round((($r.Top-$vy)/$sh)*1000))); ",
             "        $x1=[math]::Max(0,[math]::Min(1000,[int][math]::Round((($r.Right-$vx)/$sw)*1000))); ",
             "        $y1=[math]::Max(0,[math]::Min(1000,[int][math]::Round((($r.Bottom-$vy)/$sh)*1000))); ",
-            "        $out += [pscustomobject]@{name=$name.Trim();control_type=$ct;norm_rect=@($x0,$y0,$x1,$y1)} ",
+            "        $k=\"$([int](($x0+$x1)/16))_$([int](($y0+$y1)/16))\"; ",
+            "        if(-not $seen.Add($k)){ continue }; ",
+            "        $out.Add([pscustomobject]@{name=$name.Trim();control_type=$ct;norm_rect=@($x0,$y0,$x1,$y1)}) ",
             "      }catch{} ",
+            "    } ",
+            "  }catch{} ",
+            "}; ",
+            "while($null -ne ($line=[Console]::In.ReadLine())){ ",
+            "  try{ ",
+            "    $p=$line -split ' '; if($p.Count -lt 6){ [Console]::Out.WriteLine('[]'); [Console]::Out.Flush(); continue }; ",
+            "    $hwnd=[IntPtr]([int64]$p[0]); $lim=[int]$p[1]; $vx=[double]$p[2]; $vy=[double]$p[3]; $sw=[double]$p[4]; $sh=[double]$p[5]; ",
+            "    $out = New-Object 'System.Collections.Generic.List[object]'; ",
+            "    $seen = New-Object 'System.Collections.Generic.HashSet[string]'; ",
+            "    $fgLim = [math]::Max(1, $lim - 16); ",
+            "    Collect-Uia $hwnd $fgLim $vx $vy $sw $sh $out $seen; ",
+            "    $fgCount = $out.Count; ",
+            "    if('ParadoxUia.Native' -as [type]){ ",
+            "      $tb = [ParadoxUia.Native]::FindWindowW('Shell_TrayWnd', $null); ",
+            "      if($tb -ne [IntPtr]::Zero -and $tb -ne $hwnd){ Collect-Uia $tb ([math]::Min($lim, $out.Count + 16)) $vx $vy $sw $sh $out $seen }; ",
+            "      if($fgCount -lt 6 -and $out.Count -lt $lim){ ",
+            "        $pm = [ParadoxUia.Native]::FindWindowW('Progman', $null); ",
+            "        if($pm -ne [IntPtr]::Zero -and $pm -ne $hwnd){ Collect-Uia $pm $lim $vx $vy $sw $sh $out $seen } ",
+            "      } ",
             "    }; ",
-            "    $json = if($out.Count -eq 0){ '[]' } elseif($out.Count -eq 1){ '[' + ($out | ConvertTo-Json -Compress) + ']' } else { $out | ConvertTo-Json -Compress }; ",
+            "    $json = if($out.Count -eq 0){ '[]' } elseif($out.Count -eq 1){ '[' + ($out[0] | ConvertTo-Json -Compress) + ']' } else { $out | ConvertTo-Json -Compress }; ",
             "    [Console]::Out.WriteLine($json); [Console]::Out.Flush() ",
             "  }catch{ [Console]::Out.WriteLine('[]'); [Console]::Out.Flush() } ",
             "}"
@@ -1335,7 +1361,7 @@ impl PlatformBackend for WindowsPlatform {
         let (vx, vy, vw, vh) = virtual_screen_rect();
         let sw = vw.max(1);
         let sh = vh.max(1);
-        let limit = max_elements.clamp(1, 64);
+        let limit = max_elements.clamp(1, 80);
 
         let mut guard = uia_worker().lock().unwrap_or_else(|e| e.into_inner());
         let mut raw_opt: Option<String> = None;
@@ -1381,7 +1407,7 @@ impl PlatformBackend for WindowsPlatform {
         if query.is_empty() || query.contains('\0') {
             return Err(PlatformError::InvalidArg("invalid UI control name".into()));
         }
-        let elements = self.inspect_ui(64)?;
+        let elements = self.inspect_ui(80)?;
         let q_low = query.to_ascii_lowercase();
         let best = elements
             .into_iter()

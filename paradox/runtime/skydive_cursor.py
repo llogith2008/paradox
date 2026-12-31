@@ -308,7 +308,7 @@ class SkydiveCursorAgent:
                 "if it missed your target, adjust directly from the crosshair."
             )
         if ui_hint:
-            ctx_bits.append(f"Foreground UI controls (0..1000 centers): {ui_hint}")
+            ctx_bits.append(f"Detected UI controls & Taskbar/Desktop apps ([id]Name): {ui_hint}")
         ctx_block = ("\n" + "\n".join(ctx_bits)) if ctx_bits else ""
         return (
             "You are PARADOX Skydive, a real-time CURSOR-ONLY computer-use agent.\n"
@@ -323,8 +323,10 @@ class SkydiveCursorAgent:
             "Rules:\n"
             f"- {launch_hint}\n"
             "- When a control has a yellow numbered tag [1], [2], ... on screen, use «click_id N» for instant 100% pixel-exact clicking!\n"
+            "- Taskbar & Desktop apps: ALWAYS use their yellow [N] tag («click_id N»), «click_ui \"App Name\"», or «open appname» — NEVER eyeball raw coordinates on the dense taskbar.\n"
             "- Prefer «click_id N» or «click_ui \"Control Name\"» for named buttons/tools/swatches (zero pixel drift!) "
             "and chain predictable UI bursts in one reply (e.g. «click_ui \"Fill with color\"» «click_ui \"Red\"» «click 480,550»).\n"
+            "- Media apps (Apple Music/Spotify/YouTube): a single click on a track row only selects it — DOUBLE-CLICK the track («dclick x,y») or click its Play button (▶). Before outputting «done», verify playback actually started (Play ▶ changed to Pause ❚❚ or the track timer/Now Playing bar changed); NEVER claim a song is playing if it is still paused.\n"
             "- Drawing/Coloring in Paint: FIRST check the white canvas bounds and cyan ruler ticks. Keep ALL draw/drag "
             "points strictly inside the white canvas with >=30 margin. To COLOR inside a closed shape, FIRST verify "
             "the Fill/Bucket tool (NOT Pencil!) is highlighted in Tools, then click the color swatch, then click INSIDE "
@@ -342,14 +344,14 @@ class SkydiveCursorAgent:
             return [], ""
         try:
             res = await self.node_bridge.call_tool(
-                device_id, "inspect_ui", {"max_elements": 40}, timeout_s=2.5, confirmed=True
+                device_id, "inspect_ui", {"max_elements": 60}, timeout_s=3.5, confirmed=True
             )
             if not res.get("ok"):
                 return [], ""
             raw_elems = (res.get("data") or {}).get("elements") or []
             elems: list[dict[str, Any]] = []
             parts: list[str] = []
-            for el in raw_elems[:40]:
+            for el in raw_elems[:60]:
                 if not isinstance(el, dict):
                     continue
                 name = str(el.get("name") or "").strip()[:28]

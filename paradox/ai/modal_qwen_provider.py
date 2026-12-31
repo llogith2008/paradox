@@ -21,11 +21,11 @@ from PIL import Image
 
 from paradox.ai.base import AIProvider, ChatMessage, ModelResponse, ProviderError
 
-# Downscale raw 1920x1080 frames to <=960px wide before sending to Qwen-VL.
-# Cuts visual input tokens ~4x (~2800 -> ~700 tokens/frame) while normalized
-# 0..1000 coordinates remain 100% invariant when mapped back to real screen px.
-VLM_MAX_WIDTH = int(os.environ.get("PARADOX_VLM_MAX_WIDTH", "960") or "960")
-VLM_JPEG_QUALITY = int(os.environ.get("PARADOX_VLM_JPEG_QUALITY", "72") or "72")
+# Downscale raw 1920x1080 frames to <=1280px wide before sending to Qwen-VL.
+# Cuts visual input tokens ~2.25x vs 1080p while keeping 24px ribbon/taskbar icons
+# crisp (~16x16px, >1 ViT patch) and preserving normalized 0..1000 coordinates.
+VLM_MAX_WIDTH = int(os.environ.get("PARADOX_VLM_MAX_WIDTH", "1280") or "1280")
+VLM_JPEG_QUALITY = int(os.environ.get("PARADOX_VLM_JPEG_QUALITY", "78") or "78")
 
 
 def downscale_image_for_vlm(

@@ -71,11 +71,44 @@ _FAST_CURSOR_OPEN_RE = re.compile(
 )
 _FAST_CURSOR_GUI_RE = re.compile(
     r"^(?:(?:ok|okay|now|next|then|please|also|hey|do\s+again|try\s+again|again|repeat)[\s,]+)*"
-    r"(?:in\s+(?:that|it|this|paint|chrome|edge|browser|there)[\s,]+)?"
+    r"(?:in\s+(?:that|it|this|paint|chrome|edge|browser|apple\s+music|spotify|youtube|whatsapp|there)[\s,]+)?"
     r"(?:please\s+|now\s+|try\s+to\s+|go\s+ahead\s+and\s+)*"
-    r"(?:draw|paint|sketch|colou?r|fill|click(?:\s+on)?|double[- ]?click|right[- ]?click|drag)\s+.+",
+    r"(?:draw|paint|sketch|colou?r|fill|click(?:\s+on)?|double[- ]?click|right[- ]?click|drag|"
+    r"play|pause|resume|skip|next|previous|chang+e|switch|search|find|select|scroll|type)\s+.+",
     re.IGNORECASE,
 )
+
+
+def _looks_like_hallucinated_action(cleaned: str, reply_text: str) -> tuple[bool, bool]:
+    """Detect replies that claim a file or GUI/media action succeeded without running any tool."""
+    wants_file_action = bool(
+        re.search(
+            r"\b(create|build|make|generate|save|CREATE_GAME_OR_APP|CREATE_WEBSITE|PROJECT_CREATE|WRITE_FILE)\b",
+            cleaned,
+            re.IGNORECASE,
+        )
+        and re.search(
+            r"\b(ready|saved|created|built|wrapped|downloads|index\.html|\.html)\b",
+            reply_text,
+            re.IGNORECASE,
+        )
+    )
+    wants_gui_action = bool(
+        re.search(
+            r"\b(draw|paint|sketch|colou?r|click|type|open|scroll|drag|move|select|press|close|resize|"
+            r"play|pause|chang+e|switch|search|find|send|message)\b",
+            cleaned,
+            re.IGNORECASE,
+        )
+        and re.search(
+            r"\b(drew|drawn|painted|clicked|opened|completed|ran through|all \d+ steps|visible on|verified|"
+            r"canvas|house|should be there|played|playing|now playing|searched|search box|results|"
+            r"player controls|song|playlist)\b",
+            reply_text,
+            re.IGNORECASE,
+        )
+    )
+    return wants_file_action, wants_gui_action
 
 
 def _match_fast_path_plan(text: str) -> dict[str, Any] | None:
@@ -480,30 +513,7 @@ class ConversationManager:
         task_dict: dict[str, Any] | None = None
         if self.planner is not None:
             plan = parse_plan_from_response(response.text)
-            wants_file_action = bool(
-                re.search(
-                    r"\b(create|build|make|generate|save|CREATE_GAME_OR_APP|CREATE_WEBSITE|PROJECT_CREATE|WRITE_FILE)\b",
-                    cleaned,
-                    re.IGNORECASE,
-                )
-                and re.search(
-                    r"\b(ready|saved|created|built|wrapped|downloads|index\.html|\.html)\b",
-                    response.text,
-                    re.IGNORECASE,
-                )
-            )
-            wants_gui_action = bool(
-                re.search(
-                    r"\b(draw|paint|sketch|colou?r|click|type|open|scroll|drag|move|select|press|close|resize)\b",
-                    cleaned,
-                    re.IGNORECASE,
-                )
-                and re.search(
-                    r"\b(drew|drawn|painted|clicked|opened|completed|ran through|all \d+ steps|visible on|verified|canvas|house|should be there)\b",
-                    response.text,
-                    re.IGNORECASE,
-                )
-            )
+            wants_file_action, wants_gui_action = _looks_like_hallucinated_action(cleaned, response.text)
             if plan is None and (wants_file_action or wants_gui_action):
                 nudge = ChatMessage(
                     role="user",
@@ -783,6 +793,33 @@ class ConversationManager:
         task_dict: dict[str, Any] | None = None
         final_text = full_text
         plan = parse_plan_from_response(full_text) if self.planner is not None else None
+        if self.planner is not None and plan is None and not is_plan_mode:
+            wants_file_action, wants_gui_action = _looks_like_hallucinated_action(cleaned, full_text)
+            if wants_gui_action and os.environ.get("PARADOX_CURSOR_FIRST", "").strip() == "1":
+                plan = {
+                    "goal": cleaned,
+                    "steps": [{"tool": "SKYDIVE_CURSOR_TASK", "args": {"goal": cleaned, "max_steps": 16}, "reason": "Anti-hallucination cursor execution"}],
+                }
+                yield {"type": "delta", "delta": "\n\n(Executing directly on screen now...)\n"}
+            elif wants_file_action or wants_gui_action:
+                nudge = ChatMessage(
+                    role="user",
+                    content=(
+                        "SYSTEM CHECK: You did NOT output a ```paradox-plan``` or <tool_call> block, so ZERO tools ran "
+                        "and NOTHING happened on the laptop. Do NOT pretend it succeeded or reuse past turns. "
+                        "Output ONLY the ```paradox-plan``` JSON now to actually execute the task."
+                    ),
+                )
+                try:
+                    retry_resp = await self.router.generate(
+                        system_prompt=system_prompt,
+                        messages=[*chat_messages, ChatMessage(role="assistant", content=full_text), nudge],
+                    )
+                    retry_plan = parse_plan_from_response(retry_resp.text)
+                    if retry_plan is not None:
+                        plan = retry_plan
+                except Exception:
+                    pass
         if self.planner is not None and plan is None and is_plan_mode:
             final_text = "Sorry, that action got cut off before it could run—please ask me again and I'll execute it directly."
             yield {"type": "delta", "delta": final_text}

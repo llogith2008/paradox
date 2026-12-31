@@ -194,8 +194,8 @@ def annotate_coordinate_grid(
     roi_norm: list[int] | None = None,
     cursor_norm: tuple[int, int] | None = None,
     som_elements: list[dict[str, Any]] | None = None,
-    max_width: int = 960,
-    quality: int = 74,
+    max_width: int = 1280,
+    quality: int = 78,
 ) -> bytes:
     """Overlay a lightweight 0..1000 coordinate ruler grid (+ optional cursor crosshair & Set-of-Mark tags)."""
     if not image_bytes:
@@ -249,7 +249,7 @@ def annotate_coordinate_grid(
         # Set-of-Mark (SoM) numbered tags over detected UIA / AT-SPI controls so VLMs can reply «click_id N»
         # with near-100% first-try accuracy instead of regressing raw pixel coordinates.
         if som_elements:
-            for idx, el in enumerate(som_elements[:40], start=1):
+            for idx, el in enumerate(som_elements[:60], start=1):
                 rect = el.get("norm_rect") if isinstance(el, dict) else None
                 if not isinstance(rect, (list, tuple)) or len(rect) != 4:
                     continue

@@ -173,3 +173,39 @@ def test_frame_delta_wait_for_change_and_delta_t() -> None:
     assert res["changed"] is True
     assert res["settled"] is True
     assert res["polls"] >= 3
+
+
+def test_cursor_first_media_routing_and_hallucination_guard(monkeypatch) -> None:
+    from paradox.memory.context import _looks_like_hallucinated_action, _match_fast_path_plan
+
+    monkeypatch.setenv("PARADOX_CURSOR_FIRST", "1")
+    for q in ("play some song da", "changge the one name song", "search for tamil hits"):
+        plan = _match_fast_path_plan(q)
+        assert plan is not None, q
+        assert plan["steps"][0]["tool"] == "SKYDIVE_CURSOR_TASK"
+
+    # Pure conversational question must NOT hijack cursor
+    assert _match_fast_path_plan("what is the capital of India?") is None
+
+    wf, wg = _looks_like_hallucinated_action(
+        "changge the one name song",
+        'Apple Music-la search panni "One Name" song-ah try pannom. Search box-la type panni, results vachirukku.',
+    )
+    assert wf is False and wg is True
+
+
+def test_annotate_coordinate_grid_1280_and_60_som_elements() -> None:
+    from paradox.tools.vision_tools import annotate_coordinate_grid
+
+    img = Image.new("RGB", (1920, 1080), (30, 30, 30))
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    elems = [
+        {"name": f"Btn{i}", "control_type": "Button", "norm_rect": [i * 15, 950, i * 15 + 12, 995]}
+        for i in range(60)
+    ]
+    out = annotate_coordinate_grid(buf.getvalue(), som_elements=elems)
+    assert out and out != buf.getvalue()
+    with Image.open(io.BytesIO(out)) as decoded:
+        assert decoded.size == (1280, 720)
+
