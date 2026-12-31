@@ -34,6 +34,7 @@ from paradox.planner.ril import StreamingRILParser, parse_ril_command
 from paradox.tools.vision_tools import (
     annotate_coordinate_grid,
     compute_frame_diff_info,
+    crop_zoom_around,
     detect_canvas_bounds,
     extract_delta_roi,
 )
@@ -86,6 +87,8 @@ def ril_step_to_cursor_item(step: dict[str, Any] | None) -> dict[str, Any] | Non
         }
     if tool == "CLICK_UI":
         return {"action": "click_ui", "name": a.get("name", "")}
+    if tool == "CLICK_ID":
+        return {"action": "click_id", "id": a.get("id")}
     if tool == "MOVE_MOUSE":
         return {"action": "move", "x": a.get("x"), "y": a.get("y")}
     if tool == "DRAG_MOUSE":
@@ -153,6 +156,8 @@ def _item_label(item: dict[str, Any]) -> str:
         return f"{act} {item.get('x')},{item.get('y')}"
     if act == "click_ui":
         return f"click_ui \"{item.get('name')}\""
+    if act == "click_id":
+        return f"click_id [{item.get('id')}]"
     if act == "drag":
         return f"drag {item.get('x1')},{item.get('y1')}→{item.get('x2')},{item.get('y2')}"
     if act == "draw":
@@ -175,6 +180,7 @@ class SkydiveCursorAgent:
     def __init__(self, *, router: Any, node_bridge: Any) -> None:
         self.router = router
         self.node_bridge = node_bridge
+        self._active_ui_elements: list[dict[str, Any]] = []
 
     # ------------------------------------------------------------------ frames
     async def _grab_frame(
@@ -311,12 +317,13 @@ class SkydiveCursorAgent:
             "Done so far:\n" + ("\n".join(hist_lines) if hist_lines else "(nothing yet)") + stall + "\n\n"
             "Reply ONLY with 1-4 PARADOX-RIL commands. Coordinates are normalized 0..1000 "
             "(read the cyan 0..1000 ruler ticks on the top and left edges of the image for exact positions!):\n"
-            "«click_ui \"Button Name\"» «click x,y» «dclick x,y» «rclick x,y» «move x,y» «drag x1,y1 x2,y2» "
+            "«click_id N» «click_ui \"Button Name\"» «click x,y» «dclick x,y» «rclick x,y» «move x,y» «drag x1,y1 x2,y2» "
             "«draw x1,y1 x2,y2 x3,y3 ...» «type \"text\"» «type! \"text then Enter\"» «key ctrl+s» "
             "«scroll down 3» «wait 300» «open mspaint» «done \"what is now visible\"»\n"
             "Rules:\n"
             f"- {launch_hint}\n"
-            "- Prefer «click_ui \"Control Name\"» for named buttons/tools/swatches (zero pixel drift, <40ms locally on the laptop!) "
+            "- When a control has a yellow numbered tag [1], [2], ... on screen, use «click_id N» for instant 100% pixel-exact clicking!\n"
+            "- Prefer «click_id N» or «click_ui \"Control Name\"» for named buttons/tools/swatches (zero pixel drift!) "
             "and chain predictable UI bursts in one reply (e.g. «click_ui \"Fill with color\"» «click_ui \"Red\"» «click 480,550»).\n"
             "- Drawing/Coloring in Paint: FIRST check the white canvas bounds and cyan ruler ticks. Keep ALL draw/drag "
             "points strictly inside the white canvas with >=30 margin. To COLOR inside a closed shape, FIRST verify "
@@ -328,29 +335,31 @@ class SkydiveCursorAgent:
             "output «done \"...\"» alone on a verification turn once the result is visibly confirmed on screen."
         )
 
-    async def _fetch_ui_hint(self, device_id: str | None) -> str:
-        """Best-effort Windows UIA foreground control summary (~120 tokens, 0 image tokens)."""
+    async def _fetch_ui_elements(self, device_id: str | None) -> tuple[list[dict[str, Any]], str]:
+        """Best-effort OS UIA / AT-SPI2 foreground controls for Set-of-Mark [N] tags & click_id."""
         has_cap = getattr(self.node_bridge, "session_has_capability", None)
         if not callable(has_cap) or not has_cap("inspect_ui", device_id=device_id):
-            return ""
+            return [], ""
         try:
             res = await self.node_bridge.call_tool(
-                device_id, "inspect_ui", {"max_elements": 55}, timeout_s=2.5, confirmed=True
+                device_id, "inspect_ui", {"max_elements": 40}, timeout_s=2.5, confirmed=True
             )
             if not res.get("ok"):
-                return ""
-            elems = (res.get("data") or {}).get("elements") or []
+                return [], ""
+            raw_elems = (res.get("data") or {}).get("elements") or []
+            elems: list[dict[str, Any]] = []
             parts: list[str] = []
-            for el in elems[:48]:
-                name = str(el.get("name") or "").strip()[:24]
+            for el in raw_elems[:40]:
+                if not isinstance(el, dict):
+                    continue
+                name = str(el.get("name") or "").strip()[:28]
                 r = el.get("norm_rect")
                 if name and isinstance(r, list) and len(r) == 4:
-                    cx = (int(r[0]) + int(r[2])) // 2
-                    cy = (int(r[1]) + int(r[3])) // 2
-                    parts.append(f"{name}[{cx},{cy}]")
-            return ", ".join(parts)
+                    elems.append(el)
+                    parts.append(f"[{len(elems)}]{name}")
+            return elems, ", ".join(parts)
         except Exception:
-            return ""
+            return [], ""
 
     # ------------------------------------------------------------------ execution helpers
     def _launch_steps(self, name: str, os_name: str) -> list[dict[str, Any]]:
@@ -539,7 +548,8 @@ class SkydiveCursorAgent:
         if not ok_f:
             return {"ok": False, "goal": goal, "error": err, "steps": history}
 
-        ui_hint = await self._fetch_ui_hint(device_id)
+        ui_elements, ui_hint = await self._fetch_ui_elements(device_id)
+        self._active_ui_elements = ui_elements
         wants_canvas = bool(re.search(r"\b(draw|paint|sketch|house|shape|canvas|colou?r)\b", goal, re.IGNORECASE))
         pending_roi_bytes: bytes | None = None
         pending_roi_norm: list[int] | None = None
@@ -561,8 +571,17 @@ class SkydiveCursorAgent:
             # Hybrid Global Anchor + Padded Delta ROI:
             # Refresh full global frame on step 1, every 4th step, drawing/toolbar tasks (which need
             # both the top ribbon and canvas simultaneously), or after any stall/rejection.
+            # Automatic 2x Coarse-to-Fine Zoom right after 1 missed click so tiny 20px icons
+            # are inspected at native resolution with a fine 50-unit micro-grid.
+            zoom_bytes: bytes | None = None
+            zoom_norm: list[int] | None = None
+            if no_change_streak == 1 and last_cursor_norm is not None:
+                zoom_bytes, zoom_norm = crop_zoom_around(raw, last_cursor_norm, radius_norm=160)
+
+            use_zoom = zoom_bytes is not None and zoom_norm is not None
             use_roi = (
-                not wants_canvas
+                not use_zoom
+                and not wants_canvas
                 and pending_roi_bytes is not None
                 and pending_roi_norm is not None
                 and step_idx > 1
@@ -570,12 +589,14 @@ class SkydiveCursorAgent:
                 and no_change_streak == 0
                 and not reject_done_note
             )
+            roi_for_prompt = zoom_norm if use_zoom else (pending_roi_norm if use_roi else None)
+            base_for_vlm = zoom_bytes if use_zoom else (pending_roi_bytes if use_roi else raw)
             frame_for_vlm = annotate_coordinate_grid(
-                pending_roi_bytes if use_roi else raw,
-                roi_norm=pending_roi_norm if use_roi else None,
+                base_for_vlm,
+                roi_norm=roi_for_prompt,
                 cursor_norm=last_cursor_norm,
+                som_elements=ui_elements,
             )
-            roi_for_prompt = pending_roi_norm if use_roi else None
 
             prompt = self._build_prompt(
                 goal,
@@ -680,9 +701,11 @@ class SkydiveCursorAgent:
             # Refresh foreground UIA controls right after launching an app or a major window transition
             # so Paint/WhatsApp buttons are available to Qwen immediately instead of stale pre-launch hints.
             if any(lbl.startswith("open ") for lbl in labels) or changed_frac > 0.25:
-                refreshed_ui = await self._fetch_ui_hint(device_id)
-                if refreshed_ui:
-                    ui_hint = refreshed_ui
+                ref_elems, ref_hint = await self._fetch_ui_elements(device_id)
+                if ref_elems:
+                    ui_elements = ref_elems
+                    self._active_ui_elements = ref_elems
+                    ui_hint = ref_hint
             detail = "; ".join(labels)
             history.append(
                 {
@@ -751,6 +774,18 @@ class SkydiveCursorAgent:
                 if not name:
                     return []
                 return [{"action": "click_ui", "args": {"name": name, "button": "left", "double": False}}]
+            if act == "click_id":
+                cid = int(item.get("id") or 0)
+                if not (1 <= cid <= len(self._active_ui_elements)):
+                    return []
+                el = self._active_ui_elements[cid - 1]
+                r = el.get("norm_rect")
+                if not isinstance(r, (list, tuple)) or len(r) != 4:
+                    return []
+                cx = (int(r[0]) + int(r[2])) // 2
+                cy = (int(r[1]) + int(r[3])) // 2
+                px, py = _norm_to_px(cx, w), _norm_to_px(cy, h)
+                return [{"action": "click", "args": {"x": px, "y": py, "button": "left", "double": False, "fast": True}}]
             if act == "move" and "x" in item and "y" in item:
                 return [{"action": "move_mouse", "args": {"x": _norm_to_px(item["x"], w), "y": _norm_to_px(item["y"], h)}}]
             if act == "drag" and all(k in item for k in ("x1", "y1", "x2", "y2")):

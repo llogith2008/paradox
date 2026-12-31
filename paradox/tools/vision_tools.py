@@ -144,19 +144,60 @@ def extract_delta_roi(
         return None, None, 0.0
 
 
+def crop_zoom_around(
+    image_bytes: bytes,
+    center_norm: tuple[int, int],
+    *,
+    radius_norm: int = 160,
+    max_width: int = 640,
+    quality: int = 80,
+) -> tuple[bytes | None, list[int] | None]:
+    """Crop a native-resolution zoomed patch around a normalized (0..1000) point.
+
+    Used for 2x coarse-to-fine micro-refinement after a missed click on small icons.
+    Returns ``(crop_jpeg_bytes, [x0_n, y0_n, x1_n, y1_n])``.
+    """
+    if not image_bytes or len(center_norm) != 2:
+        return None, None
+    try:
+        with Image.open(io.BytesIO(image_bytes)) as im:
+            rgb = im.convert("RGB")
+        w, h = rgb.size
+        if w < 100 or h < 100:
+            return None, None
+        cx, cy = int(center_norm[0]), int(center_norm[1])
+        r = max(60, min(400, int(radius_norm)))
+        x0_n = max(0, cx - r)
+        y0_n = max(0, cy - r)
+        x1_n = min(1000, cx + r)
+        y1_n = min(1000, cy + r)
+        if x1_n - x0_n < 40 or y1_n - y0_n < 40:
+            return None, None
+        px0 = max(0, int(round((x0_n / 1000.0) * w)))
+        py0 = max(0, int(round((y0_n / 1000.0) * h)))
+        px1 = min(w, int(round((x1_n / 1000.0) * w)))
+        py1 = min(h, int(round((y1_n / 1000.0) * h)))
+        crop = rgb.crop((px0, py0, px1, py1))
+        cw, ch = crop.size
+        if max_width > 0 and cw > max_width:
+            crop = crop.resize((max_width, max(1, round(ch * (max_width / float(cw))))), Image.Resampling.BILINEAR)
+        buf = io.BytesIO()
+        crop.save(buf, format="JPEG", quality=max(55, min(92, int(quality))), optimize=True)
+        return buf.getvalue(), [x0_n, y0_n, x1_n, y1_n]
+    except Exception:
+        return None, None
+
+
 def annotate_coordinate_grid(
     image_bytes: bytes,
     *,
     roi_norm: list[int] | None = None,
     cursor_norm: tuple[int, int] | None = None,
+    som_elements: list[dict[str, Any]] | None = None,
     max_width: int = 960,
     quality: int = 74,
 ) -> bytes:
-    """Overlay a lightweight 0..1000 coordinate ruler grid (+ optional cursor crosshair) onto the VLM image copy.
-
-    Eliminates VLM eyeball coordinate drift (±70 -> <±10 units) without touching the
-    user's real screen. For ROI crops, labels show exact full-screen 0..1000 values.
-    """
+    """Overlay a lightweight 0..1000 coordinate ruler grid (+ optional cursor crosshair & Set-of-Mark tags)."""
     if not image_bytes:
         return image_bytes
     try:
@@ -204,6 +245,28 @@ def annotate_coordinate_grid(
             lbl = str(gy)
             draw.rectangle([1, py - 6, 27, py + 6], fill=(0, 0, 0, 175))
             draw.text((3, py - 5), lbl, fill=(0, 245, 255, 255))
+
+        # Set-of-Mark (SoM) numbered tags over detected UIA / AT-SPI controls so VLMs can reply «click_id N»
+        # with near-100% first-try accuracy instead of regressing raw pixel coordinates.
+        if som_elements:
+            for idx, el in enumerate(som_elements[:40], start=1):
+                rect = el.get("norm_rect") if isinstance(el, dict) else None
+                if not isinstance(rect, (list, tuple)) or len(rect) != 4:
+                    continue
+                ex0, ey0, ex1, ey1 = (int(rect[0]), int(rect[1]), int(rect[2]), int(rect[3]))
+                if ex1 < x0_n or ex0 > x1_n or ey1 < y0_n or ey0 > y1_n:
+                    continue
+                bx0 = max(0, min(w - 1, int(round(((ex0 - x0_n) / float(span_x)) * w))))
+                by0 = max(0, min(h - 1, int(round(((ey0 - y0_n) / float(span_y)) * h))))
+                bx1 = max(bx0 + 1, min(w - 1, int(round(((ex1 - x0_n) / float(span_x)) * w))))
+                by1 = max(by0 + 1, min(h - 1, int(round(((ey1 - y0_n) / float(span_y)) * h))))
+                draw.rectangle([bx0, by0, bx1, by1], outline=(255, 200, 0, 185), width=1)
+                tag = str(idx)
+                tw = len(tag) * 6 + 4
+                tx = max(0, min(w - tw - 1, bx0))
+                ty = max(0, min(h - 12, by0))
+                draw.rectangle([tx, ty, tx + tw, ty + 11], fill=(0, 0, 0, 215))
+                draw.text((tx + 2, ty + 1), tag, fill=(255, 220, 40, 255))
 
         # Skydive-style live cursor feedback: draw a magenta crosshair at the last cursor position
         # so the VLM immediately sees whether the previous click landed on target or missed.

@@ -19,6 +19,7 @@ _SUPPORTED_VERBS = frozenset(
     {
         "click",
         "click_ui",
+        "click_id",
         "rclick",
         "dclick",
         "doubleclick",
@@ -84,6 +85,15 @@ def parse_ril_command(body: str) -> dict[str, Any] | None:
         if not target:
             return None
         return {"tool": "CLICK_UI", "args": {"name": target}, "reason": "RIL click_ui"}
+
+    if verb == "click_id":
+        raw_id = arg_str.strip().strip("[]")
+        if not re.fullmatch(r"\d+", raw_id):
+            return None
+        cid = int(raw_id)
+        if not (1 <= cid <= 200):
+            return None
+        return {"tool": "CLICK_ID", "args": {"id": cid}, "reason": "RIL click_id"}
 
     if verb in {"type", "type!"}:
         if not arg_str:
@@ -187,7 +197,7 @@ def ril_instructions() -> str:
     return (
         "\n- For ultra-fast single-step desktop reflexes (when NOT headless), you may output bare PARADOX-RIL "
         "commands on the very first character (much shorter/faster than JSON):\n"
-        "  «click 512,340» | «click_ui \"Save\"» | «rclick 512,340» | «dclick 512,340» | «type \"hello\"» | «type! \"search\"» | "
+        "  «click_id 14» | «click 512,340» | «click_ui \"Save\"» | «rclick 512,340» | «dclick 512,340» | «type \"hello\"» | «type! \"search\"» | "
         "«key ctrl+l» | «scroll down 3» | «move 512,340» | «drag 100,200 300,400» | «open chromium» | "
         "«url https://example.com» | «shot»\n"
         "  Use full ```paradox-plan``` JSON for complex multi-step DAGs or non-reflex tools."

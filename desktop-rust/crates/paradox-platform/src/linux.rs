@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use x11rb::connection::Connection;
 use x11rb::protocol::randr::ConnectionExt as RandrExt;
@@ -27,7 +27,7 @@ use crate::delta::encode_jpeg_rgb;
 use crate::{
     filter_and_sort_apps, interpolate_segment, match_text_score, AppEntry, CapturedFrame,
     CommandOutput, DirEntryInfo, MouseButton, PlatformBackend, PlatformError, PlatformInfo,
-    ScrollDir, WindowInfo,
+    ScrollDir, UiElementInfo, WindowInfo,
 };
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -35,6 +35,69 @@ const DRAG_STEP_DELAY: Duration = Duration::from_millis(6);
 const MAX_PATH_POINTS: usize = 500;
 const DESKTOP_MAX_DEPTH: usize = 2;
 const DESKTOP_MAX_ENTRIES: usize = 2_000;
+
+/// High-resolution sleep for smooth ~240+ Hz pointer gliding and reliable click holds.
+fn precise_sleep(dur: Duration) {
+    if dur.is_zero() {
+        return;
+    }
+    let deadline = Instant::now() + dur;
+    while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
+        if rem > Duration::from_millis(12) {
+            thread::sleep(rem - Duration::from_millis(12));
+        } else {
+            std::hint::spin_loop();
+        }
+    }
+}
+
+/// Smoothly glide the X11 pointer along a subtle quadratic Bezier arc with smoothstep easing.
+fn x11_glide_pointer(
+    conn: &RustConnection,
+    root: u32,
+    x: i32,
+    y: i32,
+) -> Result<(), PlatformError> {
+    let (sx, sy) = match conn.query_pointer(root).ok().and_then(|c| c.reply().ok()) {
+        Some(r) => (r.root_x as i32, r.root_y as i32),
+        None => (x, y),
+    };
+    let dx = (x - sx) as f64;
+    let dy = (y - sy) as f64;
+    let dist = (dx * dx + dy * dy).sqrt();
+    if dist > 20.0 {
+        let steps = ((dist / 36.0).round() as u32).clamp(14, 28);
+        let sign = if (x.wrapping_add(y)) & 1 == 0 { 1.0 } else { -1.0 };
+        let arc = (dist * 0.05).clamp(4.0, 22.0) * sign;
+        let nx = -dy / dist;
+        let ny = dx / dist;
+        let cx = sx as f64 + dx * 0.5 + nx * arc;
+        let cy = sy as f64 + dy * 0.5 + ny * arc;
+        for i in 1..=steps {
+            let (px, py) = if i == steps {
+                (x, y)
+            } else {
+                let t = i as f64 / steps as f64;
+                let e = t * t * (3.0 - 2.0 * t);
+                let u = 1.0 - e;
+                let bx = u * u * sx as f64 + 2.0 * u * e * cx + e * e * x as f64;
+                let by = u * u * sy as f64 + 2.0 * u * e * cy + e * e * y as f64;
+                (bx.round() as i32, by.round() as i32)
+            };
+            conn.xtest_fake_input(MOTION_NOTIFY_EVENT, 0, CURRENT_TIME, root, px as i16, py as i16, 0)
+                .map_err(|e| PlatformError::Input(format!("xtest move failed: {e}")))?;
+            conn.flush()
+                .map_err(|e| PlatformError::Input(format!("x11 flush failed: {e}")))?;
+            precise_sleep(Duration::from_millis(2));
+        }
+        return Ok(());
+    }
+    conn.xtest_fake_input(MOTION_NOTIFY_EVENT, 0, CURRENT_TIME, root, x as i16, y as i16, 0)
+        .map_err(|e| PlatformError::Input(format!("xtest move failed: {e}")))?;
+    conn.flush()
+        .map_err(|e| PlatformError::Input(format!("x11 flush failed: {e}")))?;
+    Ok(())
+}
 
 /// Linux desktop control backend (pure-Rust `x11rb` + `xdotool`/`scrot` fallbacks).
 #[derive(Debug, Clone, Default)]
@@ -986,20 +1049,15 @@ impl PlatformBackend for LinuxPlatform {
         let btn = x11_button(button);
         let x11_res = self.connect_x11().and_then(|(conn, screen_num)| {
             let root = conn.setup().roots[screen_num].root;
-            conn.xtest_fake_input(
-                MOTION_NOTIFY_EVENT,
-                0,
-                CURRENT_TIME,
-                root,
-                x as i16,
-                y as i16,
-                0,
-            )
-            .map_err(|e| PlatformError::Input(format!("xtest move failed: {e}")))?;
+            x11_glide_pointer(&conn, root, x, y)?;
+            precise_sleep(Duration::from_millis(18));
             let reps = if double { 2 } else { 1 };
             for i in 0..reps {
                 conn.xtest_fake_input(BUTTON_PRESS_EVENT, btn, CURRENT_TIME, root, 0, 0, 0)
                     .map_err(|e| PlatformError::Input(format!("xtest button press failed: {e}")))?;
+                conn.flush()
+                    .map_err(|e| PlatformError::Input(format!("x11 flush failed: {e}")))?;
+                precise_sleep(Duration::from_millis(18));
                 conn.xtest_fake_input(BUTTON_RELEASE_EVENT, btn, CURRENT_TIME, root, 0, 0, 0)
                     .map_err(|e| {
                         PlatformError::Input(format!("xtest button release failed: {e}"))
@@ -1007,7 +1065,7 @@ impl PlatformBackend for LinuxPlatform {
                 conn.flush()
                     .map_err(|e| PlatformError::Input(format!("x11 flush failed: {e}")))?;
                 if i + 1 < reps {
-                    thread::sleep(Duration::from_millis(40));
+                    precise_sleep(Duration::from_millis(40));
                 }
             }
             Ok(())
@@ -1034,19 +1092,7 @@ impl PlatformBackend for LinuxPlatform {
     fn move_mouse(&self, x: i32, y: i32) -> Result<(), PlatformError> {
         let x11_res = self.connect_x11().and_then(|(conn, screen_num)| {
             let root = conn.setup().roots[screen_num].root;
-            conn.xtest_fake_input(
-                MOTION_NOTIFY_EVENT,
-                0,
-                CURRENT_TIME,
-                root,
-                x as i16,
-                y as i16,
-                0,
-            )
-            .map_err(|e| PlatformError::Input(format!("xtest move failed: {e}")))?;
-            conn.flush()
-                .map_err(|e| PlatformError::Input(format!("x11 flush failed: {e}")))?;
-            Ok(())
+            x11_glide_pointer(&conn, root, x, y)
         });
 
         match x11_res {
@@ -1437,6 +1483,83 @@ impl PlatformBackend for LinuxPlatform {
             }
         }
         Ok(filter_and_sort_apps(entries, query))
+    }
+
+    fn inspect_ui(&self, max_elements: usize) -> Result<Vec<UiElementInfo>, PlatformError> {
+        let info = self.info();
+        let sw = info.screen_width.max(1) as f64;
+        let sh = info.screen_height.max(1) as f64;
+        let limit = max_elements.clamp(1, 64);
+        let py = format!(
+            "import json\ntry:\n import pyatspi\nexcept Exception:\n print('[]'); raise SystemExit(0)\n\
+out=[]\nroles={{'push button','toggle button','text','entry','menu item','page tab','list item','check box','radio button','combo box','link','slider'}}\n\
+def walk(node,depth=0):\n\
+ if len(out)>={limit} or depth>8 or node is None: return\n\
+ try:\n\
+  role=(node.getRoleName() or '').lower()\n\
+  name=(node.name or '').strip()\n\
+  if role in roles and name:\n\
+   comp=node.queryComponent(); ext=comp.getExtents(pyatspi.DESKTOP_COORDS)\n\
+   if ext.width>=4 and ext.height>=4:\n\
+    out.append({{'name':name[:48],'control_type':role,'norm_rect':[max(0,min(1000,round(ext.x/{sw}*1000))),max(0,min(1000,round(ext.y/{sh}*1000))),max(0,min(1000,round((ext.x+ext.width)/{sw}*1000))),max(0,min(1000,round((ext.y+ext.height)/{sh}*1000)))]}})\n\
+ except Exception: pass\n\
+ try:\n\
+  for i in range(node.childCount):\n\
+   if len(out)>={limit}: break\n\
+   walk(node.getChildAtIndex(i),depth+1)\n\
+ except Exception: pass\n\
+try:\n\
+ desk=pyatspi.Registry.getDesktop(0)\n\
+ for i in range(desk.childCount):\n\
+  app=desk.getChildAtIndex(i)\n\
+  if app is None: continue\n\
+  for j in range(app.childCount):\n\
+   win=app.getChildAtIndex(j)\n\
+   if win and win.getState().contains(pyatspi.STATE_ACTIVE):\n\
+    walk(win); break\n\
+except Exception: pass\nprint(json.dumps(out))"
+        );
+        let res = run_command_with_timeout("python3", &["-c", &py], 2_500);
+        let Ok(out) = res else {
+            return Ok(Vec::new());
+        };
+        let raw = out.stdout.trim();
+        if raw.starts_with('[') {
+            Ok(serde_json::from_str::<Vec<UiElementInfo>>(raw).unwrap_or_default())
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
+    fn click_ui(
+        &self,
+        name: &str,
+        button: MouseButton,
+        double: bool,
+    ) -> Result<UiElementInfo, PlatformError> {
+        let query = name.trim();
+        if query.is_empty() || query.contains('\0') {
+            return Err(PlatformError::InvalidArg("invalid UI control name".into()));
+        }
+        let elements = self.inspect_ui(64)?;
+        let q_low = query.to_ascii_lowercase();
+        let best = elements
+            .into_iter()
+            .filter_map(|el| match_text_score(&el.name, &q_low).map(|score| (score, el)))
+            .min_by_key(|(score, _)| *score)
+            .map(|(_, el)| el)
+            .ok_or_else(|| {
+                PlatformError::InvalidArg(format!("no foreground UI control matching '{query}'"))
+            })?;
+        let info = self.info();
+        let sw = info.screen_width.max(1) as i64;
+        let sh = info.screen_height.max(1) as i64;
+        let cx_norm = ((best.norm_rect[0] + best.norm_rect[2]) / 2) as i64;
+        let cy_norm = ((best.norm_rect[1] + best.norm_rect[3]) / 2) as i64;
+        let px = ((cx_norm * sw) / 1000) as i32;
+        let py = ((cy_norm * sh) / 1000) as i32;
+        self.click(px, py, button, double)?;
+        Ok(best)
     }
 }
 

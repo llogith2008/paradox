@@ -547,7 +547,7 @@ def test_flashcua_ril_streaming_and_device_reuse(tmp_path: Any, monkeypatch: pyt
     assert res_ui["ok"] is True and res_ui["done"] is True
     assert ui_calls >= 2
     assert any("Last cursor position (magenta crosshair): (500,300)" in p for p in captured_prompts)
-    assert any("Fill with color[120,100]" in p for p in captured_prompts)
+    assert any("[1]Fill with color" in p for p in captured_prompts)
 
     # 12. Thin 2px black door (100x130 perimeter on 1920x1080 white canvas) registers as changed=True
     from PIL import ImageDraw
@@ -570,5 +570,24 @@ def test_flashcua_ril_streaming_and_device_reuse(tmp_path: Any, monkeypatch: pyt
         {"action": "click_ui", "name": "Fill with color"}, 1920, 1080
     )
     assert cui_steps == [{"action": "click_ui", "args": {"name": "Fill with color", "button": "left", "double": False}}]
+
+    # 14. Set-of-Mark [N] click_id RIL parsing, visual badge overlay, and 2x coarse-to-fine zoom crop
+    from paradox.tools.vision_tools import crop_zoom_around
+
+    cid_cmd = parse_ril_command("click_id 3")
+    assert cid_cmd is not None and cid_cmd["tool"] == "CLICK_ID" and cid_cmd["args"]["id"] == 3
+    som_bytes = annotate_coordinate_grid(
+        a_buf.getvalue(),
+        som_elements=[{"name": "Red", "norm_rect": [480, 80, 520, 120]}],
+        max_width=960,
+    )
+    assert som_bytes and som_bytes != grid_bytes
+    z_bytes, z_norm = crop_zoom_around(a_buf.getvalue(), (500, 300), radius_norm=160)
+    assert z_bytes is not None and z_norm == [340, 140, 660, 460]
+    cid_agent = SkydiveCursorAgent(router=None, node_bridge=None)
+    cid_agent._active_ui_elements = [{"name": "Red", "norm_rect": [480, 80, 520, 120]}]
+    assert cid_agent._to_batch_steps({"action": "click_id", "id": 1}, 1000, 1000) == [
+        {"action": "click", "args": {"x": 500, "y": 100, "button": "left", "double": False, "fast": True}}
+    ]
 
 

@@ -4,10 +4,12 @@
 //! and PowerShell/`cmd.exe` execution.
 
 use std::fs;
+use std::io::{BufRead, BufReader, Write};
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::ptr;
-use std::sync::{Mutex, Once};
+use std::sync::{Mutex, Once, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -41,11 +43,11 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, EnumWindows, GetCursorPos, GetForegroundWindow, GetSystemMetrics,
-    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
-    SetCursorPos, SetForegroundWindow, ShowWindow, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN,
-    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_RESTORE, SW_SHOWNORMAL,
-    WHEEL_DELTA,
+    BringWindowToTop, EnumWindows, GetAncestor, GetCursorPos, GetForegroundWindow,
+    GetSystemMetrics, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+    IsWindowVisible, SetCursorPos, SetForegroundWindow, ShowWindow, WindowFromPoint, GA_ROOT,
+    SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN, SW_RESTORE, SW_SHOWNORMAL, WHEEL_DELTA,
 };
 
 use crate::command::{run_shell_command, safe_list_dir, safe_read_file, safe_write_file};
@@ -350,6 +352,99 @@ fn precise_sleep(dur: Duration) {
             std::hint::spin_loop();
         }
     }
+}
+
+/// Auto-focus the top-level window beneath `(x, y)` before clicking so Click #1 on an
+/// unfocused window triggers the button immediately instead of only activating the window.
+fn ensure_window_focused_at(x: i32, y: i32) {
+    let hit = unsafe { WindowFromPoint(POINT { x, y }) };
+    if hit.is_null() {
+        return;
+    }
+    let root = unsafe { GetAncestor(hit, GA_ROOT) };
+    let target = if root.is_null() { hit } else { root };
+    if !target.is_null() && target != unsafe { GetForegroundWindow() } {
+        unsafe {
+            SetForegroundWindow(target);
+        }
+        precise_sleep(Duration::from_millis(25));
+    }
+}
+
+/// Persistent background PowerShell UI Automation worker.
+/// Loads `UIAutomationClient` once and answers queries over stdin/stdout in tens of ms
+/// instead of paying a ~900 ms cold-start on every `inspect_ui` / `click_ui` call.
+struct UiaWorker {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+}
+
+impl UiaWorker {
+    fn spawn() -> Option<Self> {
+        let script = concat!(
+            "Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes; ",
+            "while($null -ne ($line=[Console]::In.ReadLine())){ ",
+            "  try{ ",
+            "    $p=$line -split ' '; if($p.Count -lt 6){ [Console]::Out.WriteLine('[]'); [Console]::Out.Flush(); continue }; ",
+            "    $hwnd=[IntPtr]([int64]$p[0]); $lim=[int]$p[1]; $vx=[double]$p[2]; $vy=[double]$p[3]; $sw=[double]$p[4]; $sh=[double]$p[5]; ",
+            "    $root=[System.Windows.Automation.AutomationElement]::FromHandle($hwnd); ",
+            "    if(-not $root){ [Console]::Out.WriteLine('[]'); [Console]::Out.Flush(); continue }; ",
+            "    $nodes=$root.FindAll([System.Windows.Automation.TreeScope]::Descendants,[System.Windows.Automation.Condition]::TrueCondition); ",
+            "    $out=@(); ",
+            "    foreach($n in $nodes){ ",
+            "      if($out.Count -ge $lim){ break }; ",
+            "      try{ ",
+            "        $name=$n.Current.Name; if([string]::IsNullOrWhiteSpace($name)){ continue }; ",
+            "        $ct=$n.Current.ControlType.ProgrammaticName -replace '^ControlType\\.',''; ",
+            "        if($ct -notin @('Button','SplitButton','Edit','Document','ComboBox','MenuItem','TabItem','ListItem','CheckBox','RadioButton','Slider','Hyperlink')){ continue }; ",
+            "        $r=$n.Current.BoundingRectangle; if($r.IsEmpty -or $r.Width -lt 4 -or $r.Height -lt 4){ continue }; ",
+            "        $x0=[math]::Max(0,[math]::Min(1000,[int][math]::Round((($r.Left-$vx)/$sw)*1000))); ",
+            "        $y0=[math]::Max(0,[math]::Min(1000,[int][math]::Round((($r.Top-$vy)/$sh)*1000))); ",
+            "        $x1=[math]::Max(0,[math]::Min(1000,[int][math]::Round((($r.Right-$vx)/$sw)*1000))); ",
+            "        $y1=[math]::Max(0,[math]::Min(1000,[int][math]::Round((($r.Bottom-$vy)/$sh)*1000))); ",
+            "        $out += [pscustomobject]@{name=$name.Trim();control_type=$ct;norm_rect=@($x0,$y0,$x1,$y1)} ",
+            "      }catch{} ",
+            "    }; ",
+            "    $json = if($out.Count -eq 0){ '[]' } elseif($out.Count -eq 1){ '[' + ($out | ConvertTo-Json -Compress) + ']' } else { $out | ConvertTo-Json -Compress }; ",
+            "    [Console]::Out.WriteLine($json); [Console]::Out.Flush() ",
+            "  }catch{ [Console]::Out.WriteLine('[]'); [Console]::Out.Flush() } ",
+            "}"
+        );
+        let mut child = Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", script])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        let stdin = child.stdin.take()?;
+        let stdout = BufReader::new(child.stdout.take()?);
+        Some(Self { child, stdin, stdout })
+    }
+
+    fn query(&mut self, hwnd: usize, limit: usize, vx: i32, vy: i32, sw: i32, sh: i32) -> Option<String> {
+        let req = format!("{hwnd} {limit} {vx} {vy} {sw} {sh}\n");
+        self.stdin.write_all(req.as_bytes()).ok()?;
+        self.stdin.flush().ok()?;
+        let mut line = String::new();
+        let n = self.stdout.read_line(&mut line).ok()?;
+        if n == 0 {
+            return None;
+        }
+        Some(line)
+    }
+}
+
+impl Drop for UiaWorker {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+    }
+}
+
+fn uia_worker() -> &'static Mutex<Option<UiaWorker>> {
+    static WORKER: OnceLock<Mutex<Option<UiaWorker>>> = OnceLock::new();
+    WORKER.get_or_init(|| Mutex::new(None))
 }
 
 /// Smoothly glide the real Win32 cursor along a subtle quadratic Bezier arc with
@@ -813,8 +908,10 @@ impl PlatformBackend for WindowsPlatform {
         } else {
             CLICK_DOWN_SETTLE
         };
-        // Smoothly glide cursor so hover hit-testing and visual Skydive tracking work cleanly.
+        // Smoothly glide cursor so hover hit-testing and visual Skydive tracking work cleanly,
+        // and auto-focus the window beneath (x, y) so Click #1 triggers the button immediately.
         glide_mouse_abs(x, y)?;
+        ensure_window_focused_at(x, y);
         precise_sleep(hover_settle);
         let guard = MouseButtonGuard::press(down, up)?;
         precise_sleep(down_settle);
@@ -1239,32 +1336,29 @@ impl PlatformBackend for WindowsPlatform {
         let sw = vw.max(1);
         let sh = vh.max(1);
         let limit = max_elements.clamp(1, 64);
-        let ps = format!(
-            "Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes; \
-             $root=[System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]{hwnd}); \
-             if(-not $root){{ '[]'; exit }}; \
-             $cond=[System.Windows.Automation.Condition]::TrueCondition; \
-             $nodes=$root.FindAll([System.Windows.Automation.TreeScope]::Descendants,$cond); \
-             $out=@(); \
-             foreach($n in $nodes){{ \
-               if($out.Count -ge {limit}){{ break }}; \
-               try{{ \
-                 $name=$n.Current.Name; if([string]::IsNullOrWhiteSpace($name)){{ continue }}; \
-                 $ct=$n.Current.ControlType.ProgrammaticName -replace '^ControlType\\.',''; \
-                 if($ct -notin @('Button','SplitButton','Edit','Document','ComboBox','MenuItem','TabItem','ListItem','CheckBox','RadioButton','Slider','Hyperlink')){{ continue }}; \
-                 $r=$n.Current.BoundingRectangle; \
-                 if($r.IsEmpty -or $r.Width -lt 4 -or $r.Height -lt 4){{ continue }}; \
-                 $x0=[math]::Max(0,[math]::Min(1000,[int][math]::Round((($r.Left-({vx}))/{sw}.0)*1000))); \
-                 $y0=[math]::Max(0,[math]::Min(1000,[int][math]::Round((($r.Top-({vy}))/{sh}.0)*1000))); \
-                 $x1=[math]::Max(0,[math]::Min(1000,[int][math]::Round((($r.Right-({vx}))/{sw}.0)*1000))); \
-                 $y1=[math]::Max(0,[math]::Min(1000,[int][math]::Round((($r.Bottom-({vy}))/{sh}.0)*1000))); \
-                 $out += [pscustomobject]@{{name=$name.Trim();control_type=$ct;norm_rect=@($x0,$y0,$x1,$y1)}} \
-               }}catch{{}} \
-             }}; \
-             $out | ConvertTo-Json -Compress"
-        );
-        let res = run_shell_command(&format!("powershell -NoProfile -Command \"{}\"", ps.replace('"', "\\\"")), 2500)?;
-        let raw = res.stdout.trim();
+
+        let mut guard = uia_worker().lock().unwrap_or_else(|e| e.into_inner());
+        let mut raw_opt: Option<String> = None;
+        for attempt in 0..2 {
+            if guard.is_none() {
+                *guard = UiaWorker::spawn();
+            }
+            if let Some(worker) = guard.as_mut() {
+                if let Some(line) = worker.query(hwnd, limit, vx, vy, sw, sh) {
+                    raw_opt = Some(line);
+                    break;
+                }
+            }
+            // Respawn once on broken pipe.
+            *guard = None;
+            if attempt == 1 {
+                break;
+            }
+        }
+        let Some(raw_line) = raw_opt else {
+            return Ok(Vec::new());
+        };
+        let raw = raw_line.trim();
         if raw.is_empty() || raw == "null" {
             return Ok(Vec::new());
         }
