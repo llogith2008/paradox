@@ -29,6 +29,7 @@ _SUPPORTED_VERBS = frozenset(
         "key",
         "scroll",
         "open",
+        "focus",
         "url",
         "shot",
         "wait",
@@ -132,6 +133,12 @@ def parse_ril_command(body: str) -> dict[str, Any] | None:
         if not target:
             return None
         return {"tool": "OPEN_APP", "args": {"app_name": target}, "reason": "RIL open"}
+
+    if verb == "focus":
+        target = _strip_quotes(arg_str)
+        if not target:
+            return None
+        return {"tool": "FOCUS_WINDOW", "args": {"title_query": target}, "reason": "RIL focus"}
 
     if verb == "url":
         target = _strip_quotes(arg_str)

@@ -99,10 +99,16 @@ impl PersistentShell {
             PlatformError::Command(format!("failed to spawn persistent shell '{program}': {err}"))
         })?;
 
-        let stdin = child
+        let mut stdin = child
             .stdin
             .take()
             .ok_or_else(|| PlatformError::Command("shell stdin unavailable".into()))?;
+        if kind == ShellKind::PowerShell {
+            let _ = stdin.write_all(
+                b"[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n",
+            );
+            let _ = stdin.flush();
+        }
         let stdout = child
             .stdout
             .take()
@@ -338,13 +344,18 @@ fn build_framed_command(
                 script.push_str(&format!("Set-Location -LiteralPath '{escaped}'\n"));
             }
             script.push_str("$global:LASTEXITCODE = 0\n");
+            script.push_str("$__px_ok = $true\n");
+            script.push_str("try {\n");
             script.push_str(command);
-            script.push('\n');
+            script.push_str("\n} catch {\n");
+            script.push_str("  [Console]::Error.WriteLine($_.Exception.Message)\n");
+            script.push_str("  $__px_ok = $false\n");
+            script.push_str("}\n");
             script.push_str(
-                "$__px_ok = $?; $__px_rc = if ($__px_ok) { if ($global:LASTEXITCODE -is [int]) { $global:LASTEXITCODE } else { 0 } } else { if ($global:LASTEXITCODE -is [int] -and $global:LASTEXITCODE -ne 0) { $global:LASTEXITCODE } else { 1 } }\n",
+                "$__px_ok = $__px_ok -and $?; $__px_rc = if ($__px_ok) { if ($global:LASTEXITCODE -is [int]) { $global:LASTEXITCODE } else { 0 } } else { if ($global:LASTEXITCODE -is [int] -and $global:LASTEXITCODE -ne 0) { $global:LASTEXITCODE } else { 1 } }\n",
             );
             script.push_str(&format!(
-                "Write-Output (\"{marker}:\" + $__px_rc + \":\" + (Get-Location).Path)\n"
+                "Write-Output (\"`n{marker}:\" + $__px_rc + \":\" + (Get-Location).Path)\n"
             ));
             script
         }
@@ -357,7 +368,7 @@ fn build_framed_command(
             script.push_str(command);
             script.push('\n');
             script.push_str(&format!(
-                "__px_rc=$?; printf '%s:%s:%s\\n' '{marker}' \"$__px_rc\" \"$(pwd)\"\n"
+                "__px_rc=$?; printf '\\n%s:%s:%s\\n' '{marker}' \"$__px_rc\" \"$(pwd)\"\n"
             ));
             script
         }
@@ -426,6 +437,8 @@ impl TerminalManager {
         };
         if needs_spawn {
             map.remove(&sid);
+            // Reap any dead sessions before enforcing MAX_TERMINAL_SESSIONS.
+            map.retain(|_, sess| sess.is_alive());
             if map.len() >= MAX_TERMINAL_SESSIONS {
                 return Err(PlatformError::Command(format!(
                     "maximum persistent terminal sessions ({MAX_TERMINAL_SESSIONS}) reached; close one first"

@@ -241,3 +241,89 @@ def test_ril_dclick_id_parens_and_skydive_uwp_launch_and_loop_guard() -> None:
     )
 
 
+def test_action_ledger_focus_auditor_retry_and_terminal(monkeypatch) -> None:
+    from paradox.memory.context import _looks_like_hallucinated_action, _match_fast_path_plan, _resolve_retry_goal
+    from paradox.planner.ril import parse_ril_command
+    from paradox.runtime.skydive_cursor import SkydiveCursorAgent, _item_label
+    from paradox.tools.safety_probe import classify_terminal_command
+
+    # 1. Rich action ledger preserves draw bbox/vertices, drag endpoints, and click_id name+coords
+    draw_lbl = _item_label({"action": "draw", "points": [[312, 502], [521, 502], [521, 782], [312, 782]]})
+    assert "bbox=(312,502..521,782)" in draw_lbl and "312,502→521,502" in draw_lbl
+    id_lbl = _item_label({"action": "click_id", "id": 1}, [{"name": "Apple Music", "norm_rect": [400, 940, 440, 990]}])
+    assert '"Apple Music"' in id_lbl and "@420,965" in id_lbl
+
+    # 2. focus RIL verb parses and maps to focus_window
+    fc = parse_ril_command('focus "Paint"')
+    assert fc is not None and fc["tool"] == "FOCUS_WINDOW" and fc["args"]["title_query"] == "Paint"
+    assert SkydiveCursorAgent(router=None, node_bridge=None)._to_batch_steps(
+        {"action": "focus", "title_query": "Paint"}, 1920, 1080
+    ) == [{"action": "focus_window", "args": {"title_query": "Paint"}}]
+
+    # 3. Visual post-condition auditor rejects broken output twice and refuses done=True
+    b0, b1 = io.BytesIO(), io.BytesIO()
+    Image.new("RGB", (200, 200), (20, 20, 20)).save(b0, format="JPEG")
+    Image.new("RGB", (200, 200), (240, 240, 240)).save(b1, format="JPEG")
+    frames = iter([b0.getvalue(), b1.getvalue(), b1.getvalue(), b1.getvalue()])
+    audit_calls = 0
+
+    class _StubBridge:
+        default_target = "dev1"
+
+        def is_remote_target_active(self) -> bool:
+            return True
+
+        def active_device_os(self, device_id=None) -> str:
+            return "windows"
+
+        def session_has_capability(self, cap: str, device_id=None) -> bool:
+            return False
+
+        async def screenshot_bytes(self, **kwargs):
+            return (True, next(frames, b1.getvalue()), 1920, 1080, "test", None)
+
+        async def call_batch(self, steps, **kwargs):
+            return {"ok": True, "data": {"screenshot": {"jpeg_b64": "", "width": 1920, "height": 1080}}}
+
+    replies = iter([
+        ['«click 500,500»'],
+        ['«done "house complete"»'],
+        ['«click 520,500»'],
+        ['«done "house fixed"»'],
+    ])
+
+    class _StrictRouter:
+        last_vision_provider = "modal_qwen/qwen4-35b-a3b"
+
+        async def stream_analyze_image(self, **kwargs):
+            for ch in next(replies):
+                yield ch
+
+        async def analyze_image(self, **kwargs):
+            nonlocal audit_calls
+            audit_calls += 1
+            return ModelResponse(
+                text='{"pass": false, "observed": "roof upside down", "missing": "redraw roof above walls"}',
+                provider="modal_qwen",
+                model="qwen4-35b-a3b",
+                latency_ms=10,
+            )
+
+    res = asyncio.run(SkydiveCursorAgent(router=_StrictRouter(), node_bridge=_StubBridge()).run_goal("draw a house", max_steps=4))
+    assert audit_calls == 2
+    assert res["done"] is False and "visual audit failed" in res["summary"]
+
+    # 4. Bare retry resolver & verb-less hallucination gate
+    hist = [{"role": "user", "content": "Open ms paint and draw a house"}, {"role": "assistant", "content": "done"}]
+    assert _resolve_retry_goal("try again", hist) == "Open ms paint and draw a house"
+    assert _looks_like_hallucinated_action("try again", "The agent opened Paint and tried to add a sun.") == (False, True)
+
+    # 5. Terminal fast-path & PowerShell read-only classification
+    tp = _match_fast_path_plan("run cmd: get-process")
+    assert tp is not None and tp["steps"][0]["tool"] == "RUN_TERMINAL"
+    assert classify_terminal_command("get-process") == "read_only"
+    assert classify_terminal_command("pip list") == "read_only"
+    assert classify_terminal_command("get-process; del foo") == "mutating"
+
+
+

@@ -779,8 +779,11 @@ class TaskPlanner:
         summary_prompt = (
             "The action finished. Based ONLY on the verified results below, tell Logith what happened naturally like a close friend/co-builder "
             "(not a robotic status report—don't dump raw tool names or JSON). Reply in his language (English, Tamil, or Tanglish). "
-            "If something failed, OR if ANY step reports 'WARNING: screen pixels did NOT visibly change' or screen_changed=false, "
-            "you MUST say honestly that it did NOT visibly change the screen — NEVER say 'mission accomplished' or claim it succeeded.\n\n"
+            "STRICT GROUNDING: Mention ONLY actions, objects, errors, and observations explicitly present in RESULTS below. "
+            "NEVER invent extra elements (e.g. sun, door, palette, timeouts) that are not in RESULTS. "
+            "If STATUS is failed, OR if ANY step has status='failed', done=false, audit.pass=false, timed_out=true, exit_code!=0, "
+            "or 'WARNING: screen pixels did NOT visibly change', you MUST clearly say it did NOT complete/verify — "
+            "state audit.observed / audit.missing or the exact exit code/error honestly and NEVER claim 'mission accomplished'.\n\n"
             f"GOAL: {task.goal}\n"
             f"STATUS: {task.status}\n"
             f"RESULTS:\n{json.dumps(step_report, indent=2, default=str)[:4500]}"

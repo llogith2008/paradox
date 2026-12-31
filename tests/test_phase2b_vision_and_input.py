@@ -69,6 +69,7 @@ class _OkVision(AIProvider):
 def test_vision_router_fallback_and_ui_validation(tmp_path: Path) -> None:
     settings = ParadoxSettings()
     router = ModelRouter(settings)
+    router.providers["modal_qwen"] = _FailVision()
     router.providers["gemini"] = _FailVision()
     router.providers["nvidia"] = _OkVision()
 

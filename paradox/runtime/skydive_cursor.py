@@ -105,6 +105,8 @@ def ril_step_to_cursor_item(step: dict[str, Any] | None) -> dict[str, Any] | Non
         return {"action": "wait", "ms": a.get("ms", 250)}
     if tool == "OPEN_APP":
         return {"action": "launch", "name": a.get("app_name", "")}
+    if tool == "FOCUS_WINDOW":
+        return {"action": "focus", "title_query": a.get("title_query", "")}
     if tool == "DONE":
         return {"action": "done", "summary": a.get("summary", "")}
     return None
@@ -198,23 +200,43 @@ def _extract_primary_target(
     return None
 
 
-def _item_label(item: dict[str, Any]) -> str:
+def _item_label(item: dict[str, Any], ui_elements: list[dict[str, Any]] | None = None) -> str:
     act = str(item.get("action") or "")
     if act in {"click", "move"}:
         return f"{act} {item.get('x')},{item.get('y')}"
     if act == "click_ui":
         return f"click_ui \"{item.get('name')}\""
     if act == "click_id":
-        return f"{'dclick_id' if item.get('double') else 'click_id'} [{item.get('id')}]"
+        cid = int(item.get("id") or 0)
+        verb = "dclick_id" if item.get("double") else "click_id"
+        if ui_elements and 1 <= cid <= len(ui_elements):
+            el = ui_elements[cid - 1]
+            nm = str(el.get("name") or "").strip()[:24]
+            r = el.get("norm_rect")
+            if isinstance(r, (list, tuple)) and len(r) == 4:
+                cx = (int(r[0]) + int(r[2])) // 2
+                cy = (int(r[1]) + int(r[3])) // 2
+                return f'{verb} [{cid}] "{nm}" @{cx},{cy}' if nm else f"{verb} [{cid}] @{cx},{cy}"
+        return f"{verb} [{cid}]"
     if act == "drag":
         return f"drag {item.get('x1')},{item.get('y1')}→{item.get('x2')},{item.get('y2')}"
     if act == "draw":
-        return f"draw {len(item.get('points') or [])} pts"
+        pts = [p for p in (item.get("points") or []) if isinstance(p, (list, tuple)) and len(p) == 2]
+        if pts:
+            xs = [int(p[0]) for p in pts]
+            ys = [int(p[1]) for p in pts]
+            preview = "→".join(f"{int(p[0])},{int(p[1])}" for p in pts[:6])
+            if len(pts) > 6:
+                preview += "→…"
+            return f"draw bbox=({min(xs)},{min(ys)}..{max(xs)},{max(ys)}) [{preview}]"
+        return "draw 0 pts"
     if act == "type":
         txt = str(item.get("text") or "")
-        return f"type \"{txt[:40]}\"" + (" ⏎" if item.get("press_enter") else "")
+        return f"type \"{txt[:60]}\"" + (" ⏎" if item.get("press_enter") else "")
     if act == "key":
         return f"key {item.get('keys')}"
+    if act == "focus":
+        return f"focus \"{str(item.get('title_query') or '')[:40]}\""
     if act == "launch":
         return f"open {item.get('name')}"
     if act == "batch":
@@ -301,6 +323,75 @@ class SkydiveCursorAgent:
             return before_raw, 0, 0, True
         return after_raw, w, h, False
 
+    def _extract_last_geometry(history: list[dict[str, Any]]) -> str:
+        for it in reversed(history):
+            det = str(it.get("detail") or "")
+            if "bbox=(" in det or "drag " in det:
+                return det[:140]
+        return ""
+
+    async def _fetch_active_window(self, device_id: str | None) -> str:
+        """Fast Win32/X11 foreground window lookup (<5ms, no UIA hang risk)."""
+        has_cap = getattr(self.node_bridge, "session_has_capability", None)
+        if not callable(has_cap) or not has_cap("list_windows", device_id=device_id):
+            return ""
+        try:
+            res = await self.node_bridge.call_tool(device_id, "list_windows", {}, timeout_s=1.5, confirmed=True)
+            if not res.get("ok"):
+                return ""
+            wins = (res.get("data") or {}).get("windows") or []
+            for win in wins:
+                if isinstance(win, dict) and win.get("is_foreground"):
+                    title = str(win.get("title") or "").strip()[:70]
+                    app = str(win.get("app") or "").strip()[:30]
+                    return f"{title} ({app})" if (title and app) else (title or app)
+            return ""
+        except Exception:
+            return ""
+
+    async def _verify_goal_on_screen(
+        self,
+        goal: str,
+        *,
+        claimed_summary: str,
+        raw_frame: bytes,
+        active_window: str,
+        history: list[dict[str, Any]],
+    ) -> dict[str, Any] | None:
+        """Single-call visual post-condition audit before accepting «done» across ALL desktop domains."""
+        analyze_fn = getattr(self.router, "analyze_image", None)
+        if not callable(analyze_fn) or not raw_frame:
+            return None
+        clean_frame = annotate_coordinate_grid(raw_frame, som_elements=None, cursor_norm=None)
+        hist_brief = "; ".join(str(it.get("detail") or "")[:90] for it in history[-5:]) or "(none)"
+        audit_prompt = (
+            "You are a STRICT visual QA auditor. Inspect this screenshot and decide whether the user's goal is TRULY completed.\n"
+            f"Goal: {goal}\n"
+            f"Agent claimed: {claimed_summary}\n"
+            f"Active window: {active_window or '(unknown)'}\n"
+            f"Recent actions: {hist_brief}\n\n"
+            "Rules (check ALL that apply):\n"
+            "- Drawing/Canvas: ALL requested parts exist, are properly oriented (e.g. roof peak ABOVE walls = smaller y!), connected, and free of stray crossing lines.\n"
+            "- Media playback: requested song/title is visible AND Pause icon (❚❚) or advancing timer confirms playback actually started.\n"
+            "- Messaging: exact message appears inside the sent thread (NOT sitting unsent in input box).\n"
+            "- Apps/Games: target app is foreground, usable (NOT tiny/clipped/'Resize to resume'/error popup/promo screen), and actually ready.\n"
+            "- Forms/Office/Search: requested text/layout/save confirmation is visibly present.\n"
+            "Do NOT be lenient. Reply ONLY with compact JSON:\n"
+            '{"pass": true/false, "observed": "short factual description of what is visibly on screen", "missing": "what must be fixed if pass=false else empty"}'
+        )
+        try:
+            resp = await analyze_fn(prompt=audit_prompt, image_bytes=clean_frame, mime_type="image/jpeg")
+            parsed = _parse_cursor_response(getattr(resp, "text", "") or "")
+            if not parsed or "pass" not in parsed:
+                return None
+            return {
+                "pass": bool(parsed.get("pass")),
+                "observed": str(parsed.get("observed") or "").strip()[:260],
+                "missing": str(parsed.get("missing") or "").strip()[:220],
+            }
+        except Exception:
+            return None
+
     # ------------------------------------------------------------------ prompt
     def _build_prompt(
         self,
@@ -318,6 +409,7 @@ class SkydiveCursorAgent:
         roi_norm: list[int] | None = None,
         cursor_norm: tuple[int, int] | None = None,
         ui_hint: str = "",
+        active_window: str = "",
         reject_done_note: str = "",
         loop_warning: str = "",
     ) -> str:
@@ -346,7 +438,14 @@ class SkydiveCursorAgent:
             if os_name in {"", "windows"}
             else "«open name» launches an app via the visible app launcher."
         )
-        ctx_bits: list[str] = []
+        ctx_bits: list[str] = [
+            "Coordinate axes (0..1000): x=0 LEFT → 1000 RIGHT | y=0 TOP → 1000 BOTTOM (SMALLER y is HIGHER on screen!)."
+        ]
+        if active_window:
+            ctx_bits.append(f"Active foreground window: {active_window}")
+        last_geom = self._extract_last_geometry(history)
+        if last_geom:
+            ctx_bits.append(f"Last drawn/dragged anchor: {last_geom}")
         if canvas_norm:
             ctx_bits.append(
                 f"Detected white canvas bounds (0..1000): x={canvas_norm[0]}..{canvas_norm[2]}, y={canvas_norm[1]}..{canvas_norm[3]} "
@@ -374,9 +473,9 @@ class SkydiveCursorAgent:
             "(read the cyan 0..1000 ruler ticks on the top and left edges of the image for exact positions!):\n"
             "«click_id N» «dclick_id N» «click_ui \"Button Name\"» «click x,y» «dclick x,y» «rclick x,y» «move x,y» «drag x1,y1 x2,y2» "
             "«draw x1,y1 x2,y2 x3,y3 ...» «type \"text\"» «type! \"text then Enter\"» «key ctrl+s» "
-            "«scroll down 3» «wait 300» «open Apple Music» «done \"what is now visible\"»\n"
+            "«scroll down 3» «wait 300» «open Apple Music» «focus \"Paint\"» «done \"what is now visible\"»\n"
             "Rules:\n"
-            f"- {launch_hint}\n"
+            f"- {launch_hint} If another window stole focus, use «focus \"App Name\"» (instant zero-misclick focus recovery).\n"
             "- When a control has a yellow numbered tag [1], [2], ... on screen, use «click_id N» (or «dclick_id N» to double-click a song row/desktop icon) for instant 100% pixel-exact clicking!\n"
             "- Taskbar & Desktop apps: ALWAYS use their yellow [N] tag («click_id N»), «click_ui \"App Name\"», or «open App Name» — NEVER eyeball raw coordinates on the dense taskbar, and NEVER click unrelated taskbar icons like Chrome when the target app is already open.\n"
             "- After clicking a taskbar icon, menu, Start search result, or dialog button, STOP your reply there — do NOT chain clicks into a window that hasn't opened yet.\n"
@@ -385,9 +484,11 @@ class SkydiveCursorAgent:
             "and chain predictable UI bursts in one reply (e.g. «click_ui \"Fill with color\"» «click_ui \"Red\"» «click 480,550»).\n"
             "- Media apps (Apple Music/Spotify/YouTube): a single click on a track row only selects it — DOUBLE-CLICK the track («dclick_id N» or «dclick x,y») or click its Play button (▶). Before outputting «done», verify playback actually started (Play ▶ changed to Pause ❚❚ or the track timer/Now Playing bar changed); NEVER claim a song is playing if it is still paused.\n"
             "- Drawing/Coloring in Paint: FIRST check the white canvas bounds and cyan ruler ticks. Keep ALL draw/drag "
-            "points strictly inside the white canvas with >=30 margin. To COLOR inside a closed shape, FIRST verify "
-            "the Fill/Bucket tool (NOT Pencil!) is highlighted in Tools, then click the color swatch, then click INSIDE "
-            "the shape (do NOT drag messy lines across it!). Press «key esc» to commit a shape before switching tools.\n"
+            "points strictly inside the white canvas with >=30 margin. Remember SMALLER y is HIGHER (so a house roof sits "
+            "from y_top to y_top - height, NEVER below y_top!). Draw the main shape + connected details cleanly using the exact "
+            "coordinates shown in 'Last drawn/dragged anchor' — if strokes go wrong, press «key ctrl+z» to undo. To COLOR inside "
+            "a closed shape, FIRST verify the Fill/Bucket tool (NOT Pencil!) is highlighted in Tools, then click the color swatch, "
+            "then click INSIDE the shape. Press «key esc» to commit a shape before switching tools.\n"
             "- Messaging apps (WhatsApp/Slack/etc.): click the message input box (e.g. 'Type a message'), then «type! \"msg\"» "
             "to type AND press Enter to send.\n"
             "- NEVER put «done» in the same reply as actions — execute actions first, inspect the next screenshot, and ONLY "
@@ -528,7 +629,7 @@ class SkydiveCursorAgent:
                         steps = self._to_batch_steps(item, w, h, os_name)
                         if not steps:
                             continue
-                        labels.append(_item_label(item))
+                        labels.append(_item_label(item, self._active_ui_elements))
                         if held is not None:
                             last_res = await _run(held, False)
                             if not last_res.get("ok"):
@@ -596,7 +697,7 @@ class SkydiveCursorAgent:
             sub = self._to_batch_steps(item, w, h, os_name)
             if sub:
                 steps.extend(sub)
-                labels.append(_item_label(item))
+                labels.append(_item_label(item, self._active_ui_elements))
         return (steps[:32] or None), labels, done_summary
 
     # ------------------------------------------------------------------ main loop
@@ -640,6 +741,9 @@ class SkydiveCursorAgent:
 
         ui_elements, ui_hint = await self._fetch_ui_elements(device_id)
         self._active_ui_elements = ui_elements
+        active_window = await self._fetch_active_window(device_id)
+        audit_rejects = 0
+        last_audit: dict[str, Any] | None = None
         wants_canvas = bool(re.search(r"\b(draw|paint|sketch|house|shape|canvas|colou?r)\b", goal, re.IGNORECASE))
         pending_roi_bytes: bytes | None = None
         pending_roi_norm: list[int] | None = None
@@ -712,6 +816,7 @@ class SkydiveCursorAgent:
                 roi_norm=roi_for_prompt,
                 cursor_norm=last_cursor_norm,
                 ui_hint=ui_hint,
+                active_window=active_window,
                 reject_done_note=reject_done_note,
                 loop_warning=loop_warning,
             )
@@ -756,12 +861,50 @@ class SkydiveCursorAgent:
                         "provider": out["provider"],
                     }
                 summary = out["done_summary"] or f"Completed '{goal}' via cursor control."
+                audit = await self._verify_goal_on_screen(
+                    goal,
+                    claimed_summary=summary,
+                    raw_frame=raw,
+                    active_window=active_window,
+                    history=history,
+                )
+                if audit is not None:
+                    last_audit = audit
+                    if not audit.get("pass"):
+                        if audit_rejects < 2 and step_idx < clamped_steps:
+                            audit_rejects += 1
+                            reject_done_note = (
+                                f"VISUAL AUDIT FAILED — On screen: {audit.get('observed') or 'goal not satisfied'}. "
+                                f"Fix now: {audit.get('missing') or 'complete or correct the visible result before outputting done'}."
+                            )
+                            pending_roi_bytes = None
+                            pending_roi_norm = None
+                            continue
+                        obs = audit.get("observed") or summary
+                        miss = audit.get("missing") or ""
+                        fail_sum = f"[INCOMPLETE — visual audit failed] {obs}" + (f" Missing/wrong: {miss}" if miss else "")
+                        await self._emit(on_step, {"step": step_idx, "max_steps": clamped_steps, "text": f"✖ {fail_sum}"})
+                        return {
+                            "ok": True,
+                            "goal": goal,
+                            "done": False,
+                            "summary": fail_sum,
+                            "audit": audit,
+                            "active_window": active_window,
+                            "steps": history,
+                            "elapsed_ms": _elapsed(),
+                            "provider": out["provider"],
+                        }
+                    if audit.get("observed"):
+                        summary = audit["observed"]
                 await self._emit(on_step, {"step": step_idx, "max_steps": clamped_steps, "text": f"✔ {summary}"})
                 return {
                     "ok": True,
                     "goal": goal,
                     "done": True,
                     "summary": summary,
+                    "audit": last_audit,
+                    "active_window": active_window,
                     "steps": history,
                     "elapsed_ms": _elapsed(),
                     "provider": out["provider"],
@@ -803,11 +946,14 @@ class SkydiveCursorAgent:
             # Refresh UIA controls after launches, clicks, keystrokes, stalls, or meaningful UI transitions
             # so stale yellow [N] tags never remain over newly opened menus/dialogs/windows.
             did_ui_change = any(
-                lbl.startswith(("open ", "click_id ", "dclick_id ", "click_ui ", "key ", "dclick "))
+                lbl.startswith(("open ", "focus ", "click_id ", "dclick_id ", "click_ui ", "key ", "dclick "))
                 for lbl in labels
             )
             if did_ui_change or changed_frac >= 0.04 or no_change_streak >= 1:
                 ref_elems, ref_hint = await self._fetch_ui_elements(device_id)
+                new_win = await self._fetch_active_window(device_id)
+                if new_win:
+                    active_window = new_win
                 if ref_elems:
                     ui_elements = ref_elems
                     self._active_ui_elements = ref_elems
@@ -984,6 +1130,11 @@ class SkydiveCursorAgent:
                 return [{"action": "sleep_ms", "args": {"ms": max(50, min(2000, int(item.get("ms", 300))))}}]
             if act == "launch":
                 return self._launch_steps(str(item.get("name") or ""), os_name)
+            if act == "focus":
+                tq = str(item.get("title_query") or "").strip()
+                if not tq:
+                    return []
+                return [{"action": "focus_window", "args": {"title_query": tq}}]
         except (TypeError, ValueError):
             return []
         return []

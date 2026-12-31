@@ -1386,12 +1386,15 @@ def register_vision_tools(
             err = str(res.get("error") or "Skydive cursor task failed.")
             return ToolResult(ok=False, tool="SKYDIVE_CURSOR_TASK", summary=err, error=err, data=res)
         summary = str(res.get("summary") or f"Completed cursor task '{goal}'.")
-        if res.get("done") is False and "incomplete" not in summary.lower():
+        audit_failed = isinstance(res.get("audit"), dict) and res["audit"].get("pass") is False
+        is_incomplete = (res.get("done") is False) or audit_failed
+        if is_incomplete and "incomplete" not in summary.lower():
             summary = f"[INCOMPLETE — goal not confirmed] {summary}"
         return ToolResult(
-            ok=True,
+            ok=not is_incomplete,
             tool="SKYDIVE_CURSOR_TASK",
             summary=summary,
+            error=summary if is_incomplete else None,
             data=res,
         )
 

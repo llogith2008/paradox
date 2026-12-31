@@ -79,8 +79,37 @@ _FAST_CURSOR_GUI_RE = re.compile(
 )
 
 
+_FAST_TERMINAL_RE = re.compile(
+    r"^(?:(?:run|exec(?:ute)?)\s+(?:in\s+)?(?:cmd|terminal|powershell|shell)\s*[:\-]?\s*|(?:cmd|terminal|powershell|shell|exec)\s*:\s*)(.+)$",
+    re.IGNORECASE,
+)
+_BARE_RETRY_RE = re.compile(
+    r"^(?:hey\s+|ok(?:ay)?\s+|please\s+|pls\s+|bro\s+|da\s+)*"
+    r"(?:try\s+again|retry(?:\s+it|\s+that|\s+now)?|do\s+(?:it\s+|that\s+)?again|again|one\s+more\s+time|"
+    r"same\s+thing|repeat(?:\s+it|\s+that)?|fix\s+it|still\s+not\s+(?:done|working)|not\s+(?:done|working)|"
+    r"continue|finish\s+it|do\s+properly)(?:\s+(?:bro|da|pls|please))*[.!?]*$",
+    re.IGNORECASE,
+)
+
+
+def _resolve_retry_goal(cleaned: str, recent_messages: list[dict[str, Any]]) -> str | None:
+    """Resolve bare follow-up retries ('try again', 'retry', 'fix it') to the last real user task."""
+    if not _BARE_RETRY_RE.match((cleaned or "").strip()):
+        return None
+    for msg in reversed(recent_messages):
+        if str(msg.get("role") or "") != "user":
+            continue
+        prev = str(msg.get("content") or "").strip()
+        if not prev or prev.lower() == cleaned.strip().lower():
+            continue
+        if _BARE_RETRY_RE.match(prev):
+            continue
+        return prev
+    return None
+
+
 def _looks_like_hallucinated_action(cleaned: str, reply_text: str) -> tuple[bool, bool]:
-    """Detect replies that claim a file or GUI/media action succeeded without running any tool."""
+    """Detect replies that claim a file, terminal, or GUI/media action succeeded without running any tool."""
     wants_file_action = bool(
         re.search(
             r"\b(create|build|make|generate|save|CREATE_GAME_OR_APP|CREATE_WEBSITE|PROJECT_CREATE|WRITE_FILE)\b",
@@ -93,14 +122,16 @@ def _looks_like_hallucinated_action(cleaned: str, reply_text: str) -> tuple[bool
             re.IGNORECASE,
         )
     )
-    wants_gui_action = bool(
+    has_gui_verb = bool(
         re.search(
             r"\b(draw|paint|sketch|colou?r|click|type|open|scroll|drag|move|select|press|close|resize|"
             r"play|pause|chang+e|switch|search|find|send|message)\b",
             cleaned,
             re.IGNORECASE,
         )
-        and re.search(
+    )
+    has_gui_claim = bool(
+        re.search(
             r"\b(drew|drawn|painted|clicked|opened|completed|ran through|all \d+ steps|visible on|verified|"
             r"canvas|house|should be there|played|playing|now playing|searched|search box|results|"
             r"player controls|song|playlist)\b",
@@ -108,6 +139,19 @@ def _looks_like_hallucinated_action(cleaned: str, reply_text: str) -> tuple[bool
             re.IGNORECASE,
         )
     )
+    # Also catch blatantly fabricated execution narration even when the user prompt had no action verb (e.g. "try again").
+    strong_unprompted_claim = bool(
+        re.search(
+            r"(?:the agent (?:opened|drew|clicked|typed|tried|ran|searched)|"
+            r"node kept timing out|all \d+ steps (?:went|ran) through|"
+            r"search box-la type panni|player controls-la paatha|"
+            r"color palette click didn't register|"
+            r"tried to add a sun|screen changed each time)",
+            reply_text,
+            re.IGNORECASE,
+        )
+    )
+    wants_gui_action = (has_gui_verb and has_gui_claim) or strong_unprompted_claim
     return wants_file_action, wants_gui_action
 
 
@@ -175,6 +219,14 @@ def _match_fast_path_plan(text: str) -> dict[str, Any] | None:
     m_calc = re.match(r"^(?:calc(?:ulate)?|eval)\s+([0-9+\-*/().%\s]+)$", q, re.I)
     if m_calc:
         return {"goal": f"Calculate {m_calc.group(1).strip()}", "steps": [{"tool": "CALC_CONVERT", "args": {"expression": m_calc.group(1).strip()}, "reason": "Fast-path calculator"}]}
+    m_term = _FAST_TERMINAL_RE.match(q)
+    if m_term:
+        cmd_txt = m_term.group(1).strip()
+        if cmd_txt:
+            return {
+                "goal": f"Run terminal command: {cmd_txt[:80]}",
+                "steps": [{"tool": "RUN_TERMINAL", "args": {"command": cmd_txt}, "reason": "Fast-path terminal command"}],
+            }
     cursor_first = os.environ.get("PARADOX_CURSOR_FIRST", "").strip() == "1"
     if cursor_first and (_FAST_CURSOR_OPEN_RE.match(q) or _FAST_CURSOR_GUI_RE.match(q)):
         return {
@@ -470,6 +522,17 @@ class ConversationManager:
             system_prompt += f"\n\nEARLIER SESSION SUMMARY (AUTO-COMPACTED):\n{compacted_summary}"
 
         fast_plan = _match_fast_path_plan(cleaned) if self.planner is not None else None
+        if self.planner is not None and fast_plan is None and _BARE_RETRY_RE.match(cleaned):
+            retry_goal = _resolve_retry_goal(cleaned, recent)
+            if retry_goal:
+                resolved = _match_fast_path_plan(retry_goal)
+                if resolved is not None:
+                    fast_plan = {"goal": f"{resolved['goal']} (retry)", "steps": resolved["steps"]}
+                elif os.environ.get("PARADOX_CURSOR_FIRST", "").strip() == "1":
+                    fast_plan = {
+                        "goal": f"{retry_goal} (retry cleanly and verify result)",
+                        "steps": [{"tool": "SKYDIVE_CURSOR_TASK", "args": {"goal": retry_goal, "max_steps": 16}, "reason": "Resolved bare retry"}],
+                    }
         if self.planner is not None and fast_plan is not None:
             task, final_text = await self.planner.run_plan(
                 goal=fast_plan["goal"],
@@ -634,8 +697,19 @@ class ConversationManager:
                 }
                 return
 
-        # <1ms deterministic fast-path BEFORE prompt/history DB work
+        # <1ms deterministic fast-path BEFORE prompt/history DB work (including bare 'try again' resolution)
         fast_plan = _match_fast_path_plan(cleaned) if self.planner is not None else None
+        if self.planner is not None and fast_plan is None and _BARE_RETRY_RE.match(cleaned):
+            retry_goal = _resolve_retry_goal(cleaned, self.store.get_recent_messages(limit=12))
+            if retry_goal:
+                resolved = _match_fast_path_plan(retry_goal)
+                if resolved is not None:
+                    fast_plan = {"goal": f"{resolved['goal']} (retry)", "steps": resolved["steps"]}
+                elif os.environ.get("PARADOX_CURSOR_FIRST", "").strip() == "1":
+                    fast_plan = {
+                        "goal": f"{retry_goal} (retry cleanly and verify result)",
+                        "steps": [{"tool": "SKYDIVE_CURSOR_TASK", "args": {"goal": retry_goal, "max_steps": 16}, "reason": "Resolved bare retry"}],
+                    }
         if self.planner is not None and fast_plan is not None:
             t_fast = time.perf_counter()
             task, final_text = await self.planner.run_plan(

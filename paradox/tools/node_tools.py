@@ -286,11 +286,27 @@ def register_node_tools(registry: ToolRegistry, node_bridge: Any) -> None:
             stdout = str(data.get("stdout") or "").strip()
             stderr = str(data.get("stderr") or "").strip()
             cwd_out = str(data.get("cwd") or cwd or "")
-            preview = (stdout or stderr or "(no output)")[:1600]
+            exit_code = int(data.get("exit_code", 0) or 0)
+            timed_out = bool(data.get("timed_out", False))
+            elapsed_ms = int(data.get("elapsed_ms", 0) or 0)
+            parts: list[str] = []
+            if stdout:
+                parts.append(stdout[:1200])
+            if stderr:
+                parts.append(f"[stderr]\n{stderr[:600]}")
+            preview = "\n".join(parts) if parts else "(no output)"
+            status_tag = "TIMED OUT" if timed_out else f"exit={exit_code}"
+            ok_cmd = (exit_code == 0) and not timed_out
+            err_msg = (
+                f"Command timed out after {elapsed_ms}ms."
+                if timed_out
+                else (f"Command exited with code {exit_code}." if exit_code != 0 else None)
+            )
             return ToolResult(
-                ok=True,
+                ok=ok_cmd,
                 tool="RUN_TERMINAL",
-                summary=f"[{cwd_out or 'terminal'}] exit={data.get('exit_code', 0)}:\n{preview}",
+                summary=f"[{cwd_out or 'terminal'}] {status_tag} ({elapsed_ms}ms):\n{preview}",
+                error=err_msg,
                 data={"device_id": res.get("device_id", ""), "tier": tier, **data},
             )
         return _result_from_rpc("RUN_TERMINAL", "terminal_exec", res)
