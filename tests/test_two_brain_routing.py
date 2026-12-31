@@ -89,8 +89,8 @@ def test_router_registers_optional_expert_vision_slot(monkeypatch) -> None:
 
 
 def test_skydive_escalates_only_on_hard_steps_and_audit() -> None:
-    b0, b1 = _make_jpeg((15, 15, 15)), _make_jpeg((235, 235, 235))
-    frames = iter([b0, b0, b1, b1, b1])  # step 1 unchanged -> step 2 escalates!
+    b0, b1, b2 = _make_jpeg((15, 15, 15)), _make_jpeg((235, 235, 235)), _make_jpeg((40, 180, 90))
+    frames = iter([b0, b0, b1, b2, b2])  # step 1 unchanged -> step 2 escalates; step 2 & 3 change -> drops back to fast!
     tiers_seen: list[tuple[str, str]] = []
     progress: list[str] = []
 
