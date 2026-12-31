@@ -313,9 +313,16 @@ def test_action_ledger_focus_auditor_retry_and_terminal(monkeypatch) -> None:
     assert audit_calls == 2
     assert res["done"] is False and "visual audit failed" in res["summary"]
 
-    # 4. Bare retry resolver & verb-less hallucination gate
+    # 4. Bare retry resolver (skipping 'option2'/'yes') & verb-less hallucination gate
     hist = [{"role": "user", "content": "Open ms paint and draw a house"}, {"role": "assistant", "content": "done"}]
     assert _resolve_retry_goal("try again", hist) == "Open ms paint and draw a house"
+    hist_opt = [
+        {"role": "user", "content": "install blender or open chrome and search blender download"},
+        {"role": "assistant", "content": "option 1 or option 2?"},
+        {"role": "user", "content": "option2"},
+        {"role": "assistant", "content": "failed"},
+    ]
+    assert _resolve_retry_goal("retry", hist_opt) == "install blender or open chrome and search blender download (user selected: option2)"
     assert _looks_like_hallucinated_action("try again", "The agent opened Paint and tried to add a sun.") == (False, True)
 
     # 5. Terminal fast-path & PowerShell read-only classification

@@ -1123,26 +1123,40 @@ def register_vision_tools(
             data={"points_count": len(clean_pts), "button": btn, "screen_changed": screen_changed},
         )
 
-    async def type_text(text: str, auto_indent_editor: bool = False, paste_fast: bool = False) -> ToolResult:
+    async def type_text(
+        text: str,
+        auto_indent_editor: bool = False,
+        paste_fast: bool = False,
+        press_enter: bool = False,
+        target: str = "",
+    ) -> ToolResult:
         if _use_laptop():
             blocked = _require_laptop("TYPE_TEXT")
             if blocked is not None:
                 return blocked
+            t_low = (target or "").strip().lower()
+            if t_low and any(k in t_low for k in ("address bar", "url bar", "location bar")):
+                await node_bridge.call_tool(None, "press_key", {"keys": "ctrl+l"})
+                await asyncio.sleep(0.1)
             use_paste = bool(paste_fast) or (len(text) >= 128 and "\n" in text)
             res = await node_bridge.call_tool(None, "type_text", {"text": text, "paste_fast": use_paste})
             if not res.get("ok"):
                 err = str(res.get("error") or "Remote type failed.")
                 return ToolResult(ok=False, tool="TYPE_TEXT", summary=err, error=err, data=res)
+            if press_enter:
+                await node_bridge.call_tool(None, "press_key", {"keys": "enter"})
             return ToolResult(
                 ok=True,
                 tool="TYPE_TEXT",
-                summary=f"Typed {len(text)} character(s) on paired laptop '{res.get('device_id', '')}'.",
-                data={"length": len(text), "paste_fast": use_paste, "device_id": res.get("device_id", ""), "remote": res},
+                summary=f"Typed {len(text)} character(s){' + Enter' if press_enter else ''} on paired laptop '{res.get('device_id', '')}'.",
+                data={"length": len(text), "paste_fast": use_paste, "press_enter": bool(press_enter), "device_id": res.get("device_id", ""), "remote": res},
             )
         ok, err = await asyncio.to_thread(input_ctrl.type_code_text, text, auto_indent_editor=bool(auto_indent_editor))
         if not ok:
             return ToolResult(ok=False, tool="TYPE_TEXT", summary=f"Type failed: {err}", error=err)
-        return ToolResult(ok=True, tool="TYPE_TEXT", summary=f"Typed {len(text)} character(s).", data={"length": len(text)})
+        if press_enter:
+            await asyncio.to_thread(input_ctrl.press_key, "enter")
+        return ToolResult(ok=True, tool="TYPE_TEXT", summary=f"Typed {len(text)} character(s){' + Enter' if press_enter else ''}.", data={"length": len(text), "press_enter": bool(press_enter)})
 
     async def screen_type_answer(
         text: str = "",
@@ -1698,7 +1712,12 @@ def register_vision_tools(
             name="TYPE_TEXT",
             category="input",
             description="Type text (supporting newlines, tabs, and code auto-indent clearing) into the currently focused application input",
-            parameters={"text": "text string to type", "auto_indent_editor": "true/false clear editor auto-indent after newlines"},
+            parameters={
+                "text": "text string to type",
+                "target": "optional UI target (if 'address bar'/'url bar', focuses via Ctrl+L first)",
+                "press_enter": "true/false press Enter after typing",
+                "auto_indent_editor": "true/false clear editor auto-indent after newlines",
+            },
             required_params=("text",),
             handler=type_text,
         )

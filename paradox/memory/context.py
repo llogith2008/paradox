@@ -92,10 +92,24 @@ _BARE_RETRY_RE = re.compile(
 )
 
 
+_NON_GOAL_FOLLOWUP_RE = re.compile(
+    r"^(?:hey\s+|ok(?:ay)?\s+|please\s+|pls\s+|bro\s+|da\s+)*"
+    r"(?:yes|yeah|yep|yup|no|nope|nah|ok|okay|sure|cancel|stop|abort|approve|proceed|go\s+ahead|do\s+it|"
+    r"opt(?:ion)?\s*#?\d+|#?\d+|(?:the\s+)?(?:first|second|third|fourth|last|that|this)(?:\s+one)?)"
+    r"(?:\s+(?:bro|da|pls|please))*[.!?]*$",
+    re.IGNORECASE,
+)
+
+
 def _resolve_retry_goal(cleaned: str, recent_messages: list[dict[str, Any]]) -> str | None:
-    """Resolve bare follow-up retries ('try again', 'retry', 'fix it') to the last real user task."""
+    """Resolve bare follow-up retries ('try again', 'retry', 'fix it') to the last real user task.
+
+    Skips confirmations ('yes') and bare option selections ('option2'), preserving any
+    selected option as a suffix so the planner/cursor agent keeps full context.
+    """
     if not _BARE_RETRY_RE.match((cleaned or "").strip()):
         return None
+    picked_option = ""
     for msg in reversed(recent_messages):
         if str(msg.get("role") or "") != "user":
             continue
@@ -104,7 +118,11 @@ def _resolve_retry_goal(cleaned: str, recent_messages: list[dict[str, Any]]) -> 
             continue
         if _BARE_RETRY_RE.match(prev):
             continue
-        return prev
+        if _NON_GOAL_FOLLOWUP_RE.match(prev):
+            if not picked_option and re.search(r"(?:opt(?:ion)?\s*#?\d+|\b(?:first|second|third|last)\b)", prev, re.I):
+                picked_option = prev
+            continue
+        return f"{prev} (user selected: {picked_option})" if picked_option else prev
     return None
 
 

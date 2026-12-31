@@ -418,7 +418,7 @@ class SkydiveCursorAgent:
         for i, it in enumerate(history[-6:]):
             if it.get("action") == "parse_error":
                 hist_lines.append(
-                    f"{i + 1}. PARSE_ERROR (use exact «...» guillemets like «click_id 5» or «type! \"text\"»): {str(it.get('detail') or '')[:60]}"
+                    f"{i + 1}. PARSE_ERROR (use exact «...» guillemets and INTEGER coords 0..1000 like «click 500,300» — NEVER literal letters x or y): {str(it.get('detail') or '')[:60]}"
                 )
             else:
                 hist_lines.append(f"{i + 1}. {it.get('detail', it.get('action'))} (changed={it.get('changed')})")
@@ -472,11 +472,13 @@ class SkydiveCursorAgent:
             "Done so far:\n" + ("\n".join(hist_lines) if hist_lines else "(nothing yet)") + stall + "\n\n"
             "Reply ONLY with 1-4 PARADOX-RIL commands. Coordinates are normalized 0..1000 "
             "(read the cyan 0..1000 ruler ticks on the top and left edges of the image for exact positions!):\n"
-            "«click_id N» «dclick_id N» «click_ui \"Button Name\"» «click x,y» «dclick x,y» «rclick x,y» «move x,y» «drag x1,y1 x2,y2» "
-            "«draw x1,y1 x2,y2 x3,y3 ...» «type \"text\"» «type! \"text then Enter\"» «key ctrl+s» "
+            "«click_id 9» «dclick_id 12» «click_ui \"Button Name\"» «click 500,300» «dclick 420,380» «rclick 500,300» «move 500,300» «drag 300,400 600,400» "
+            "«draw 300,500 500,500 500,700 300,700 300,500» «type \"text\"» «type! \"text then Enter\"» «key ctrl+s» "
             "«scroll down 3» «wait 300» «open Apple Music» «focus \"Paint\"» «done \"what is now visible\"»\n"
             "Rules:\n"
+            "- Coordinates MUST be integers 0..1000 (NEVER write literal letters like x or y!).\n"
             f"- {launch_hint} If another window stole focus, use «focus \"App Name\"» (instant zero-misclick focus recovery).\n"
+            "- Browsers (Chrome/Edge): if 'Who's using Chrome?' profile picker is open, click the primary profile FIRST and STOP that turn. To open a URL, press «key ctrl+l» then «type! \"https://...\"» (do NOT eyeball address-bar coords).\n"
             "- When a control has a yellow numbered tag [1], [2], ... on screen, use «click_id N» (or «dclick_id N» to double-click a song row/desktop icon) for instant 100% pixel-exact clicking!\n"
             "- Taskbar & Desktop apps: ALWAYS use their yellow [N] tag («click_id N»), «click_ui \"App Name\"», or «open App Name» — NEVER eyeball raw coordinates on the dense taskbar, and NEVER click unrelated taskbar icons like Chrome when the target app is already open.\n"
             "- After clicking a taskbar icon, menu, Start search result, or dialog button, STOP your reply there — do NOT chain clicks into a window that hasn't opened yet.\n"

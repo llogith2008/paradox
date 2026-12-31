@@ -105,7 +105,7 @@ impl PersistentShell {
             .ok_or_else(|| PlatformError::Command("shell stdin unavailable".into()))?;
         if kind == ShellKind::PowerShell {
             let _ = stdin.write_all(
-                b"[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n",
+                b"[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = [System.Text.UTF8Encoding]::new($false); $wa = Join-Path $env:LOCALAPPDATA 'Microsoft\\WindowsApps'; if ((Test-Path $wa) -and ($env:PATH -notlike \"*$wa*\")) { $env:PATH = \"$env:PATH;$wa\" }\n",
             );
             let _ = stdin.flush();
         }
