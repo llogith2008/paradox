@@ -84,6 +84,8 @@ def ril_step_to_cursor_item(step: dict[str, Any] | None) -> dict[str, Any] | Non
             "button": a.get("button", "left"),
             "double": bool(a.get("double", False)),
         }
+    if tool == "CLICK_UI":
+        return {"action": "click_ui", "name": a.get("name", "")}
     if tool == "MOVE_MOUSE":
         return {"action": "move", "x": a.get("x"), "y": a.get("y")}
     if tool == "DRAG_MOUSE":
@@ -149,6 +151,8 @@ def _item_label(item: dict[str, Any]) -> str:
     act = str(item.get("action") or "")
     if act in {"click", "move"}:
         return f"{act} {item.get('x')},{item.get('y')}"
+    if act == "click_ui":
+        return f"click_ui \"{item.get('name')}\""
     if act == "drag":
         return f"drag {item.get('x1')},{item.get('y1')}→{item.get('x2')},{item.get('y2')}"
     if act == "draw":
@@ -307,11 +311,13 @@ class SkydiveCursorAgent:
             "Done so far:\n" + ("\n".join(hist_lines) if hist_lines else "(nothing yet)") + stall + "\n\n"
             "Reply ONLY with 1-4 PARADOX-RIL commands. Coordinates are normalized 0..1000 "
             "(read the cyan 0..1000 ruler ticks on the top and left edges of the image for exact positions!):\n"
-            "«click x,y» «dclick x,y» «rclick x,y» «move x,y» «drag x1,y1 x2,y2» "
+            "«click_ui \"Button Name\"» «click x,y» «dclick x,y» «rclick x,y» «move x,y» «drag x1,y1 x2,y2» "
             "«draw x1,y1 x2,y2 x3,y3 ...» «type \"text\"» «type! \"text then Enter\"» «key ctrl+s» "
             "«scroll down 3» «wait 300» «open mspaint» «done \"what is now visible\"»\n"
             "Rules:\n"
             f"- {launch_hint}\n"
+            "- Prefer «click_ui \"Control Name\"» for named buttons/tools/swatches (zero pixel drift, <40ms locally on the laptop!) "
+            "and chain predictable UI bursts in one reply (e.g. «click_ui \"Fill with color\"» «click_ui \"Red\"» «click 480,550»).\n"
             "- Drawing/Coloring in Paint: FIRST check the white canvas bounds and cyan ruler ticks. Keep ALL draw/drag "
             "points strictly inside the white canvas with >=30 margin. To COLOR inside a closed shape, FIRST verify "
             "the Fill/Bucket tool (NOT Pencil!) is highlighted in Tools, then click the color swatch, then click INSIDE "
@@ -740,6 +746,11 @@ class SkydiveCursorAgent:
                 btn = "right" if act == "right_click" else str(item.get("button") or "left").lower()
                 dbl = (act == "double_click") or bool(item.get("double", False))
                 return [{"action": "click", "args": {"x": px, "y": py, "button": btn, "double": dbl, "fast": True}}]
+            if act == "click_ui":
+                name = str(item.get("name") or "").strip()
+                if not name:
+                    return []
+                return [{"action": "click_ui", "args": {"name": name, "button": "left", "double": False}}]
             if act == "move" and "x" in item and "y" in item:
                 return [{"action": "move_mouse", "args": {"x": _norm_to_px(item["x"], w), "y": _norm_to_px(item["y"], h)}}]
             if act == "drag" and all(k in item for k in ("x1", "y1", "x2", "y2")):

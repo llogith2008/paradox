@@ -352,6 +352,7 @@ impl NodeClient {
             "batch_actions",
             "persistent_terminal",
             "inspect_ui",
+            "click_ui",
         ] {
             if !capabilities.iter().any(|c| c == cap) {
                 capabilities.push(cap.to_string());

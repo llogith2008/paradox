@@ -232,6 +232,18 @@ pub trait PlatformBackend: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// Resolve a UI control by name in the foreground window via OS UIA, glide to its center, and click.
+    fn click_ui(
+        &self,
+        _name: &str,
+        _button: MouseButton,
+        _double: bool,
+    ) -> Result<UiElementInfo, PlatformError> {
+        Err(PlatformError::Unsupported(
+            "click_ui is not supported on this backend".into(),
+        ))
+    }
+
     /// Low-latency click (skips redundant hover/down settle sleeps when `fast=true`).
     fn click_fast(
         &self,

@@ -857,11 +857,12 @@ mod win32 {
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows,
-        GetSystemMetrics, GetWindowThreadProcessId, IsWindowVisible, PeekMessageW, RegisterClassW,
-        SetWindowPos, ShowWindow, TranslateMessage, UpdateLayeredWindow, HWND_TOPMOST, MSG,
-        PM_REMOVE, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-        SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, ULW_ALPHA, WNDCLASSW, WS_EX_LAYERED,
-        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+        GetCursorPos, GetSystemMetrics, GetWindowThreadProcessId, IsWindowVisible, PeekMessageW,
+        RegisterClassW, SetWindowPos, ShowWindow, TranslateMessage, UpdateLayeredWindow,
+        HWND_TOPMOST, MSG, PM_REMOVE, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+        SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, ULW_ALPHA, WNDCLASSW,
+        WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+        WS_POPUP,
     };
 
     use super::{
@@ -1146,7 +1147,7 @@ mod win32 {
         loop {
             pump_messages();
 
-            let (snapshot, now) = {
+            let (mut snapshot, now) = {
                 let mut guard = match shared.state.lock() {
                     Ok(g) => g,
                     Err(_) => break,
@@ -1175,6 +1176,18 @@ mod win32 {
 
             if snapshot.shutdown {
                 break;
+            }
+
+            // Lock the glowing cursor ring 1:1 to the real OS cursor tip while active so the
+            // visual overlay never races ahead of or lags behind actual pointer movement.
+            if snapshot.visible {
+                let mut pt = POINT { x: 0, y: 0 };
+                if unsafe { GetCursorPos(&mut pt) } != 0 {
+                    snapshot.start_x = pt.x as f32;
+                    snapshot.start_y = pt.y as f32;
+                    snapshot.target_x = pt.x as f32;
+                    snapshot.target_y = pt.y as f32;
+                }
             }
 
             let (screen_left, screen_top, screen_w, screen_h) = unsafe {

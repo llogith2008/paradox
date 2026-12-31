@@ -381,7 +381,7 @@ pub fn dispatch_action(
                         std::thread::sleep(std::time::Duration::from_millis(ms));
                         Ok(json!({ "ok": true, "ms": ms }))
                     }
-                    "move_mouse" | "click_screen" | "click" | "drag_mouse" | "draw_path"
+                    "move_mouse" | "click_screen" | "click" | "click_ui" | "drag_mouse" | "draw_path"
                     | "scroll" | "type_text" | "press_key" | "focus_window" | "clipboard_set" => {
                         dispatch_action(backend, sub_action, &sub_args)
                     }
@@ -485,6 +485,19 @@ pub fn dispatch_action(
                 .clamp(1, 64) as usize;
             let elements = backend.inspect_ui(max_elements)?;
             Ok(json!({ "elements": elements, "count": elements.len() }))
+        }
+        "click_ui" => {
+            let obj = require_obj(args)?;
+            let name = obj
+                .get("name")
+                .or_else(|| obj.get("target"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| PlatformError::InvalidArg("missing 'name' string".into()))?;
+            validate_bounded_nonempty(name, "name", MAX_QUERY_BYTES)?;
+            let button = parse_button(obj.get("button"))?;
+            let double = optional_bool(obj, "double", false)?;
+            let el = backend.click_ui(name, button, double)?;
+            Ok(serde_json::to_value(el)?)
         }
         other => Err(PlatformError::UnknownAction(other.to_string())),
     }

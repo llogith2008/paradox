@@ -64,13 +64,13 @@ const START_MENU_MAX_ENTRIES: usize = 2_000;
 const APP_CACHE_TTL: Duration = Duration::from_secs(60);
 const CLICK_HOVER_SETTLE: Duration = Duration::from_millis(25);
 const CLICK_DOWN_SETTLE: Duration = Duration::from_millis(25);
-const FAST_CLICK_HOVER_SETTLE: Duration = Duration::from_millis(5);
-const FAST_CLICK_DOWN_SETTLE: Duration = Duration::from_millis(8);
+const FAST_CLICK_HOVER_SETTLE: Duration = Duration::from_millis(18);
+const FAST_CLICK_DOWN_SETTLE: Duration = Duration::from_millis(18);
 const MODIFIER_SETTLE: Duration = Duration::from_millis(5);
 const TYPE_CHUNK_EVENTS: usize = 128;
 const DOUBLE_CLICK_GAP: Duration = Duration::from_millis(40);
 const DRAG_PRE_SETTLE: Duration = Duration::from_millis(25);
-const DRAG_STEP_DELAY: Duration = Duration::from_millis(5);
+const DRAG_STEP_DELAY: Duration = Duration::from_millis(3);
 const DRAG_DOWN_SETTLE: Duration = Duration::from_millis(30);
 const DRAG_UP_SETTLE: Duration = Duration::from_millis(15);
 const MAX_PATH_POINTS: usize = 500;
@@ -336,29 +336,52 @@ fn move_mouse_abs(x: i32, y: i32) -> Result<(), PlatformError> {
     Ok(())
 }
 
-/// Smoothly glide the real Win32 cursor across the screen using a distance-adaptive
-/// cubic smoothstep ease curve, improving hover hit-testing and visual trackability.
+/// High-resolution sleep bypassing Windows' default 15.6 ms timer quantization
+/// so 240+ Hz cursor glides, drags, and WinUI3/Electron click holds stay exact.
+fn precise_sleep(dur: Duration) {
+    if dur.is_zero() {
+        return;
+    }
+    let deadline = Instant::now() + dur;
+    while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
+        if rem > Duration::from_millis(16) {
+            thread::sleep(rem - Duration::from_millis(16));
+        } else {
+            std::hint::spin_loop();
+        }
+    }
+}
+
+/// Smoothly glide the real Win32 cursor along a subtle quadratic Bezier arc with
+/// cubic smoothstep easing at ~240+ Hz for natural motion and reliable hover hit-testing.
 fn glide_mouse_abs(x: i32, y: i32) -> Result<(), PlatformError> {
     let mut start = POINT { x, y };
     if unsafe { GetCursorPos(&mut start) } != 0 {
         let dx = (x - start.x) as f64;
         let dy = (y - start.y) as f64;
         let dist = (dx * dx + dy * dy).sqrt();
-        if dist > 24.0 {
-            let steps = ((dist / 45.0).round() as u32).clamp(10, 24);
+        if dist > 20.0 {
+            let steps = ((dist / 32.0).round() as u32).clamp(14, 32);
+            // Subtle perpendicular control point for a natural arc instead of a rigid straight line.
+            let sign = if (x.wrapping_add(y)) & 1 == 0 { 1.0 } else { -1.0 };
+            let arc = (dist * 0.06).clamp(4.0, 26.0) * sign;
+            let nx = -dy / dist;
+            let ny = dx / dist;
+            let cx = start.x as f64 + dx * 0.5 + nx * arc;
+            let cy = start.y as f64 + dy * 0.5 + ny * arc;
             for i in 1..=steps {
                 let (px, py) = if i == steps {
                     (x, y)
                 } else {
                     let t = i as f64 / steps as f64;
-                    let eased = t * t * (3.0 - 2.0 * t);
-                    (
-                        start.x + (dx * eased).round() as i32,
-                        start.y + (dy * eased).round() as i32,
-                    )
+                    let e = t * t * (3.0 - 2.0 * t);
+                    let u = 1.0 - e;
+                    let bx = u * u * start.x as f64 + 2.0 * u * e * cx + e * e * x as f64;
+                    let by = u * u * start.y as f64 + 2.0 * u * e * cy + e * e * y as f64;
+                    (bx.round() as i32, by.round() as i32)
                 };
                 move_mouse_abs(px, py)?;
-                thread::sleep(Duration::from_millis(3));
+                precise_sleep(Duration::from_millis(2));
             }
             return Ok(());
         }
@@ -792,14 +815,14 @@ impl PlatformBackend for WindowsPlatform {
         };
         // Smoothly glide cursor so hover hit-testing and visual Skydive tracking work cleanly.
         glide_mouse_abs(x, y)?;
-        thread::sleep(hover_settle);
+        precise_sleep(hover_settle);
         let guard = MouseButtonGuard::press(down, up)?;
-        thread::sleep(down_settle);
+        precise_sleep(down_settle);
         guard.release()?;
         if double {
-            thread::sleep(DOUBLE_CLICK_GAP);
+            precise_sleep(DOUBLE_CLICK_GAP);
             let guard2 = MouseButtonGuard::press(down, up)?;
-            thread::sleep(down_settle);
+            precise_sleep(down_settle);
             guard2.release()?;
         }
         Ok(())
@@ -1076,14 +1099,14 @@ impl PlatformBackend for WindowsPlatform {
         let clamped_steps = steps.clamp(1, 200);
         let (down, up) = mouse_button_flags(button);
         glide_mouse_abs(x1, y1)?;
-        thread::sleep(DRAG_PRE_SETTLE);
+        precise_sleep(DRAG_PRE_SETTLE);
         let guard = MouseButtonGuard::press(down, up)?;
-        thread::sleep(DRAG_DOWN_SETTLE);
+        precise_sleep(DRAG_DOWN_SETTLE);
         for (px, py) in interpolate_segment(x1, y1, x2, y2, clamped_steps) {
             move_mouse_abs(px, py)?;
-            thread::sleep(DRAG_STEP_DELAY);
+            precise_sleep(DRAG_STEP_DELAY);
         }
-        thread::sleep(DRAG_UP_SETTLE);
+        precise_sleep(DRAG_UP_SETTLE);
         guard.release()
     }
 
@@ -1102,18 +1125,18 @@ impl PlatformBackend for WindowsPlatform {
         let clamped_steps = steps_per_segment.clamp(1, 200);
         let (down, up) = mouse_button_flags(button);
         glide_mouse_abs(points[0][0], points[0][1])?;
-        thread::sleep(DRAG_PRE_SETTLE);
+        precise_sleep(DRAG_PRE_SETTLE);
         let guard = MouseButtonGuard::press(down, up)?;
-        thread::sleep(DRAG_DOWN_SETTLE);
+        precise_sleep(DRAG_DOWN_SETTLE);
         for seg in points.windows(2) {
             for (px, py) in
                 interpolate_segment(seg[0][0], seg[0][1], seg[1][0], seg[1][1], clamped_steps)
             {
                 move_mouse_abs(px, py)?;
-                thread::sleep(DRAG_STEP_DELAY);
+                precise_sleep(DRAG_STEP_DELAY);
             }
         }
-        thread::sleep(DRAG_UP_SETTLE);
+        precise_sleep(DRAG_UP_SETTLE);
         guard.release()
     }
 
@@ -1252,5 +1275,34 @@ impl PlatformBackend for WindowsPlatform {
         } else {
             Ok(Vec::new())
         }
+    }
+
+    fn click_ui(
+        &self,
+        name: &str,
+        button: MouseButton,
+        double: bool,
+    ) -> Result<UiElementInfo, PlatformError> {
+        let query = name.trim();
+        if query.is_empty() || query.contains('\0') {
+            return Err(PlatformError::InvalidArg("invalid UI control name".into()));
+        }
+        let elements = self.inspect_ui(64)?;
+        let q_low = query.to_ascii_lowercase();
+        let best = elements
+            .into_iter()
+            .filter_map(|el| match_text_score(&el.name, &q_low).map(|score| (score, el)))
+            .min_by_key(|(score, _)| *score)
+            .map(|(_, el)| el)
+            .ok_or_else(|| {
+                PlatformError::InvalidArg(format!("no foreground UI control matching '{query}'"))
+            })?;
+        let (vx, vy, vw, vh) = virtual_screen_rect();
+        let cx_norm = (best.norm_rect[0] + best.norm_rect[2]) / 2;
+        let cy_norm = (best.norm_rect[1] + best.norm_rect[3]) / 2;
+        let px = vx + ((cx_norm as i64 * vw.max(1) as i64) / 1000) as i32;
+        let py = vy + ((cy_norm as i64 * vh.max(1) as i64) / 1000) as i32;
+        self.click_fast(px, py, button, double, true)?;
+        Ok(best)
     }
 }

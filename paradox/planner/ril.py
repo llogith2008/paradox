@@ -18,6 +18,7 @@ _COORD_RE = re.compile(r"^(-?\d+)\s*,\s*(-?\d+)$")
 _SUPPORTED_VERBS = frozenset(
     {
         "click",
+        "click_ui",
         "rclick",
         "dclick",
         "doubleclick",
@@ -77,6 +78,12 @@ def parse_ril_command(body: str) -> dict[str, Any] | None:
         if clicks == 2:
             args["double"] = True
         return {"tool": "CLICK_SCREEN", "args": args, "reason": f"RIL {verb}"}
+
+    if verb == "click_ui":
+        target = _strip_quotes(arg_str)
+        if not target:
+            return None
+        return {"tool": "CLICK_UI", "args": {"name": target}, "reason": "RIL click_ui"}
 
     if verb in {"type", "type!"}:
         if not arg_str:
@@ -180,7 +187,7 @@ def ril_instructions() -> str:
     return (
         "\n- For ultra-fast single-step desktop reflexes (when NOT headless), you may output bare PARADOX-RIL "
         "commands on the very first character (much shorter/faster than JSON):\n"
-        "  «click 512,340» | «rclick 512,340» | «dclick 512,340» | «type \"hello\"» | «type! \"search\"» | "
+        "  «click 512,340» | «click_ui \"Save\"» | «rclick 512,340» | «dclick 512,340» | «type \"hello\"» | «type! \"search\"» | "
         "«key ctrl+l» | «scroll down 3» | «move 512,340» | «drag 100,200 300,400» | «open chromium» | "
         "«url https://example.com» | «shot»\n"
         "  Use full ```paradox-plan``` JSON for complex multi-step DAGs or non-reflex tools."

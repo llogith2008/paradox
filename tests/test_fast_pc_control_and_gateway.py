@@ -563,4 +563,12 @@ def test_flashcua_ril_streaming_and_device_reuse(tmp_path: Any, monkeypatch: pyt
     diff = compute_frame_diff_info(wb_buf.getvalue(), wa_buf.getvalue())
     assert diff["changed"] is True and diff["full_changed"] is True
 
+    # 13. Local click_ui RIL verb parses to CLICK_UI and maps to batch_actions step
+    cui_cmd = parse_ril_command('click_ui "Fill with color"')
+    assert cui_cmd is not None and cui_cmd["tool"] == "CLICK_UI" and cui_cmd["args"]["name"] == "Fill with color"
+    cui_steps = SkydiveCursorAgent(router=None, node_bridge=None)._to_batch_steps(
+        {"action": "click_ui", "name": "Fill with color"}, 1920, 1080
+    )
+    assert cui_steps == [{"action": "click_ui", "args": {"name": "Fill with color", "button": "left", "double": False}}]
+
 

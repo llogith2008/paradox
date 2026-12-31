@@ -38,6 +38,7 @@ _ACTION_TO_TOOL: dict[str, str] = {
     "open_app": "OPEN_APP",
     "screenshot": "SCREENSHOT",
     "click": "CLICK_SCREEN",
+    "click_ui": "CLICK_UI",
     "move_mouse": "MOVE_MOUSE",
     "drag_mouse": "DRAG_MOUSE",
     "draw_path": "DRAW_PATH",
