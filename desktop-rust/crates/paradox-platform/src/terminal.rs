@@ -350,7 +350,7 @@ fn build_framed_command(
             script.push_str("\n} catch {\n");
             script.push_str("  [Console]::Error.WriteLine($_.Exception.Message)\n");
             script.push_str("  $__px_ok = $false\n");
-            script.push_str("}\n");
+            script.push_str("}\n\n");
             script.push_str(
                 "$__px_ok = $__px_ok -and $?; $__px_rc = if ($__px_ok) { if ($global:LASTEXITCODE -is [int]) { $global:LASTEXITCODE } else { 0 } } else { if ($global:LASTEXITCODE -is [int] -and $global:LASTEXITCODE -ne 0) { $global:LASTEXITCODE } else { 1 } }\n",
             );
