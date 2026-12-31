@@ -244,19 +244,19 @@ class ParadoxSettings:
         "expert_vision"
         if os.environ.get("VISION_EXPERT_BASE_URL", "").strip()
         else (
-            "nvidia"
-            if os.environ.get("NVIDIA_API_KEY", "").strip()
-            else ("gemini" if os.environ.get("GEMINI_API_KEY", "").strip() else "modal_qwen")
+            "gemini"
+            if os.environ.get("GEMINI_API_KEY", "").strip()
+            else ("nvidia" if os.environ.get("NVIDIA_API_KEY", "").strip() else "modal_qwen")
         ),
     )
     vision_expert_model: str = os.environ.get(
         "PARADOX_VISION_EXPERT_MODEL",
-        "nvidia/nemotron-3.5-super-vl-120b-a12b"
+        "gemini-3-flash-preview"
         if (
             not os.environ.get("VISION_EXPERT_BASE_URL", "").strip()
-            and os.environ.get("NVIDIA_API_KEY", "").strip()
+            and os.environ.get("GEMINI_API_KEY", "").strip()
         )
-        else "gemini-3-flash-preview",
+        else "nvidia/nemotron-3.5-super-vl-120b-a12b",
     )
     vision_fallback_provider: str = "gemini"
     vision_fallback_model: str = "gemini-3.1-flash-lite"
