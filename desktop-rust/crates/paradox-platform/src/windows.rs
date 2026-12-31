@@ -7,8 +7,9 @@ use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::ptr;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Mutex, Once, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -43,7 +44,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, EnumWindows, GetAncestor, GetCursorPos, GetForegroundWindow,
+    BringWindowToTop, EnumWindows, GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow,
     GetSystemMetrics, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
     IsWindowVisible, SetCursorPos, SetForegroundWindow, ShowWindow, WindowFromPoint, GA_ROOT,
     SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
@@ -356,6 +357,7 @@ fn precise_sleep(dur: Duration) {
 
 /// Auto-focus the top-level window beneath `(x, y)` before clicking so Click #1 on an
 /// unfocused window triggers the button immediately instead of only activating the window.
+/// Skips taskbar windows so clicking Start/Search/tray icons doesn't dismiss open popups.
 fn ensure_window_focused_at(x: i32, y: i32) {
     let hit = unsafe { WindowFromPoint(POINT { x, y }) };
     if hit.is_null() {
@@ -364,6 +366,14 @@ fn ensure_window_focused_at(x: i32, y: i32) {
     let root = unsafe { GetAncestor(hit, GA_ROOT) };
     let target = if root.is_null() { hit } else { root };
     if !target.is_null() && target != unsafe { GetForegroundWindow() } {
+        let mut cls_buf = [0u16; 64];
+        let n = unsafe { GetClassNameW(target, cls_buf.as_mut_ptr(), cls_buf.len() as i32) };
+        if n > 0 {
+            let cls = String::from_utf16_lossy(&cls_buf[..n as usize]);
+            if cls == "Shell_TrayWnd" || cls == "Shell_SecondaryTrayWnd" {
+                return;
+            }
+        }
         unsafe {
             SetForegroundWindow(target);
         }
@@ -371,13 +381,20 @@ fn ensure_window_focused_at(x: i32, y: i32) {
     }
 }
 
-/// Persistent background PowerShell UI Automation worker.
-/// Loads `UIAutomationClient` once and answers queries over stdin/stdout in tens of ms
-/// instead of paying a ~900 ms cold-start on every `inspect_ui` / `click_ui` call.
+enum UiaQueryOutcome {
+    Line(String),
+    Timeout,
+    BrokenPipe,
+}
+
+/// Persistent background PowerShell UI Automation worker with hard per-query timeouts.
+/// Loads `UIAutomationClient` once and reads stdout on a helper thread so a hung UWP/game
+/// UIA tree (e.g. Solitaire) can never block `batch_actions` / `inspect_ui` past ~1.5-3.2s.
 struct UiaWorker {
     child: Child,
     stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+    rx: Receiver<Option<String>>,
+    warm: bool,
 }
 
 impl UiaWorker {
@@ -421,12 +438,13 @@ impl UiaWorker {
             "    $hwnd=[IntPtr]([int64]$p[0]); $lim=[int]$p[1]; $vx=[double]$p[2]; $vy=[double]$p[3]; $sw=[double]$p[4]; $sh=[double]$p[5]; ",
             "    $out = New-Object 'System.Collections.Generic.List[object]'; ",
             "    $seen = New-Object 'System.Collections.Generic.HashSet[string]'; ",
-            "    $fgLim = [math]::Max(1, $lim - 16); ",
+            "    $tbReserve = 24; ",
+            "    $fgLim = [math]::Max(1, $lim - $tbReserve); ",
             "    Collect-Uia $hwnd $fgLim $vx $vy $sw $sh $out $seen; ",
             "    $fgCount = $out.Count; ",
             "    if('ParadoxUia.Native' -as [type]){ ",
             "      $tb = [ParadoxUia.Native]::FindWindowW('Shell_TrayWnd', $null); ",
-            "      if($tb -ne [IntPtr]::Zero -and $tb -ne $hwnd){ Collect-Uia $tb ([math]::Min($lim, $out.Count + 16)) $vx $vy $sw $sh $out $seen }; ",
+            "      if($tb -ne [IntPtr]::Zero -and $tb -ne $hwnd){ Collect-Uia $tb ([math]::Min($lim, $out.Count + $tbReserve)) $vx $vy $sw $sh $out $seen }; ",
             "      if($fgCount -lt 6 -and $out.Count -lt $lim){ ",
             "        $pm = [ParadoxUia.Native]::FindWindowW('Progman', $null); ",
             "        if($pm -ne [IntPtr]::Zero -and $pm -ne $hwnd){ Collect-Uia $pm $lim $vx $vy $sw $sh $out $seen } ",
@@ -446,25 +464,57 @@ impl UiaWorker {
             .ok()?;
         let stdin = child.stdin.take()?;
         let stdout = BufReader::new(child.stdout.take()?);
-        Some(Self { child, stdin, stdout })
+        let (tx, rx) = mpsc::channel::<Option<String>>();
+        thread::spawn(move || {
+            let mut reader = stdout;
+            loop {
+                let mut line = String::new();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => {
+                        let _ = tx.send(None);
+                        break;
+                    }
+                    Ok(_) => {
+                        if tx.send(Some(line)).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        Some(Self {
+            child,
+            stdin,
+            rx,
+            warm: false,
+        })
     }
 
-    fn query(&mut self, hwnd: usize, limit: usize, vx: i32, vy: i32, sw: i32, sh: i32) -> Option<String> {
+    fn query(&mut self, hwnd: usize, limit: usize, vx: i32, vy: i32, sw: i32, sh: i32) -> UiaQueryOutcome {
         let req = format!("{hwnd} {limit} {vx} {vy} {sw} {sh}\n");
-        self.stdin.write_all(req.as_bytes()).ok()?;
-        self.stdin.flush().ok()?;
-        let mut line = String::new();
-        let n = self.stdout.read_line(&mut line).ok()?;
-        if n == 0 {
-            return None;
+        if self.stdin.write_all(req.as_bytes()).is_err() || self.stdin.flush().is_err() {
+            return UiaQueryOutcome::BrokenPipe;
         }
-        Some(line)
+        let timeout = if self.warm {
+            Duration::from_millis(1500)
+        } else {
+            Duration::from_millis(3200)
+        };
+        match self.rx.recv_timeout(timeout) {
+            Ok(Some(line)) => {
+                self.warm = true;
+                UiaQueryOutcome::Line(line)
+            }
+            Ok(None) | Err(RecvTimeoutError::Disconnected) => UiaQueryOutcome::BrokenPipe,
+            Err(RecvTimeoutError::Timeout) => UiaQueryOutcome::Timeout,
+        }
     }
 }
 
 impl Drop for UiaWorker {
     fn drop(&mut self) {
         let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 
@@ -1370,13 +1420,23 @@ impl PlatformBackend for WindowsPlatform {
                 *guard = UiaWorker::spawn();
             }
             if let Some(worker) = guard.as_mut() {
-                if let Some(line) = worker.query(hwnd, limit, vx, vy, sw, sh) {
-                    raw_opt = Some(line);
-                    break;
+                match worker.query(hwnd, limit, vx, vy, sw, sh) {
+                    UiaQueryOutcome::Line(line) => {
+                        raw_opt = Some(line);
+                        break;
+                    }
+                    UiaQueryOutcome::Timeout => {
+                        tracing::warn!(hwnd, "UiaWorker timed out; killing hung PowerShell worker");
+                        *guard = None;
+                        break;
+                    }
+                    UiaQueryOutcome::BrokenPipe => {
+                        *guard = None;
+                    }
                 }
+            } else {
+                break;
             }
-            // Respawn once on broken pipe.
-            *guard = None;
             if attempt == 1 {
                 break;
             }

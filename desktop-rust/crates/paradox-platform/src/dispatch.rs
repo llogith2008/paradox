@@ -482,7 +482,7 @@ pub fn dispatch_action(
                 .get("max_elements")
                 .and_then(Value::as_u64)
                 .unwrap_or(30)
-                .clamp(1, 64) as usize;
+                .clamp(1, 80) as usize;
             let elements = backend.inspect_ui(max_elements)?;
             Ok(json!({ "elements": elements, "count": elements.len() }))
         }

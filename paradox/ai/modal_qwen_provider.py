@@ -42,6 +42,9 @@ def downscale_image_for_vlm(
             w, h = im.size
             if w <= 0 or h <= 0:
                 return image_bytes, "image/jpeg"
+            # Avoid double-JPEG compression loss on already-annotated <=max_width frames.
+            if im.format == "JPEG" and w <= max_width and len(image_bytes) <= 260_000:
+                return image_bytes, "image/jpeg"
             rgb = im.convert("RGB")
             if w > max_width:
                 new_h = max(1, round(h * (max_width / float(w))))

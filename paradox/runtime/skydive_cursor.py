@@ -88,7 +88,7 @@ def ril_step_to_cursor_item(step: dict[str, Any] | None) -> dict[str, Any] | Non
     if tool == "CLICK_UI":
         return {"action": "click_ui", "name": a.get("name", "")}
     if tool == "CLICK_ID":
-        return {"action": "click_id", "id": a.get("id")}
+        return {"action": "click_id", "id": a.get("id"), "double": bool(a.get("double", False))}
     if tool == "MOVE_MOUSE":
         return {"action": "move", "x": a.get("x"), "y": a.get("y")}
     if tool == "DRAG_MOUSE":
@@ -150,6 +150,54 @@ def _extract_last_cursor_norm(
     return None
 
 
+_WINDOWS_WIN32_EXES = frozenset(
+    {
+        "mspaint", "notepad", "chrome", "msedge", "calc", "cmd", "powershell",
+        "wt", "explorer", "taskmgr", "winword", "powerpnt", "excel", "code",
+        "control", "regedit", "firefox", "vlc",
+    }
+)
+_WINDOWS_APP_ALIASES: dict[str, str] = {
+    "applemusic": "Apple Music",
+    "apple music": "Apple Music",
+    "solitaire": "Solitaire & Casual Games",
+    "microsoft solitaire": "Solitaire & Casual Games",
+    "microsoft solitaire collection": "Solitaire & Casual Games",
+    "whatsapp": "WhatsApp",
+    "spotify": "Spotify",
+    "store": "Microsoft Store",
+    "microsoft store": "Microsoft Store",
+    "settings": "Settings",
+    "paint": "mspaint",
+    "edge": "msedge",
+    "word": "winword",
+    "powerpoint": "powerpnt",
+    "vscode": "code",
+}
+
+
+def _extract_primary_target(
+    labels: list[str], executed: list[list[dict[str, Any]]], w: int, h: int
+) -> tuple[Any, ...] | None:
+    """Canonical target key for single-click / click_id turns to catch repeated-click loops even when hover animates pixels."""
+    if not labels or len(labels) != 1:
+        return None
+    lbl = labels[0].strip()
+    m_ui = re.match(r'^click_ui\s+"([^"]+)"$', lbl)
+    if m_ui:
+        return ("ui", m_ui.group(1).strip().lower())
+    m_id = re.match(r"^(?:d?click_id)\s+\[(\d+)\]$", lbl)
+    if m_id or lbl.startswith(("click ", "dclick ", "double_click ")):
+        # Prefer actual resolved pixel coordinates so clicking [9] in two different UIA refreshes
+        # (different controls at different screen spots) is never misflagged as a repeat loop.
+        cur = _extract_last_cursor_norm(executed, w, h)
+        if cur is not None:
+            return ("xy", round(cur[0] / 15), round(cur[1] / 15))
+        if m_id:
+            return ("id", int(m_id.group(1)))
+    return None
+
+
 def _item_label(item: dict[str, Any]) -> str:
     act = str(item.get("action") or "")
     if act in {"click", "move"}:
@@ -157,7 +205,7 @@ def _item_label(item: dict[str, Any]) -> str:
     if act == "click_ui":
         return f"click_ui \"{item.get('name')}\""
     if act == "click_id":
-        return f"click_id [{item.get('id')}]"
+        return f"{'dclick_id' if item.get('double') else 'click_id'} [{item.get('id')}]"
     if act == "drag":
         return f"drag {item.get('x1')},{item.get('y1')}→{item.get('x2')},{item.get('y2')}"
     if act == "draw":
@@ -271,14 +319,21 @@ class SkydiveCursorAgent:
         cursor_norm: tuple[int, int] | None = None,
         ui_hint: str = "",
         reject_done_note: str = "",
+        loop_warning: str = "",
     ) -> str:
-        hist_lines = [
-            f"{i + 1}. {it.get('detail', it.get('action'))} (changed={it.get('changed')})"
-            for i, it in enumerate(history[-6:])
-        ]
+        hist_lines = []
+        for i, it in enumerate(history[-6:]):
+            if it.get("action") == "parse_error":
+                hist_lines.append(
+                    f"{i + 1}. PARSE_ERROR (use exact «...» guillemets like «click_id 5» or «type! \"text\"»): {str(it.get('detail') or '')[:60]}"
+                )
+            else:
+                hist_lines.append(f"{i + 1}. {it.get('detail', it.get('action'))} (changed={it.get('changed')})")
         stall = ""
         if reject_done_note:
             stall = f"\nVERIFICATION REJECTED: {reject_done_note}"
+        elif loop_warning:
+            stall = f"\nLOOP WARNING: {loop_warning}"
         elif no_change_streak >= 2:
             stall = (
                 "\nSTALL: the last actions changed NOTHING on screen. Re-check: is the right window focused? "
@@ -287,7 +342,7 @@ class SkydiveCursorAgent:
         elif no_change_streak == 1:
             stall = "\nNOTE: previous action produced no visible change; adjust coordinates or click the window first."
         launch_hint = (
-            "«open name» launches an app via visible Win+R (much faster than the Start menu)."
+            "«open App Name» opens apps cleanly (Win+R for Win32 exes like mspaint/chrome, Start Search for Store apps like \"Apple Music\" or \"Solitaire & Casual Games\")."
             if os_name in {"", "windows"}
             else "«open name» launches an app via the visible app launcher."
         )
@@ -317,16 +372,18 @@ class SkydiveCursorAgent:
             "Done so far:\n" + ("\n".join(hist_lines) if hist_lines else "(nothing yet)") + stall + "\n\n"
             "Reply ONLY with 1-4 PARADOX-RIL commands. Coordinates are normalized 0..1000 "
             "(read the cyan 0..1000 ruler ticks on the top and left edges of the image for exact positions!):\n"
-            "«click_id N» «click_ui \"Button Name\"» «click x,y» «dclick x,y» «rclick x,y» «move x,y» «drag x1,y1 x2,y2» "
+            "«click_id N» «dclick_id N» «click_ui \"Button Name\"» «click x,y» «dclick x,y» «rclick x,y» «move x,y» «drag x1,y1 x2,y2» "
             "«draw x1,y1 x2,y2 x3,y3 ...» «type \"text\"» «type! \"text then Enter\"» «key ctrl+s» "
-            "«scroll down 3» «wait 300» «open mspaint» «done \"what is now visible\"»\n"
+            "«scroll down 3» «wait 300» «open Apple Music» «done \"what is now visible\"»\n"
             "Rules:\n"
             f"- {launch_hint}\n"
-            "- When a control has a yellow numbered tag [1], [2], ... on screen, use «click_id N» for instant 100% pixel-exact clicking!\n"
-            "- Taskbar & Desktop apps: ALWAYS use their yellow [N] tag («click_id N»), «click_ui \"App Name\"», or «open appname» — NEVER eyeball raw coordinates on the dense taskbar.\n"
+            "- When a control has a yellow numbered tag [1], [2], ... on screen, use «click_id N» (or «dclick_id N» to double-click a song row/desktop icon) for instant 100% pixel-exact clicking!\n"
+            "- Taskbar & Desktop apps: ALWAYS use their yellow [N] tag («click_id N»), «click_ui \"App Name\"», or «open App Name» — NEVER eyeball raw coordinates on the dense taskbar, and NEVER click unrelated taskbar icons like Chrome when the target app is already open.\n"
+            "- After clicking a taskbar icon, menu, Start search result, or dialog button, STOP your reply there — do NOT chain clicks into a window that hasn't opened yet.\n"
+            "- Tiny/blocked windows: if an app says 'Resize the window to resume' or looks clipped, press «key win+up» FIRST to maximize it. If a browser opens an 'Open <App>?' modal, click its 'Open <App>' button (or press «key ctrl+w» to close an unwanted tab).\n"
             "- Prefer «click_id N» or «click_ui \"Control Name\"» for named buttons/tools/swatches (zero pixel drift!) "
             "and chain predictable UI bursts in one reply (e.g. «click_ui \"Fill with color\"» «click_ui \"Red\"» «click 480,550»).\n"
-            "- Media apps (Apple Music/Spotify/YouTube): a single click on a track row only selects it — DOUBLE-CLICK the track («dclick x,y») or click its Play button (▶). Before outputting «done», verify playback actually started (Play ▶ changed to Pause ❚❚ or the track timer/Now Playing bar changed); NEVER claim a song is playing if it is still paused.\n"
+            "- Media apps (Apple Music/Spotify/YouTube): a single click on a track row only selects it — DOUBLE-CLICK the track («dclick_id N» or «dclick x,y») or click its Play button (▶). Before outputting «done», verify playback actually started (Play ▶ changed to Pause ❚❚ or the track timer/Now Playing bar changed); NEVER claim a song is playing if it is still paused.\n"
             "- Drawing/Coloring in Paint: FIRST check the white canvas bounds and cyan ruler ticks. Keep ALL draw/drag "
             "points strictly inside the white canvas with >=30 margin. To COLOR inside a closed shape, FIRST verify "
             "the Fill/Bucket tool (NOT Pencil!) is highlighted in Tools, then click the color swatch, then click INSIDE "
@@ -344,14 +401,14 @@ class SkydiveCursorAgent:
             return [], ""
         try:
             res = await self.node_bridge.call_tool(
-                device_id, "inspect_ui", {"max_elements": 60}, timeout_s=3.5, confirmed=True
+                device_id, "inspect_ui", {"max_elements": 80}, timeout_s=3.8, confirmed=True
             )
             if not res.get("ok"):
                 return [], ""
             raw_elems = (res.get("data") or {}).get("elements") or []
             elems: list[dict[str, Any]] = []
             parts: list[str] = []
-            for el in raw_elems[:60]:
+            for el in raw_elems[:80]:
                 if not isinstance(el, dict):
                     continue
                 name = str(el.get("name") or "").strip()[:28]
@@ -368,9 +425,36 @@ class SkydiveCursorAgent:
         clean = str(name or "").strip()[:80]
         if not clean:
             return []
-        opener = "win+r" if os_name in {"", "windows"} else "super"
+        if os_name in {"", "windows"}:
+            low = clean.lower().strip()
+            resolved = _WINDOWS_APP_ALIASES.get(low, clean)
+            res_low = resolved.lower().strip()
+            is_win32 = (
+                res_low in _WINDOWS_WIN32_EXES
+                or res_low.endswith(".exe")
+                or res_low.startswith(("ms-", "http://", "https://", "shell:"))
+                or (len(resolved) >= 3 and resolved[1] == ":")
+            )
+            if is_win32:
+                return [
+                    {"action": "press_key", "args": {"keys": "win+r"}},
+                    {"action": "sleep_ms", "args": {"ms": 420}},
+                    {"action": "type_text", "args": {"text": resolved, "paste_fast": False}},
+                    {"action": "press_key", "args": {"keys": "enter"}},
+                    {"action": "sleep_ms", "args": {"ms": 950}},
+                ]
+            # Microsoft Store / UWP apps (Apple Music, Solitaire, WhatsApp, etc.) have no Win+R exe name;
+            # launch via visible Windows Start Search instead!
+            return [
+                {"action": "press_key", "args": {"keys": "win"}},
+                {"action": "sleep_ms", "args": {"ms": 450}},
+                {"action": "type_text", "args": {"text": resolved, "paste_fast": False}},
+                {"action": "sleep_ms", "args": {"ms": 700}},
+                {"action": "press_key", "args": {"keys": "enter"}},
+                {"action": "sleep_ms", "args": {"ms": 1200}},
+            ]
         return [
-            {"action": "press_key", "args": {"keys": opener}},
+            {"action": "press_key", "args": {"keys": "super"}},
             {"action": "sleep_ms", "args": {"ms": 450}},
             {"action": "type_text", "args": {"text": clean, "paste_fast": False}},
             {"action": "press_key", "args": {"keys": "enter"}},
@@ -536,6 +620,10 @@ class SkydiveCursorAgent:
             os_name = ""
         history: list[dict[str, Any]] = []
         sig_counts: dict[str, int] = {}
+        target_counts: dict[tuple[Any, ...], int] = {}
+        last_target: tuple[Any, ...] | None = None
+        same_target_streak = 0
+        loop_warning = ""
         no_change_streak = 0
         changed_steps = 0
         done_rejects = 0
@@ -593,11 +681,21 @@ class SkydiveCursorAgent:
             )
             roi_for_prompt = zoom_norm if use_zoom else (pending_roi_norm if use_roi else None)
             base_for_vlm = zoom_bytes if use_zoom else (pending_roi_bytes if use_roi else raw)
+            som_for_frame = ui_elements
+            if use_zoom and zoom_norm is not None:
+                zx0, zy0, zx1, zy1 = zoom_norm
+                som_for_frame = [
+                    el for el in ui_elements
+                    if isinstance(el.get("norm_rect"), (list, tuple))
+                    and len(el["norm_rect"]) == 4
+                    and zx0 <= (int(el["norm_rect"][0]) + int(el["norm_rect"][2])) // 2 <= zx1
+                    and zy0 <= (int(el["norm_rect"][1]) + int(el["norm_rect"][3])) // 2 <= zy1
+                ]
             frame_for_vlm = annotate_coordinate_grid(
                 base_for_vlm,
                 roi_norm=roi_for_prompt,
                 cursor_norm=last_cursor_norm,
-                som_elements=ui_elements,
+                som_elements=som_for_frame,
             )
 
             prompt = self._build_prompt(
@@ -615,8 +713,10 @@ class SkydiveCursorAgent:
                 cursor_norm=last_cursor_norm,
                 ui_hint=ui_hint,
                 reject_done_note=reject_done_note,
+                loop_warning=loop_warning,
             )
             reject_done_note = ""
+            loop_warning = ""
             try:
                 out = await self._decide_and_execute(prompt, frame_for_vlm, w, h, device_id, os_name)
             except Exception as exc:  # provider exhaustion etc.
@@ -700,14 +800,44 @@ class SkydiveCursorAgent:
                 pending_roi_bytes = None
                 pending_roi_norm = None
 
-            # Refresh foreground UIA controls right after launching an app or a major window transition
-            # so Paint/WhatsApp buttons are available to Qwen immediately instead of stale pre-launch hints.
-            if any(lbl.startswith("open ") for lbl in labels) or changed_frac > 0.25:
+            # Refresh UIA controls after launches, clicks, keystrokes, stalls, or meaningful UI transitions
+            # so stale yellow [N] tags never remain over newly opened menus/dialogs/windows.
+            did_ui_change = any(
+                lbl.startswith(("open ", "click_id ", "dclick_id ", "click_ui ", "key ", "dclick "))
+                for lbl in labels
+            )
+            if did_ui_change or changed_frac >= 0.04 or no_change_streak >= 1:
                 ref_elems, ref_hint = await self._fetch_ui_elements(device_id)
                 if ref_elems:
                     ui_elements = ref_elems
                     self._active_ui_elements = ref_elems
                     ui_hint = ref_hint
+                elif changed_frac >= 0.12 or any(lbl.startswith("open ") for lbl in labels):
+                    # Window transitioned and new UIA tree is empty/unavailable: clear stale tags!
+                    ui_elements = []
+                    self._active_ui_elements = []
+                    ui_hint = ""
+
+            # Track repeated clicks at the same target even when hover/animation makes changed=True.
+            primary_target = _extract_primary_target(labels, out["executed"], w, h)
+            if primary_target is not None:
+                target_counts[primary_target] = target_counts.get(primary_target, 0) + 1
+                if primary_target == last_target:
+                    same_target_streak += 1
+                else:
+                    last_target = primary_target
+                    same_target_streak = 1
+                if same_target_streak == 2:
+                    loop_warning = (
+                        f"You just clicked the SAME target ({labels[0]}) TWICE without completing the goal. "
+                        "Do NOT click it a third time — switch strategy: try «dclick» / «dclick_id», «key enter», "
+                        "«key win+up» to maximize a tiny window, «click_ui», or search!"
+                    )
+                    pending_roi_bytes = None
+                    pending_roi_norm = None
+            else:
+                last_target = None
+                same_target_streak = 0
             detail = "; ".join(labels)
             history.append(
                 {
@@ -736,11 +866,14 @@ class SkydiveCursorAgent:
                 pending_roi_bytes = None
                 pending_roi_norm = None
 
-            if not changed and sig_counts[sig] >= 3:
+            if (not changed and sig_counts[sig] >= 3) or same_target_streak >= 3 or (
+                primary_target is not None and target_counts.get(primary_target, 0) >= 4
+            ):
                 return {
                     "ok": False,
                     "goal": goal,
-                    "error": "Cursor loop stalled repeating the same action without visual change.",
+                    "done": False,
+                    "error": f"Stopped repeat-click loop on '{detail}' after {target_counts.get(primary_target, sig_counts[sig]) if primary_target is not None else sig_counts[sig]} tries without finishing '{goal}'.",
                     "steps": history,
                     "elapsed_ms": _elapsed(),
                 }
@@ -787,7 +920,16 @@ class SkydiveCursorAgent:
                 cx = (int(r[0]) + int(r[2])) // 2
                 cy = (int(r[1]) + int(r[3])) // 2
                 px, py = _norm_to_px(cx, w), _norm_to_px(cy, h)
-                return [{"action": "click", "args": {"x": px, "y": py, "button": "left", "double": False, "fast": True}}]
+                return [{
+                    "action": "click",
+                    "args": {
+                        "x": px,
+                        "y": py,
+                        "button": "left",
+                        "double": bool(item.get("double", False)),
+                        "fast": True,
+                    },
+                }]
             if act == "move" and "x" in item and "y" in item:
                 return [{"action": "move_mouse", "args": {"x": _norm_to_px(item["x"], w), "y": _norm_to_px(item["y"], h)}}]
             if act == "drag" and all(k in item for k in ("x1", "y1", "x2", "y2")):

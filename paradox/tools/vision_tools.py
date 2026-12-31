@@ -249,7 +249,7 @@ def annotate_coordinate_grid(
         # Set-of-Mark (SoM) numbered tags over detected UIA / AT-SPI controls so VLMs can reply «click_id N»
         # with near-100% first-try accuracy instead of regressing raw pixel coordinates.
         if som_elements:
-            for idx, el in enumerate(som_elements[:60], start=1):
+            for idx, el in enumerate(som_elements[:80], start=1):
                 rect = el.get("norm_rect") if isinstance(el, dict) else None
                 if not isinstance(rect, (list, tuple)) or len(rect) != 4:
                     continue
@@ -1385,10 +1385,13 @@ def register_vision_tools(
         if not res.get("ok"):
             err = str(res.get("error") or "Skydive cursor task failed.")
             return ToolResult(ok=False, tool="SKYDIVE_CURSOR_TASK", summary=err, error=err, data=res)
+        summary = str(res.get("summary") or f"Completed cursor task '{goal}'.")
+        if res.get("done") is False and "incomplete" not in summary.lower():
+            summary = f"[INCOMPLETE — goal not confirmed] {summary}"
         return ToolResult(
             ok=True,
             tool="SKYDIVE_CURSOR_TASK",
-            summary=str(res.get("summary") or f"Completed cursor task '{goal}'."),
+            summary=summary,
             data=res,
         )
 

@@ -209,3 +209,35 @@ def test_annotate_coordinate_grid_1280_and_60_som_elements() -> None:
     with Image.open(io.BytesIO(out)) as decoded:
         assert decoded.size == (1280, 720)
 
+
+def test_ril_dclick_id_parens_and_skydive_uwp_launch_and_loop_guard() -> None:
+    from paradox.planner.ril import parse_ril_command
+    from paradox.runtime.skydive_cursor import SkydiveCursorAgent, _extract_primary_target
+
+    dcmd = parse_ril_command("dclick_id [12]")
+    assert dcmd is not None and dcmd["tool"] == "CLICK_ID" and dcmd["args"] == {"id": 12, "double": True}
+    pcmd = parse_ril_command("click (512, 340)")
+    assert pcmd is not None and pcmd["tool"] == "CLICK_SCREEN" and pcmd["args"]["x"] == 512 and pcmd["args"]["y"] == 340
+
+    agent = SkydiveCursorAgent(router=None, node_bridge=None)
+    # Microsoft Store apps must launch via Start Search (win), NOT Win+R
+    am_steps = agent._launch_steps("applemusic", "windows")
+    assert am_steps[0] == {"action": "press_key", "args": {"keys": "win"}}
+    assert any(s.get("action") == "type_text" and s["args"]["text"] == "Apple Music" for s in am_steps)
+    # Classic Win32 exes still use fast Win+R
+    paint_steps = agent._launch_steps("mspaint", "windows")
+    assert paint_steps[0] == {"action": "press_key", "args": {"keys": "win+r"}}
+    # dclick_id emits double=True
+    agent._active_ui_elements = [{"name": "One Name", "norm_rect": [200, 300, 400, 340]}]
+    dsteps = agent._to_batch_steps({"action": "click_id", "id": 1, "double": True}, 1000, 1000)
+    assert dsteps == [{"action": "click", "args": {"x": 300, "y": 320, "button": "left", "double": True, "fast": True}}]
+    # Repeat-click detector groups nearby clicks and uses resolved coords over bare click_id indices
+    assert _extract_primary_target(["click_id [9]"], [], 1920, 1080) == ("id", 9)
+    assert _extract_primary_target(["click_id [9]"], [[{"action": "click", "args": {"x": 200, "y": 200}}]], 1920, 1080) != (
+        _extract_primary_target(["click_id [9]"], [[{"action": "click", "args": {"x": 900, "y": 500}}]], 1920, 1080)
+    )
+    assert _extract_primary_target(["click 104,188"], [[{"action": "click", "args": {"x": 200, "y": 203}}]], 1920, 1080) == (
+        _extract_primary_target(["click 104,188"], [[{"action": "click", "args": {"x": 205, "y": 206}}]], 1920, 1080)
+    )
+
+

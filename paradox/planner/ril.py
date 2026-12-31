@@ -13,13 +13,14 @@ from dataclasses import dataclass, field
 from typing import Any
 
 _RIL_CMD_RE = re.compile(r"«\s*([^«»]+?)\s*»")
-_COORD_RE = re.compile(r"^(-?\d+)\s*,\s*(-?\d+)$")
+_COORD_RE = re.compile(r"^\(?\s*(-?\d+)\s*,\s*(-?\d+)\s*\)?$")
 
 _SUPPORTED_VERBS = frozenset(
     {
         "click",
         "click_ui",
         "click_id",
+        "dclick_id",
         "rclick",
         "dclick",
         "doubleclick",
@@ -86,14 +87,17 @@ def parse_ril_command(body: str) -> dict[str, Any] | None:
             return None
         return {"tool": "CLICK_UI", "args": {"name": target}, "reason": "RIL click_ui"}
 
-    if verb == "click_id":
-        raw_id = arg_str.strip().strip("[]")
+    if verb in {"click_id", "dclick_id"}:
+        raw_id = arg_str.strip().strip("[]#()., ")
         if not re.fullmatch(r"\d+", raw_id):
             return None
         cid = int(raw_id)
         if not (1 <= cid <= 200):
             return None
-        return {"tool": "CLICK_ID", "args": {"id": cid}, "reason": "RIL click_id"}
+        id_args: dict[str, Any] = {"id": cid}
+        if verb == "dclick_id":
+            id_args["double"] = True
+        return {"tool": "CLICK_ID", "args": id_args, "reason": f"RIL {verb}"}
 
     if verb in {"type", "type!"}:
         if not arg_str:
