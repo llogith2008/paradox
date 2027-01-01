@@ -336,9 +336,9 @@ fn detect_system_command(raw_trimmed: &str, clean_low: &str) -> Option<SystemCom
     // Wallpaper / background changes with an explicit verb run natively even if the user
     // also says "open setting and change the wallpaper...".
     let mentions_wp = clean_low.contains("wallpaper") || clean_low.contains("background");
-    let wp_verb = ["change", "set", "switch", "apply", "update"]
-        .iter()
-        .any(|v| clean_low.contains(v));
+    let wp_verb = clean_low.split_whitespace().any(|w| {
+        matches!(w, "change" | "changing" | "set" | "switch" | "apply" | "update")
+    });
     if mentions_wp && wp_verb {
         return Some(SystemCommand::SetWallpaper(raw_trimmed.to_string()));
     }
