@@ -1060,6 +1060,7 @@ impl ParadoxApp {
                         .fill(BG_RED_TINT)
                         .stroke(Stroke::new(1.0_f32, ACCENT_RED.gamma_multiply(0.55)));
                         if ui.add(stop_btn).on_hover_text("Interrupt immediately (Esc×2)").clicked() {
+                            self.state.chat_busy = false;
                             self.worker.send(UiCommand::SendBargeIn {
                                 reason: "ui_stop_button".into(),
                             });
@@ -1289,12 +1290,37 @@ impl ParadoxApp {
                 self.toggle_always_on_mic();
             }
 
-            ui.label(
-                RichText::new(format!("Voice · {}", self.state.audio_status))
-                    .small()
-                    .color(TEXT_MUTED),
-            );
+            let voice_label = if !self.state.remote_plugin_enabled && self.state.audio_status == "Ready" {
+                "Local text mode (Mic uses optional Cloud VM)".to_string()
+            } else {
+                format!("Voice · {}", self.state.audio_status)
+            };
+            ui.label(RichText::new(voice_label).small().color(TEXT_MUTED));
         });
+
+        if !self.state.model_vault_unlocked {
+            ui.add_space(8.0);
+            Frame::new()
+                .fill(BG_CYAN_TINT)
+                .stroke(Stroke::new(1.0_f32, ACCENT_CYAN.gamma_multiply(0.45)))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let msg = if self.state.model_vault_path.exists() {
+                            "Encrypted model vault found — unlock it to activate Local-First AI."
+                        } else {
+                            "No local model vault yet — configure your API endpoints to activate Local-First AI."
+                        };
+                        ui.label(RichText::new(msg).small().color(TEXT_PRIMARY));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.button(if self.state.model_vault_path.exists() { "Unlock Models" } else { "Open Models" }).clicked() {
+                                self.state.deck_tab = DeckTab::Models;
+                            }
+                        });
+                    });
+                });
+        }
 
         ui.add_space(10.0);
 
@@ -1359,17 +1385,30 @@ impl ParadoxApp {
             });
 
         ui.add_space(10.0);
-        ui.label(RichText::new("Activity").strong());
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Activity").strong());
+            if self.state.chat_busy {
+                pill(ui, BG_AMBER_TINT, ACCENT_AMBER, "Working…");
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.small_button("Clear").clicked() {
+                    self.state.logs.clear();
+                }
+            });
+        });
         Frame::new()
             .fill(BG_SURFACE)
             .stroke(Stroke::new(1.0_f32, BORDER_SLATE))
             .corner_radius(CornerRadius::same(12))
             .inner_margin(Margin::same(12))
             .show(ui, |ui| {
+                let panel_w = ui.available_width();
                 ScrollArea::vertical()
                     .stick_to_bottom(true)
+                    .auto_shrink([false, false])
                     .max_height(ui.available_height())
                     .show(ui, |ui| {
+                        ui.set_width((panel_w - 14.0).max(160.0));
                         if self.state.logs.is_empty() {
                             ui.label(RichText::new("No events yet.").color(TEXT_MUTED));
                         }
@@ -1387,8 +1426,16 @@ impl ParadoxApp {
                                         .strong()
                                         .color(color),
                                 );
-                                ui.label(RichText::new(&entry.text).size(12.5).color(TEXT_PRIMARY));
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&entry.text)
+                                            .size(12.5)
+                                            .color(TEXT_PRIMARY),
+                                    )
+                                    .wrap(),
+                                );
                             });
+                            ui.add_space(2.0);
                         }
                     });
             });
@@ -2213,10 +2260,13 @@ impl ParadoxApp {
                                                 .strong()
                                                 .color(tag_color),
                                         );
-                                        ui.label(
-                                            RichText::new(&entry.text)
-                                                .small()
-                                                .color(if is_step { TEXT_MUTED } else { TEXT_PRIMARY }),
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&entry.text)
+                                                    .small()
+                                                    .color(if is_step { TEXT_MUTED } else { TEXT_PRIMARY }),
+                                            )
+                                            .wrap(),
                                         );
                                     });
                                     ui.add_space(3.0);

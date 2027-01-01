@@ -59,6 +59,19 @@ pub trait VlmBackend: Send + Sync {
         tier: VisionTier,
         timeout: Duration,
     ) -> BoxFuture<'a, Result<VlmResponse, NodeError>>;
+
+    fn chat_text_opts<'a>(
+        &'a self,
+        system: &'a str,
+        history: &'a [(String, String)],
+        tier: VisionTier,
+        timeout: Duration,
+        _temperature: f32,
+        _max_tokens: u32,
+        _frequency_penalty: f32,
+    ) -> BoxFuture<'a, Result<VlmResponse, NodeError>> {
+        self.chat_text(system, history, tier, timeout)
+    }
 }
 
 /// Direct-from-laptop HTTP client speaking OpenAI Chat Completions, Modal Proxy Auth, and Gemini REST.
@@ -312,6 +325,19 @@ impl VlmBackend for HttpVlmClient {
         tier: VisionTier,
         timeout: Duration,
     ) -> BoxFuture<'a, Result<VlmResponse, NodeError>> {
+        self.chat_text_opts(system, history, tier, timeout, 0.25, 384, 0.35)
+    }
+
+    fn chat_text_opts<'a>(
+        &'a self,
+        system: &'a str,
+        history: &'a [(String, String)],
+        tier: VisionTier,
+        timeout: Duration,
+        temperature: f32,
+        max_tokens: u32,
+        frequency_penalty: f32,
+    ) -> BoxFuture<'a, Result<VlmResponse, NodeError>> {
         Box::pin(async move {
             match self.cfg.kind {
                 ProviderKind::Gemini => {
@@ -322,7 +348,10 @@ impl VlmBackend for HttpVlmClient {
                     }
                     let mut payload = json!({
                         "contents": contents,
-                        "generationConfig": {"temperature": 0.5, "maxOutputTokens": 1024}
+                        "generationConfig": {
+                            "temperature": temperature,
+                            "maxOutputTokens": max_tokens
+                        }
                     });
                     if !system.trim().is_empty() {
                         payload["system_instruction"] = json!({"parts": [{"text": system}]});
@@ -340,9 +369,12 @@ impl VlmBackend for HttpVlmClient {
                     let mut payload = json!({
                         "model": self.cfg.model,
                         "messages": msgs,
-                        "temperature": 0.5,
-                        "max_tokens": 1024
+                        "temperature": temperature,
+                        "max_tokens": max_tokens
                     });
+                    if frequency_penalty > 0.0 {
+                        payload["frequency_penalty"] = json!(frequency_penalty);
+                    }
                     if self.cfg.kind == ProviderKind::ModalQwen {
                         payload["chat_template_kwargs"] = json!({"enable_thinking": false});
                     }

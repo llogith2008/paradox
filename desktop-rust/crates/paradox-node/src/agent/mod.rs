@@ -4,9 +4,10 @@
 //! - Encrypted `ModelVaultConfig` (Argon2id + ChaCha20-Poly1305)
 //! - 3-tier `CommandPolicy` (`AutonomousSafe`, `ConfirmMutating`, `TrustedSession`)
 //! - Two-Brain `TwoBrainRouter` (`Fast` System-1 + `Expert` System-2 with circuit breaker)
-//! - Role 1 Deterministic `host_router`
-//! - Role 2+3 Native Rust `SkydiveCursorAgent`
-//! - Blood-powered self-building `ToolForge`
+//! - Role 1 Deterministic `host_router` + cheap LLM micro-router fallback
+//! - Role 2+3 Native Rust `SkydiveCursorAgent` (SoM boxes, pre-launch, adaptive settle, overlay, cancel)
+//! - OS-aware anti-hallucination chat guard & clean history
+//! - Blood-powered self-building `ToolForge` wired directly into chat
 
 pub mod forge;
 pub mod host_router;
@@ -16,20 +17,25 @@ pub mod router;
 pub mod skydive;
 pub mod vlm_client;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use paradox_platform::PlatformBackend;
+use serde_json::Value;
 
 pub use forge::blood::{BloodToolchain, ToolCapability};
 pub use forge::{ToolForge, ToolManifest, ToolRuntime};
-pub use host_router::{resolve_retry_goal, route_host_intent, HostAction};
+pub use host_router::{
+    extract_app_from_goal, looks_actionable, resolve_retry_goal, route_host_intent,
+    strip_conversational_prefix, HostAction, MediaAction, VolumeAction,
+};
 pub use model_vault::{
     default_model_vault_path, validate_model_url, ModelEndpointConfig, ModelVaultConfig,
     ProviderKind,
 };
 pub use policy::{CommandPolicy, CommandPolicyMode, PolicyDecision};
 pub use router::TwoBrainRouter;
-pub use skydive::{SkydiveCursorAgent, SkydiveReport, StepRecord};
+pub use skydive::{OverlayEvent, SkydiveCursorAgent, SkydiveReport, StepRecord};
 pub use vlm_client::{HttpVlmClient, VisionTier, VlmBackend, VlmResponse};
 
 /// Result of handling one local chat turn through `LocalAgent`.
@@ -39,12 +45,70 @@ pub enum LocalTurnOutcome {
     NeedsCommandApproval { command: String, reason: String },
 }
 
-/// High-level standalone desktop agent owning the local cursor, terminal, router, and forge.
+/// Strip `(fast=X · expert=Y)` telemetry so `HostAction::Chat` never learns to fake execution logs.
+pub fn sanitize_history_reply(reply: &str) -> String {
+    let mut s = reply.trim();
+    if let Some(idx) = s.rfind(" (fast=") {
+        if s[idx..].ends_with(')') && s[idx..].contains("expert=") {
+            s = s[..idx].trim_end();
+        }
+    }
+    s.to_string()
+}
+
+/// Catch hallucinated action narration when NO GUI/OS tool actually executed in a `Chat` turn.
+pub fn looks_like_hallucinated_action(text: &str) -> bool {
+    let low = text.to_ascii_lowercase();
+    const PATTERNS: &[&str] = &[
+        "(fast=",
+        "expert=",
+        "i can see ms paint",
+        "successfully drawn",
+        "has been saved as",
+        "saved to the desktop as",
+        "the volume has been increased",
+        "volume has been set to",
+        "i've clicked on",
+        "i have clicked on",
+        "i have successfully completed the task",
+        "the ellipse tool is now selected",
+        "the curve tool is now selected",
+    ];
+    if PATTERNS.iter().any(|p| low.contains(p)) {
+        return true;
+    }
+    if cfg!(windows) && (low.contains("ask siri") || low.contains("say \"set volume")) {
+        return true;
+    }
+    false
+}
+
+fn friendly_os_name() -> &'static str {
+    match std::env::consts::OS {
+        "windows" => "Windows 11",
+        "linux" => "Linux",
+        "macos" => "macOS",
+        other => other,
+    }
+}
+
+fn parse_json_object(text: &str) -> Option<Value> {
+    let start = text.find('{')?;
+    let end = text.rfind('}')?;
+    if end <= start {
+        return None;
+    }
+    serde_json::from_str::<Value>(&text[start..=end]).ok()
+}
+
+/// High-level standalone desktop agent owning the local cursor, terminal, router, cancel flag, and forge.
 pub struct LocalAgent {
     platform: Arc<dyn PlatformBackend>,
     router: Arc<TwoBrainRouter>,
     policy: Mutex<CommandPolicy>,
     forge: Arc<ToolForge>,
+    cancel_flag: Arc<AtomicBool>,
+    forge_dirty: AtomicBool,
     history: Mutex<Vec<(String, String)>>,
     recent_user_msgs: Mutex<Vec<String>>,
 }
@@ -61,9 +125,23 @@ impl LocalAgent {
             router,
             policy: Mutex::new(CommandPolicy::new(policy_mode)),
             forge,
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+            forge_dirty: AtomicBool::new(false),
             history: Mutex::new(Vec::new()),
             recent_user_msgs: Mutex::new(Vec::new()),
         }
+    }
+
+    pub fn cancel_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancel_flag)
+    }
+
+    pub fn cancel_active(&self) {
+        self.cancel_flag.store(true, Ordering::Release);
+    }
+
+    pub fn take_forge_updated(&self) -> bool {
+        self.forge_dirty.swap(false, Ordering::AcqRel)
     }
 
     pub fn set_policy_mode(&self, mode: CommandPolicyMode) {
@@ -91,7 +169,10 @@ impl LocalAgent {
     }
 
     pub fn run_terminal_confirmed(&self, command: &str) -> String {
-        match self.platform.terminal_exec(Some("default"), command, None, None, 30_000) {
+        match self
+            .platform
+            .terminal_exec(Some("default"), command, None, None, 30_000)
+        {
             Ok(out) => {
                 let body = if !out.stdout.trim().is_empty() {
                     out.stdout.trim()
@@ -112,16 +193,244 @@ impl LocalAgent {
         }
     }
 
-    pub async fn handle_chat<F>(&self, message: &str, mut on_progress: F) -> LocalTurnOutcome
+    fn apply_volume_action(&self, action: VolumeAction) -> String {
+        let press_n = |key: &str, count: usize| -> Result<(), String> {
+            for _ in 0..count {
+                self.platform.press_key(key).map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        };
+        let res = match action {
+            VolumeAction::Max => press_n("volume_up", 50).map(|()| "Volume set to 100% (max).".into()),
+            VolumeAction::Mute => press_n("volume_mute", 1).map(|()| "Audio mute toggled.".into()),
+            VolumeAction::Unmute => press_n("volume_up", 1)
+                .and_then(|()| press_n("volume_down", 1))
+                .map(|()| "Audio unmuted.".into()),
+            VolumeAction::Up => press_n("volume_up", 5).map(|()| "Increased system volume (+10%).".into()),
+            VolumeAction::Down => press_n("volume_down", 5).map(|()| "Decreased system volume (-10%).".into()),
+            VolumeAction::SetPercent(pct) => {
+                let clamped = pct.min(100);
+                let up_steps = ((clamped as f32) / 2.0).round() as usize;
+                press_n("volume_down", 50)
+                    .and_then(|()| press_n("volume_up", up_steps))
+                    .map(|()| format!("Volume set to ~{clamped}%."))
+            }
+        };
+        match res {
+            Ok(msg) => msg,
+            Err(e) => format!("Could not adjust volume natively: {e}"),
+        }
+    }
+
+    fn apply_media_action(&self, action: MediaAction) -> String {
+        let (key, label) = match action {
+            MediaAction::PlayPause => ("media_play_pause", "Toggled play/pause."),
+            MediaAction::Next => ("media_next", "Skipped to next track."),
+            MediaAction::Prev => ("media_prev", "Went to previous track."),
+        };
+        match self.platform.press_key(key) {
+            Ok(()) => label.into(),
+            Err(e) => format!("Media key '{key}' failed: {e}"),
+        }
+    }
+
+    async fn classify_intent_llm(&self, message: &str) -> Option<HostAction> {
+        let sys = "Classify the user's message on Windows/Linux desktop into ONE JSON object.\n\
+                   Valid actions:\n\
+                   - {\"action\":\"gui\",\"arg\":\"<goal>\"} for clicking, drawing, Paint, playing a song by name, navigating UI\n\
+                   - {\"action\":\"open_app\",\"arg\":\"<app name>\"} for opening a single app\n\
+                   - {\"action\":\"volume\",\"arg\":\"max|up|down|mute|unmute|0..100\"} for volume control\n\
+                   - {\"action\":\"settings\",\"arg\":\"ms-settings:sound|display|network-wifi|bluetooth|\"} for OS settings\n\
+                   - {\"action\":\"forge_create\",\"arg\":\"<tool description>\"} when asked to build/create a reusable tool\n\
+                   - {\"action\":\"chat\",\"arg\":\"\"} for general Q&A only\n\
+                   Reply ONLY JSON.";
+        let hist = vec![("user".to_string(), message.trim().to_string())];
+        let resp = self
+            .router
+            .chat_text_opts(sys, &hist, VisionTier::Fast, 0.0, 96, 0.0)
+            .await
+            .ok()?;
+        let v = parse_json_object(&resp.text)?;
+        let act = v.get("action")?.as_str()?.to_ascii_lowercase();
+        let arg = v.get("arg").and_then(Value::as_str).unwrap_or("").trim();
+        match act.as_str() {
+            "gui" => Some(HostAction::GuiCursor(if arg.is_empty() {
+                strip_conversational_prefix(message).to_string()
+            } else {
+                arg.to_string()
+            })),
+            "open_app" if !arg.is_empty() => Some(HostAction::OpenApp(arg.to_string())),
+            "volume" => {
+                let va = match arg.to_ascii_lowercase().as_str() {
+                    "max" | "full" | "100" | "100%" => VolumeAction::Max,
+                    "mute" => VolumeAction::Mute,
+                    "unmute" => VolumeAction::Unmute,
+                    "down" => VolumeAction::Down,
+                    other => other
+                        .trim_end_matches('%')
+                        .parse::<u8>()
+                        .map(|n| VolumeAction::SetPercent(n.min(100)))
+                        .unwrap_or(VolumeAction::Up),
+                };
+                Some(HostAction::SystemVolume(va))
+            }
+            "settings" => Some(HostAction::OpenSettings(if arg.starts_with("ms-settings:") {
+                arg.to_string()
+            } else {
+                "ms-settings:".to_string()
+            })),
+            "forge_create" if !arg.is_empty() => Some(HostAction::ForgeCreate(arg.to_string())),
+            _ => None,
+        }
+    }
+
+    async fn run_forge_create(&self, spec: &str) -> String {
+        let prefer_blood = self.forge.blood_status().is_some();
+        let runtime_hint = if prefer_blood {
+            "blood (entrypoint main.blood, include exact `needs { ... }` using only FsRead, FsWrite, Clock, Process, Env)"
+        } else {
+            "python (entrypoint tool.py, reads JSON object from sys.stdin and prints JSON object to stdout)"
+        };
+        let sys = format!(
+            "You are PARADOX ToolForge. Generate a tiny, safe, self-contained tool matching the user's spec.\n\
+             Preferred runtime: {runtime_hint}.\n\
+             Allowed capabilities ONLY: FsRead, FsWrite, Clock, Process, Env (NO Net!).\n\
+             Reply ONLY JSON with keys:\n\
+             {{\"name\":\"snake_case_name\",\"description\":\"...\",\"runtime\":\"blood|python|powershell|node\",\
+               \"entrypoint\":\"tool.py\",\"capabilities\":[\"FsRead\"],\"source\":\"...\",\"test_input\":{{}}}}"
+        );
+        let hist = vec![("user".to_string(), spec.to_string())];
+        let resp = match self
+            .router
+            .chat_text_opts(&sys, &hist, VisionTier::Expert, 0.1, 1400, 0.0)
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => return format!("ToolForge generation failed: {e}"),
+        };
+        let Some(v) = parse_json_object(&resp.text) else {
+            return "ToolForge could not parse generated tool JSON.".into();
+        };
+        let name = v.get("name").and_then(Value::as_str).unwrap_or("").trim();
+        let description = v.get("description").and_then(Value::as_str).unwrap_or(spec);
+        let runtime = match v
+            .get("runtime")
+            .and_then(Value::as_str)
+            .unwrap_or("python")
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "blood" => ToolRuntime::Blood,
+            "powershell" | "ps1" => ToolRuntime::PowerShell,
+            "node" | "js" => ToolRuntime::Node,
+            _ => ToolRuntime::Python,
+        };
+        let entrypoint = v
+            .get("entrypoint")
+            .and_then(Value::as_str)
+            .unwrap_or(match runtime {
+                ToolRuntime::Blood => "main.blood",
+                ToolRuntime::PowerShell => "tool.ps1",
+                ToolRuntime::Node => "tool.js",
+                ToolRuntime::Python => "tool.py",
+            });
+        let source = v.get("source").and_then(Value::as_str).unwrap_or("");
+        if name.is_empty() || source.trim().is_empty() {
+            return "ToolForge generated incomplete tool name or source.".into();
+        }
+        let mut capabilities = Vec::new();
+        if let Some(arr) = v.get("capabilities").and_then(Value::as_array) {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    if let Some(cap) = ToolCapability::from_blood_name(s) {
+                        capabilities.push(cap);
+                    } else {
+                        return format!("ToolForge blocked unknown capability '{s}'.");
+                    }
+                }
+            }
+        }
+        let test_input = v.get("test_input").cloned().unwrap_or_else(|| Value::Object(Default::default()));
+        let manifest = ToolManifest {
+            name: name.to_string(),
+            description: description.to_string(),
+            runtime,
+            capabilities,
+            entrypoint: entrypoint.to_string(),
+            timeout_ms: 15_000,
+        };
+        match self
+            .forge
+            .create_and_verify_tool(manifest, source, test_input.clone())
+        {
+            Ok(saved) => {
+                self.forge_dirty.store(true, Ordering::Release);
+                let sample = self
+                    .forge
+                    .execute_tool(&saved.name, test_input)
+                    .map(|out| out.to_string())
+                    .unwrap_or_else(|e| format!("smoke error: {e}"));
+                format!(
+                    "Forged & verified '{}' ({}) — saved to Forge tab.\nTest output: {}",
+                    saved.name,
+                    saved.runtime.label(),
+                    sample.chars().take(400).collect::<String>()
+                )
+            }
+            Err(e) => format!("ToolForge verification rejected '{name}': {e}"),
+        }
+    }
+
+    fn run_forge_exec(&self, name: &str, input_json: &str) -> String {
+        let parsed = serde_json::from_str::<Value>(if input_json.trim().is_empty() {
+            "{}"
+        } else {
+            input_json
+        });
+        match parsed {
+            Ok(val) => match self.forge.execute_tool(name, val) {
+                Ok(out) => format!(
+                    "Tool '{}' output:\n{}",
+                    name,
+                    serde_json::to_string_pretty(&out).unwrap_or_else(|_| out.to_string())
+                ),
+                Err(e) => format!("Tool '{name}' failed: {e}"),
+            },
+            Err(e) => format!("Invalid JSON input for tool '{name}': {e}"),
+        }
+    }
+
+    pub async fn handle_chat<F>(&self, message: &str, on_progress: F) -> LocalTurnOutcome
     where
         F: FnMut(String, usize, usize),
     {
+        self.handle_chat_with_hooks(message, on_progress, |_| {})
+            .await
+    }
+
+    pub async fn handle_chat_with_hooks<F, G>(
+        &self,
+        message: &str,
+        mut on_progress: F,
+        on_overlay: G,
+    ) -> LocalTurnOutcome
+    where
+        F: FnMut(String, usize, usize),
+        G: FnMut(OverlayEvent),
+    {
+        self.cancel_flag.store(false, Ordering::Release);
+
         let recent_users = self
             .recent_user_msgs
             .lock()
             .map(|v| v.clone())
             .unwrap_or_default();
-        let action = route_host_intent(message, &recent_users);
+        let mut action = route_host_intent(message, &recent_users);
+        if matches!(action, HostAction::Chat) && looks_actionable(message) {
+            if let Some(routed) = self.classify_intent_llm(message).await {
+                action = routed;
+            }
+        }
         if let Ok(mut u) = self.recent_user_msgs.lock() {
             u.push(message.trim().to_string());
             if u.len() > 20 {
@@ -130,6 +439,7 @@ impl LocalAgent {
             }
         }
 
+        let mut store_in_history = true;
         let reply = match action {
             HostAction::SwitchWindow(title) => match self.platform.focus_window(&title) {
                 Ok(win) => format!("Switched to '{}' ({}).", win.title, win.app),
@@ -143,6 +453,12 @@ impl LocalAgent {
                 Ok(launched) => format!("Opened '{launched}' natively."),
                 Err(e) => format!("Could not open '{app}': {e}"),
             },
+            HostAction::OpenSettings(uri) => match self.platform.open_app(&uri) {
+                Ok(_) => format!("Opened {uri}."),
+                Err(e) => format!("Could not open Settings ({uri}): {e}"),
+            },
+            HostAction::SystemVolume(vol) => self.apply_volume_action(vol),
+            HostAction::MediaKey(media) => self.apply_media_action(media),
             HostAction::RunTerminal(cmd) => {
                 let decision = self
                     .policy
@@ -163,40 +479,185 @@ impl LocalAgent {
                     }
                 }
             }
+            HostAction::ForgeCreate(spec) => self.run_forge_create(&spec).await,
+            HostAction::ForgeRun { name, input_json } => self.run_forge_exec(&name, &input_json),
             HostAction::GuiCursor(goal) => {
+                store_in_history = false;
                 let skydive = SkydiveCursorAgent::new(
                     Arc::clone(&self.platform),
                     Arc::clone(&self.router),
                 );
-                let report = skydive.run_goal(&goal, 16, &mut on_progress).await;
-                format!(
-                    "{} (fast={} · expert={})",
-                    report.summary, report.fast_steps, report.expert_steps
-                )
+                let report = skydive
+                    .run_goal_with_hooks(
+                        &goal,
+                        16,
+                        Arc::clone(&self.cancel_flag),
+                        &mut on_progress,
+                        on_overlay,
+                    )
+                    .await;
+                if report.cancelled {
+                    report.summary
+                } else {
+                    format!(
+                        "{} (fast={} · expert={})",
+                        report.summary, report.fast_steps, report.expert_steps
+                    )
+                }
             }
             HostAction::Chat => {
                 let mut hist = self.history.lock().map(|h| h.clone()).unwrap_or_default();
                 hist.push(("user".to_string(), message.trim().to_string()));
-                if hist.len() > 20 {
-                    let drop_n = hist.len() - 20;
+                if hist.len() > 16 {
+                    let drop_n = hist.len() - 16;
                     hist.drain(0..drop_n);
                 }
-                let sys = "You are PARADOX, running locally in native Rust on Logith's laptop. Be concise, warm, and honest. Never claim an action happened unless it ran.";
-                match self.router.chat_text(sys, &hist, VisionTier::Fast).await {
-                    Ok(r) => r.text,
-                    Err(e) => format!("Local model error: {e}"),
+                let sys = format!(
+                    "You are PARADOX, a local desktop assistant running on {} ({}).\n\
+                     STRICT RULES:\n\
+                     1. This is a TEXT-ONLY reply — NO screen capture, cursor, click, draw, file-save, or volume tool ran in this turn.\n\
+                     2. NEVER pretend you see the screen, NEVER narrate fake steps, NEVER say a drawing/file/volume change succeeded, NEVER output `(fast=...` or recommend Siri/macOS shortcuts on Windows.\n\
+                     3. Keep answers concise (<= 4 sentences).",
+                    friendly_os_name(),
+                    std::env::consts::ARCH
+                );
+                match self
+                    .router
+                    .chat_text_opts(&sys, &hist, VisionTier::Fast, 0.25, 384, 0.35)
+                    .await
+                {
+                    Ok(r) => {
+                        if looks_like_hallucinated_action(&r.text) {
+                            store_in_history = false;
+                            "No desktop action ran for that message (it entered text chat). Try phrasing it directly like 'open ms paint and draw a smiley emoji' or 'volume max' so PARADOX executes it natively.".into()
+                        } else {
+                            r.text
+                        }
+                    }
+                    Err(e) => {
+                        store_in_history = false;
+                        format!("Local model error: {e}")
+                    }
                 }
             }
         };
 
-        if let Ok(mut h) = self.history.lock() {
-            h.push(("user".to_string(), message.trim().to_string()));
-            h.push(("assistant".to_string(), reply.clone()));
-            if h.len() > 24 {
-                let drop_n = h.len() - 24;
-                h.drain(0..drop_n);
+        if store_in_history {
+            let clean_reply = sanitize_history_reply(&reply);
+            if let Ok(mut h) = self.history.lock() {
+                h.push(("user".to_string(), message.trim().to_string()));
+                h.push(("assistant".to_string(), clean_reply));
+                if h.len() > 20 {
+                    let drop_n = h.len() - 20;
+                    h.drain(0..drop_n);
+                }
             }
         }
         LocalTurnOutcome::Reply(reply)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::vlm_client::{VlmBackend, VlmResponse};
+    use crate::error::NodeError;
+    use futures_util::future::BoxFuture;
+    use paradox_platform::{MockPlatform, RecordedAction};
+    use std::time::Duration;
+
+    struct FakeChatBackend {
+        reply: String,
+    }
+
+    impl VlmBackend for FakeChatBackend {
+        fn id(&self) -> &str {
+            "fake"
+        }
+        fn model(&self) -> &str {
+            "fake-m"
+        }
+        fn is_configured(&self) -> bool {
+            true
+        }
+        fn analyze_image<'a>(
+            &'a self,
+            _p: &'a str,
+            _j: &'a [u8],
+            tier: VisionTier,
+            _t: Duration,
+        ) -> BoxFuture<'a, Result<VlmResponse, NodeError>> {
+            let text = self.reply.clone();
+            Box::pin(async move {
+                Ok(VlmResponse {
+                    text,
+                    provider: "fake".into(),
+                    model: "fake-m".into(),
+                    tier,
+                    latency_ms: 1,
+                    used_fallback: false,
+                })
+            })
+        }
+        fn chat_text<'a>(
+            &'a self,
+            _s: &'a str,
+            _h: &'a [(String, String)],
+            tier: VisionTier,
+            _t: Duration,
+        ) -> BoxFuture<'a, Result<VlmResponse, NodeError>> {
+            self.analyze_image("", &[], tier, Duration::from_secs(1))
+        }
+    }
+
+    #[test]
+    fn sanitize_and_hallucination_guard_catch_screenshot_fakes() {
+        assert_eq!(
+            sanitize_history_reply("Stopped repeat-click loop on 'click 372,973' (fast=7 · expert=1)"),
+            "Stopped repeat-click loop on 'click 372,973'"
+        );
+        assert!(looks_like_hallucinated_action(
+            "The volume has been increased to 100%. (fast=3 · expert=1)"
+        ));
+        assert!(looks_like_hallucinated_action(
+            "I can see MS Paint is open with a blank canvas."
+        ));
+        assert!(looks_like_hallucinated_action(
+            "The file has been saved as \"Untitled.png\" on the desktop."
+        ));
+        assert!(!looks_like_hallucinated_action("Rust is a systems programming language."));
+    }
+
+    #[tokio::test]
+    async fn local_agent_blocks_hallucinated_chat_and_runs_native_volume() {
+        let mock = Arc::new(MockPlatform::new(100, 100));
+        let backend: Arc<dyn VlmBackend> = Arc::new(FakeChatBackend {
+            reply: "I can see MS Paint is open. The volume has been increased to 100%. (fast=3 · expert=1)".into(),
+        });
+        let router = Arc::new(TwoBrainRouter::new(backend, None, None));
+        let dir = std::env::temp_dir().join(format!("paradox-agent-test-{}", uuid::Uuid::new_v4()));
+        let forge = Arc::new(ToolForge::new(dir.clone(), vec![ToolCapability::FsRead]));
+        let agent = LocalAgent::new(Arc::clone(&mock) as Arc<dyn PlatformBackend>, router, CommandPolicyMode::AutonomousSafe, forge);
+
+        // Native volume max presses volume_up without touching VLM!
+        let out = agent.handle_chat("increse the volume to full", |_, _, _| {}).await;
+        match out {
+            LocalTurnOutcome::Reply(msg) => assert!(msg.contains("100%")),
+            _ => panic!("expected reply"),
+        }
+        let presses = mock
+            .recorded_actions()
+            .iter()
+            .filter(|a| matches!(a, RecordedAction::PressKey { chord } if chord == "volume_up"))
+            .count();
+        assert_eq!(presses, 50);
+
+        // Pure chat that tries to hallucinate gets replaced by honest message.
+        let chat_out = agent.handle_chat("tell me a joke", |_, _, _| {}).await;
+        match chat_out {
+            LocalTurnOutcome::Reply(msg) => assert!(msg.contains("No desktop action ran")),
+            _ => panic!("expected honest fallback"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

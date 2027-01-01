@@ -140,6 +140,18 @@ impl TwoBrainRouter {
         history: &[(String, String)],
         tier: VisionTier,
     ) -> Result<VlmResponse, NodeError> {
+        self.chat_text_opts(system, history, tier, 0.25, 384, 0.35).await
+    }
+
+    pub async fn chat_text_opts(
+        &self,
+        system: &str,
+        history: &[(String, String)],
+        tier: VisionTier,
+        temperature: f32,
+        max_tokens: u32,
+        frequency_penalty: f32,
+    ) -> Result<VlmResponse, NodeError> {
         let timeout = if tier == VisionTier::Expert {
             EXPERT_TIMEOUT
         } else {
@@ -152,7 +164,18 @@ impl TwoBrainRouter {
                 errors.push(format!("{}: circuit open (cooldown)", backend.id()));
                 continue;
             }
-            match backend.chat_text(system, history, tier, timeout).await {
+            match backend
+                .chat_text_opts(
+                    system,
+                    history,
+                    tier,
+                    timeout,
+                    temperature,
+                    max_tokens,
+                    frequency_penalty,
+                )
+                .await
+            {
                 Ok(mut resp) => {
                     self.record_success(backend.id());
                     resp.used_fallback = *is_fb;

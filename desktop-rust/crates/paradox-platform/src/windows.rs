@@ -39,8 +39,9 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
     MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, VIRTUAL_KEY, VK_BACK, VK_CONTROL,
     VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F10, VK_F11, VK_F12, VK_F2, VK_F3, VK_F4,
-    VK_F5, VK_F6, VK_F7, VK_F8, VK_F9, VK_HOME, VK_INSERT, VK_LEFT, VK_LWIN, VK_MENU, VK_NEXT,
-    VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+    VK_F5, VK_F6, VK_F7, VK_F8, VK_F9, VK_HOME, VK_INSERT, VK_LEFT, VK_LWIN, VK_MEDIA_NEXT_TRACK,
+    VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK, VK_MEDIA_STOP, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN,
+    VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP, VK_VOLUME_DOWN, VK_VOLUME_MUTE, VK_VOLUME_UP,
 };
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -284,6 +285,13 @@ fn vk_for_name(name: &str) -> Option<(VIRTUAL_KEY, bool)> {
         "f10" => VK_F10,
         "f11" => VK_F11,
         "f12" => VK_F12,
+        "volume_up" | "vol_up" | "audio_raise_volume" => VK_VOLUME_UP,
+        "volume_down" | "vol_down" | "audio_lower_volume" => VK_VOLUME_DOWN,
+        "volume_mute" | "vol_mute" | "mute" | "audio_mute" => VK_VOLUME_MUTE,
+        "media_play_pause" | "play_pause" | "audio_play" => VK_MEDIA_PLAY_PAUSE,
+        "media_next" | "next_track" | "audio_next" => VK_MEDIA_NEXT_TRACK,
+        "media_prev" | "prev_track" | "audio_prev" => VK_MEDIA_PREV_TRACK,
+        "media_stop" | "audio_stop" => VK_MEDIA_STOP,
         _ => {
             let mut chars = name.chars();
             let ch = chars.next()?;
@@ -496,9 +504,9 @@ impl UiaWorker {
             return UiaQueryOutcome::BrokenPipe;
         }
         let timeout = if self.warm {
-            Duration::from_millis(1500)
+            Duration::from_millis(2000)
         } else {
-            Duration::from_millis(3200)
+            Duration::from_millis(5000)
         };
         match self.rx.recv_timeout(timeout) {
             Ok(Some(line)) => {
@@ -1144,6 +1152,24 @@ impl PlatformBackend for WindowsPlatform {
                         "launched '{}' ({}) via ShellExecuteW",
                         best.name, best.target
                     ));
+                }
+                // Fallback for Microsoft Store / UWP apps (e.g. Apple Music, Solitaire, Spotify)
+                // that do not place .lnk shortcuts in Start Menu\Programs.
+                let safe_q: String = trimmed
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '_' | '&'))
+                    .collect();
+                let safe_q = safe_q.trim();
+                if safe_q.len() >= 2 && safe_q.len() <= 48 {
+                    let ps = format!(
+                        "$q = '{safe_q}'; $a = Get-StartApps | Where-Object {{ $_.Name -like \"*$q*\" }} | Select-Object -First 1; if ($a) {{ Start-Process ('shell:AppsFolder\\' + $a.AppID); Write-Output $a.Name }}"
+                    );
+                    if let Ok(out) = run_shell_command(&ps, 6_000) {
+                        let launched_name = out.stdout.trim();
+                        if out.exit_code == 0 && !launched_name.is_empty() {
+                            return Ok(format!("launched '{launched_name}' via shell:AppsFolder"));
+                        }
+                    }
                 }
                 Err(direct_err)
             }

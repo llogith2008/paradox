@@ -8,7 +8,7 @@ use image::imageops::{crop_imm, resize, FilterType};
 use image::{ExtendedColorType, GrayImage, RgbImage};
 use serde::{Deserialize, Serialize};
 
-use crate::PlatformError;
+use crate::{PlatformError, UiElementInfo};
 
 const DEFAULT_GRID_SIZE: usize = 16;
 const DEFAULT_TILE_SAMPLES: usize = 8;
@@ -141,6 +141,157 @@ pub fn encode_jpeg_rgb(
         .encode(&rgb[..expected], width, height, ExtendedColorType::Rgb8)
         .map_err(|err| PlatformError::Image(err.to_string()))?;
     Ok(out)
+}
+
+/// Crisp 3x5 bitmap glyphs for digits 0..=9 used to draw Set-of-Mark `[N]` badges with zero extra deps.
+const DIGIT_3X5: [[u8; 5]; 10] = [
+    [0b111, 0b101, 0b101, 0b101, 0b111], // 0
+    [0b010, 0b110, 0b010, 0b010, 0b111], // 1
+    [0b111, 0b001, 0b111, 0b100, 0b111], // 2
+    [0b111, 0b001, 0b111, 0b001, 0b111], // 3
+    [0b101, 0b101, 0b111, 0b001, 0b001], // 4
+    [0b111, 0b100, 0b111, 0b001, 0b111], // 5
+    [0b111, 0b100, 0b111, 0b101, 0b111], // 6
+    [0b111, 0b001, 0b001, 0b010, 0b010], // 7
+    [0b111, 0b101, 0b111, 0b101, 0b111], // 8
+    [0b111, 0b101, 0b111, 0b001, 0b111], // 9
+];
+
+const SOM_PALETTE: [[u8; 3]; 6] = [
+    [255, 69, 58],   // red
+    [0, 199, 190],   // teal
+    [255, 159, 10],  // orange
+    [48, 209, 88],   // green
+    [94, 92, 230],   // indigo
+    [255, 55, 95],   // pink
+];
+
+fn set_px(img: &mut RgbImage, x: i32, y: i32, color: [u8; 3]) {
+    if x >= 0 && y >= 0 && (x as u32) < img.width() && (y as u32) < img.height() {
+        img.put_pixel(x as u32, y as u32, image::Rgb(color));
+    }
+}
+
+fn draw_rect_outline(img: &mut RgbImage, x0: i32, y0: i32, x1: i32, y1: i32, color: [u8; 3]) {
+    for x in x0..=x1 {
+        set_px(img, x, y0, color);
+        set_px(img, x, y0 + 1, color);
+        set_px(img, x, y1, color);
+        set_px(img, x, y1 - 1, color);
+    }
+    for y in y0..=y1 {
+        set_px(img, x0, y, color);
+        set_px(img, x0 + 1, y, color);
+        set_px(img, x1, y, color);
+        set_px(img, x1 - 1, y, color);
+    }
+}
+
+fn draw_som_badge(img: &mut RgbImage, x: i32, y: i32, id: usize, bg: [u8; 3]) {
+    let digits: Vec<usize> = id
+        .to_string()
+        .bytes()
+        .filter_map(|b| b.checked_sub(b'0').map(|d| d as usize))
+        .collect();
+    if digits.is_empty() {
+        return;
+    }
+    let scale = 2_i32;
+    let glyph_w = 3 * scale;
+    let glyph_h = 5 * scale;
+    let gap = scale;
+    let pad = 2_i32;
+    let bw = (digits.len() as i32) * glyph_w + ((digits.len() as i32 - 1) * gap) + pad * 2;
+    let bh = glyph_h + pad * 2;
+
+    let bx = x.clamp(0, (img.width() as i32 - bw).max(0));
+    let by = y.clamp(0, (img.height() as i32 - bh).max(0));
+
+    for py in by..(by + bh) {
+        for px in bx..(bx + bw) {
+            set_px(img, px, py, bg);
+        }
+    }
+    let mut cx = bx + pad;
+    let cy = by + pad;
+    for d in digits {
+        let rows = DIGIT_3X5[d.min(9)];
+        for (ry, mask) in rows.iter().enumerate() {
+            for rx in 0..3 {
+                if (mask & (1 << (2 - rx))) != 0 {
+                    for sy in 0..scale {
+                        for sx in 0..scale {
+                            set_px(img, cx + rx * scale + sx, cy + (ry as i32) * scale + sy, [255, 255, 255]);
+                        }
+                    }
+                }
+            }
+        }
+        cx += glyph_w + gap;
+    }
+}
+
+/// Downscale a raw RGB frame to fit within `max_w x max_h` (preserving aspect ratio),
+/// optionally draw Set-of-Mark `[1]..[N]` bounding boxes + corner ID badges, and JPEG-encode.
+/// Returns `(jpeg_bytes, out_width, out_height)`.
+pub fn prepare_vlm_frame_rgb(
+    width: u32,
+    height: u32,
+    rgb: &[u8],
+    elems: &[UiElementInfo],
+    max_w: u32,
+    max_h: u32,
+    quality: u8,
+) -> Result<(Vec<u8>, u32, u32), PlatformError> {
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(3))
+        .ok_or_else(|| PlatformError::InvalidArg("frame dimensions overflow".into()))?;
+    if width == 0 || height == 0 || rgb.len() < expected {
+        return Err(PlatformError::InvalidArg("invalid raw RGB buffer".into()));
+    }
+    let src = RgbImage::from_raw(width, height, rgb[..expected].to_vec())
+        .ok_or_else(|| PlatformError::Image("failed to build RGB image".into()))?;
+
+    let scale = (max_w.max(1) as f64 / width as f64)
+        .min(max_h.max(1) as f64 / height as f64)
+        .min(1.0);
+    let out_w = ((width as f64 * scale).round() as u32).max(1);
+    let out_h = ((height as f64 * scale).round() as u32).max(1);
+
+    let mut img = if out_w != width || out_h != height {
+        resize(&src, out_w, out_h, FilterType::Triangle)
+    } else {
+        src
+    };
+
+    for (idx, el) in elems.iter().take(60).enumerate() {
+        let [nx0, ny0, nx1, ny1] = el.norm_rect;
+        if nx1 <= nx0 || ny1 <= ny0 {
+            continue;
+        }
+        // Skip full-screen container boxes that clutter the frame.
+        if (nx1 - nx0) > 850 && (ny1 - ny0) > 850 {
+            continue;
+        }
+        let x0 = ((nx0.clamp(0, 1000) as i64 * out_w as i64) / 1000) as i32;
+        let y0 = ((ny0.clamp(0, 1000) as i64 * out_h as i64) / 1000) as i32;
+        let x1 = (((nx1.clamp(0, 1000) as i64 * out_w as i64) / 1000) as i32).min(out_w as i32 - 1);
+        let y1 = (((ny1.clamp(0, 1000) as i64 * out_h as i64) / 1000) as i32).min(out_h as i32 - 1);
+        if x1 - x0 < 6 || y1 - y0 < 6 {
+            continue;
+        }
+        let color = SOM_PALETTE[idx % SOM_PALETTE.len()];
+        draw_rect_outline(&mut img, x0, y0, x1, y1, color);
+        draw_som_badge(&mut img, x0, y0, idx + 1, color);
+    }
+
+    let mut out = Vec::new();
+    let mut encoder = JpegEncoder::new_with_quality(&mut out, quality.clamp(1, 100));
+    encoder
+        .encode(img.as_raw(), out_w, out_h, ExtendedColorType::Rgb8)
+        .map_err(|err| PlatformError::Image(err.to_string()))?;
+    Ok((out, out_w, out_h))
 }
 
 /// Stateful 16x16 grid tile-delta tracker that skips static screens and emits
@@ -593,5 +744,28 @@ mod tests {
         assert_eq!(stats.frames_roi, 1);
         assert!(tracker.skip_rate() > 0.0);
         assert!(tracker.byte_savings_rate() > 0.0);
+    }
+
+    #[test]
+    fn prepare_vlm_frame_resizes_and_draws_som_boxes() {
+        let rgb = make_patterned_rgb(1920, 1080);
+        let elems = vec![
+            UiElementInfo {
+                name: "Apple Music".into(),
+                control_type: "Button".into(),
+                norm_rect: [340, 950, 395, 995],
+            },
+            UiElementInfo {
+                name: "Giant Root Panel".into(),
+                control_type: "Pane".into(),
+                norm_rect: [0, 0, 990, 990],
+            },
+        ];
+        let (jpeg_plain, w1, h1) = prepare_vlm_frame_rgb(1920, 1080, &rgb, &[], 1280, 720, 72).unwrap();
+        let (jpeg_som, w2, h2) = prepare_vlm_frame_rgb(1920, 1080, &rgb, &elems, 1280, 720, 72).unwrap();
+        assert_eq!((w1, h1), (1280, 720));
+        assert_eq!((w2, h2), (1280, 720));
+        assert!(!jpeg_som.is_empty());
+        assert_ne!(jpeg_plain, jpeg_som, "SoM badge & outline must visibly annotate the frame");
     }
 }

@@ -13,7 +13,8 @@ use base64::Engine;
 use paradox_crypto::{fingerprint_hex, DeviceIdentity};
 use paradox_node::agent::{
     BloodToolchain, CommandPolicyMode, HttpVlmClient, LocalAgent, LocalTurnOutcome,
-    ModelEndpointConfig, ModelVaultConfig, ToolCapability, ToolForge, ToolManifest, TwoBrainRouter,
+    ModelEndpointConfig, ModelVaultConfig, OverlayEvent, ToolCapability, ToolForge, ToolManifest,
+    TwoBrainRouter,
 };
 use paradox_node::{
     decode_ed25519_pub_b64, ApprovalCallback, ApprovalRequest, AuthClient, DeviceInfo, NodeClient,
@@ -486,6 +487,9 @@ async fn worker_loop(
                 voice.node_connected.store(false, Ordering::Release);
                 voice.vis_gen.fetch_add(1, Ordering::AcqRel);
                 voice.stop_all_audio();
+                if let Some(agent) = local_agent.as_ref() {
+                    agent.cancel_active();
+                }
                 voice.overlay.hide();
                 stop_session_node(&mut session).await;
                 clear_all_pending(&pending);
@@ -738,6 +742,10 @@ async fn worker_loop(
 
             UiCommand::SendBargeIn { reason } => {
                 voice.stop_all_audio();
+                voice.overlay.hide();
+                if let Some(agent) = local_agent.as_ref() {
+                    agent.cancel_active();
+                }
                 echo_cooldown_until = Some(Instant::now() + VAD_BARGE_IN_COOLDOWN);
                 emit(&ev_tx, &egui_ctx, UiEvent::VoiceState(VoiceUiState::Idle));
                 emit(&ev_tx, &egui_ctx, UiEvent::AudioStatus("Stopped".into()));
@@ -793,22 +801,42 @@ async fn worker_loop(
                 if let Some(agent) = local_agent.clone() {
                     let tx = ev_tx.clone();
                     let ctx = egui_ctx.clone();
+                    let overlay_h = voice.overlay.clone();
                     tokio::spawn(async move {
                         let tx_p = tx.clone();
                         let ctx_p = ctx.clone();
                         let outcome = agent
-                            .handle_chat(&message, move |text, step, max_steps| {
-                                emit(
-                                    &tx_p,
-                                    &ctx_p,
-                                    UiEvent::AgentProgress {
-                                        text,
-                                        step: step as u32,
-                                        max_steps: max_steps as u32,
-                                    },
-                                );
-                            })
+                            .handle_chat_with_hooks(
+                                &message,
+                                move |text, step, max_steps| {
+                                    emit(
+                                        &tx_p,
+                                        &ctx_p,
+                                        UiEvent::AgentProgress {
+                                            text,
+                                            step: step as u32,
+                                            max_steps: max_steps as u32,
+                                        },
+                                    );
+                                },
+                                move |ov_ev| match ov_ev {
+                                    OverlayEvent::Move { x, y, label } => {
+                                        overlay_h.move_to(x, y, label, 900);
+                                    }
+                                    OverlayEvent::Click { x, y, label } => {
+                                        overlay_h.pulse_click(x, y, label);
+                                    }
+                                    OverlayEvent::Trail { points, label } => {
+                                        overlay_h.show_trail(points, label);
+                                    }
+                                },
+                            )
                             .await;
+                        if agent.take_forge_updated() {
+                            let blood = agent.forge().blood_status().cloned();
+                            let tools = agent.forge().list_tools();
+                            emit(&tx, &ctx, UiEvent::ForgeToolsLoaded { blood, tools });
+                        }
                         match outcome {
                             LocalTurnOutcome::Reply(reply) => {
                                 emit(&tx, &ctx, UiEvent::ChatReplyResult(Ok(reply)));

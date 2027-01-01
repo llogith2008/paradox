@@ -1,4 +1,23 @@
-//! Role 1: Deterministic API / Terminal-first host router (<1 ms, zero vision tokens).
+//! Role 1: Deterministic OS / API / Terminal-first host router (<1 ms, zero vision tokens).
+
+/// Native system volume adjustment executed directly via OS media keys (0 vision tokens).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VolumeAction {
+    Max,
+    Mute,
+    Unmute,
+    Up,
+    Down,
+    SetPercent(u8),
+}
+
+/// Native media transport keys executed directly via OS media keys (0 vision tokens).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaAction {
+    PlayPause,
+    Next,
+    Prev,
+}
 
 /// Deterministic route chosen before invoking any VLM or chat call.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -6,7 +25,12 @@ pub enum HostAction {
     SwitchWindow(String),
     OpenUrl(String),
     OpenApp(String),
+    OpenSettings(String),
+    SystemVolume(VolumeAction),
+    MediaKey(MediaAction),
     RunTerminal(String),
+    ForgeCreate(String),
+    ForgeRun { name: String, input_json: String },
     GuiCursor(String),
     Chat,
 }
@@ -70,7 +94,9 @@ pub fn resolve_retry_goal(input: &str, recent_user_msgs: &[String]) -> Option<St
             continue;
         }
         if is_non_goal_followup(p) {
-            if picked_option.is_none() && (p.to_ascii_lowercase().contains("opt") || p.bytes().all(|b| b.is_ascii_digit())) {
+            if picked_option.is_none()
+                && (p.to_ascii_lowercase().contains("opt") || p.bytes().all(|b| b.is_ascii_digit()))
+            {
                 picked_option = Some(p.to_string());
             }
             continue;
@@ -83,6 +109,67 @@ pub fn resolve_retry_goal(input: &str, recent_user_msgs: &[String]) -> Option<St
     None
 }
 
+/// Strip leading conversational filler phrases like `"hey "`, `"please "`, `"can you "`, `"bro "`.
+pub fn strip_conversational_prefix(raw: &str) -> &str {
+    let mut s = raw.trim();
+    const PREFIXES: &[&str] = &[
+        "hey paradox",
+        "hi paradox",
+        "yo paradox",
+        "ok paradox",
+        "okay paradox",
+        "paradox",
+        "hey bro",
+        "hey buddy",
+        "hey man",
+        "hey",
+        "hi",
+        "hello",
+        "yo",
+        "please",
+        "pls",
+        "plz",
+        "kindly",
+        "buddy",
+        "bro",
+        "man",
+        "ok",
+        "okay",
+        "can you please",
+        "could you please",
+        "would you please",
+        "can you",
+        "could you",
+        "would you",
+        "help me",
+        "just",
+        "go ahead and",
+        "now",
+    ];
+    loop {
+        let low = s.to_ascii_lowercase();
+        let mut matched = false;
+        for &p in PREFIXES {
+            if let Some(after) = low.strip_prefix(p) {
+                let next = after.chars().next();
+                if matches!(next, Some(' ' | ',' | ':' | ';' | '!')) {
+                    let trimmed = s[p.len()..]
+                        .trim_start_matches(|c: char| matches!(c, ' ' | ',' | ':' | ';' | '!' | '\t'));
+                    if !trimmed.is_empty() {
+                        s = trimmed;
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if !matched {
+            break;
+        }
+    }
+    s
+}
+
 fn looks_like_url(tok: &str) -> bool {
     let t = tok.trim();
     if t.starts_with("http://") || t.starts_with("https://") {
@@ -92,16 +179,182 @@ fn looks_like_url(tok: &str) -> bool {
         return false;
     }
     let host = t.split('/').next().unwrap_or("");
-    let tlds = [".com", ".org", ".net", ".io", ".dev", ".ai", ".edu", ".gov", ".in", ".app", ".tech"];
+    let tlds = [
+        ".com", ".org", ".net", ".io", ".dev", ".ai", ".edu", ".gov", ".in", ".app", ".tech",
+    ];
     tlds.iter().any(|ext| host.ends_with(ext)) && host.contains('.')
+}
+
+fn extract_percent(low: &str) -> Option<u8> {
+    for tok in low.split_whitespace() {
+        let clean = tok.trim_matches(|c: char| !c.is_ascii_digit() && c != '%');
+        if let Some(num) = clean.strip_suffix('%') {
+            if let Ok(v) = num.parse::<u8>() {
+                return Some(v.min(100));
+            }
+        } else if !clean.is_empty() && clean.bytes().all(|b| b.is_ascii_digit()) {
+            if let Ok(v) = clean.parse::<u8>() {
+                if v <= 100 {
+                    return Some(v);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn detect_volume_intent(low: &str) -> Option<VolumeAction> {
+    let mentions_vol = low.contains("volume")
+        || low.contains("volum")
+        || low.contains("vol ")
+        || low.ends_with(" vol")
+        || low.contains("sound level")
+        || (low.contains("seeting") && low.contains("incres"))
+        || (low.contains("setting") && low.contains("increas"));
+    let has_up = ["increase", "increse", "incres", "raise", "turn up", "boost", "louder", "up", "high", "higher"]
+        .iter()
+        .any(|k| low.contains(k));
+    let has_down = ["decrease", "decrese", "lower", "turn down", "quieter", "down", "softer", "low", "reduce"]
+        .iter()
+        .any(|k| low.contains(k));
+    let has_max = ["full", "max", "maximum", "100", "highest", "all the way"]
+        .iter()
+        .any(|k| low.contains(k));
+    let has_mute = low == "mute"
+        || low == "mute audio"
+        || low == "mute volume"
+        || low == "mute sound"
+        || low.contains("mute the");
+    let has_unmute = low == "unmute"
+        || low == "unmute audio"
+        || low == "unmute volume"
+        || low == "unmute sound"
+        || low.contains("unmute the");
+
+    if has_unmute {
+        return Some(VolumeAction::Unmute);
+    }
+    if has_mute {
+        return Some(VolumeAction::Mute);
+    }
+    if !mentions_vol {
+        return None;
+    }
+    if has_max {
+        return Some(VolumeAction::Max);
+    }
+    if let Some(pct) = extract_percent(low) {
+        return Some(VolumeAction::SetPercent(pct));
+    }
+    if has_up {
+        return Some(VolumeAction::Up);
+    }
+    if has_down {
+        return Some(VolumeAction::Down);
+    }
+    None
+}
+
+fn detect_media_key(clean_low: &str) -> Option<MediaAction> {
+    match clean_low {
+        "pause" | "pause song" | "pause music" | "pause the song" | "pause playback"
+        | "resume" | "resume song" | "resume music" | "play pause" | "play/pause" => {
+            Some(MediaAction::PlayPause)
+        }
+        "next" | "next song" | "next track" | "skip" | "skip song" | "skip track" => {
+            Some(MediaAction::Next)
+        }
+        "previous" | "prev" | "previous song" | "prev song" | "previous track" => {
+            Some(MediaAction::Prev)
+        }
+        _ => None,
+    }
+}
+
+fn detect_settings_uri(low: &str) -> Option<&'static str> {
+    let mentions_settings = ["setting", "settings", "seeting", "seetings", "seting", "setings"]
+        .iter()
+        .any(|k| low.contains(k));
+    if !mentions_settings {
+        return None;
+    }
+    if ["sound", "audio", "volume", "volum", "speaker"].iter().any(|k| low.contains(k)) {
+        return Some("ms-settings:sound");
+    }
+    if ["display", "brightness", "screen"].iter().any(|k| low.contains(k)) {
+        return Some("ms-settings:display");
+    }
+    if ["wifi", "wi-fi", "network", "internet"].iter().any(|k| low.contains(k)) {
+        return Some("ms-settings:network-wifi");
+    }
+    if low.contains("bluetooth") {
+        return Some("ms-settings:bluetooth");
+    }
+    Some("ms-settings:")
+}
+
+/// Extract a likely app name when a compound GUI goal starts with `"open <app> and/any/then ..."`.
+pub fn extract_app_from_goal(goal: &str) -> Option<String> {
+    let stripped = strip_conversational_prefix(goal);
+    let low = stripped.to_ascii_lowercase();
+    for prefix in ["open ", "launch ", "start "] {
+        if let Some(rest_len) = low.strip_prefix(prefix).map(|r| r.len()) {
+            let rest = stripped[stripped.len() - rest_len..].trim();
+            let rest_low = rest.to_ascii_lowercase();
+            // Split on conjunctions (including typo "any" seen in real user logs: "open apple music any play").
+            let mut cut = rest.len();
+            for sep in [" and ", " then ", " to ", " any play", " any draw", " any search", " & ", ","] {
+                if let Some(idx) = rest_low.find(sep) {
+                    cut = cut.min(idx);
+                }
+            }
+            let raw_app = rest[..cut]
+                .trim()
+                .trim_matches(|c: char| matches!(c, '.' | '!' | '?' | '"' | '\''));
+            if raw_app.is_empty() || raw_app.len() > 36 || looks_like_url(raw_app) {
+                return None;
+            }
+            let app_low = raw_app.to_ascii_lowercase();
+            let mapped = match app_low.as_str() {
+                "ms paint" | "paint" | "mspaint" => "mspaint",
+                "apple music" | "applemusic" | "music" => "Apple Music",
+                "solitaire" | "microsoft solitaire" => "Solitaire",
+                "settings" | "setting" | "seeting" | "seetings" | "seting" => "ms-settings:",
+                "chrome" | "google chrome" => "chrome",
+                "edge" | "ms edge" => "msedge",
+                "notepad" => "notepad",
+                "calculator" | "calc" => "calc",
+                "whatsapp" => "WhatsApp",
+                "spotify" => "Spotify",
+                _ => raw_app,
+            };
+            return Some(mapped.to_string());
+        }
+    }
+    None
+}
+
+/// True when a message contains verbs/nouns that strongly suggest an OS or desktop action
+/// rather than pure Q&A chat (used to trigger the cheap LLM micro-router fallback).
+pub fn looks_actionable(input: &str) -> bool {
+    let low = strip_conversational_prefix(input).to_ascii_lowercase();
+    const CUES: &[&str] = &[
+        "open", "launch", "start", "close", "switch", "focus", "click", "draw", "paint",
+        "sketch", "play", "pause", "skip", "song", "music", "volume", "volum", "mute",
+        "sound", "bright", "type", "write", "send", "search", "scroll", "drag", "save",
+        "install", "download", "build", "create", "forge", "run ", "execute", "check ",
+        "setting", "seeting", "seting", "wifi", "bluetooth", "terminal", "screenshot",
+    ];
+    CUES.iter().any(|c| low.contains(c))
 }
 
 /// Route a user prompt deterministically before spending any vision or LLM tokens.
 pub fn route_host_intent(input: &str, recent_user_msgs: &[String]) -> HostAction {
-    let trimmed = input.trim();
-    if trimmed.is_empty() {
+    let raw_trimmed = input.trim();
+    if raw_trimmed.is_empty() {
         return HostAction::Chat;
     }
+    let trimmed = strip_conversational_prefix(raw_trimmed);
     if let Some(resolved) = resolve_retry_goal(trimmed, recent_user_msgs) {
         let inner = route_host_intent(&resolved, &[]);
         return match inner {
@@ -109,17 +362,60 @@ pub fn route_host_intent(input: &str, recent_user_msgs: &[String]) -> HostAction
             other => other,
         };
     }
+
     let low = trimmed.to_ascii_lowercase();
-    let clean_low = low.trim_end_matches(|c: char| matches!(c, '.' | '!' | '?')).trim();
+    let clean_low = low
+        .trim_end_matches(|c: char| matches!(c, '.' | '!' | '?'))
+        .trim();
 
     // Explicit terminal prefix.
-    for prefix in ["run cmd:", "run terminal:", "powershell:", "terminal:", "cmd:", "shell:", "exec:"] {
+    for prefix in [
+        "run cmd:",
+        "run terminal:",
+        "powershell:",
+        "terminal:",
+        "cmd:",
+        "shell:",
+        "exec:",
+    ] {
         if let Some(rest) = low.strip_prefix(prefix) {
             let cmd = trimmed[trimmed.len() - rest.len()..].trim();
             if !cmd.is_empty() {
                 return HostAction::RunTerminal(cmd.to_string());
             }
         }
+    }
+
+    // Self-building ToolForge routes.
+    for prefix in [
+        "build a tool ",
+        "build tool ",
+        "create a tool ",
+        "create tool ",
+        "make a tool ",
+        "forge a tool ",
+        "forge tool ",
+    ] {
+        if low.starts_with(prefix) {
+            return HostAction::ForgeCreate(trimmed.to_string());
+        }
+    }
+    if let Some(rest) = low.strip_prefix("run tool ") {
+        let after = trimmed[trimmed.len() - rest.len()..].trim();
+        let mut parts = after.splitn(2, char::is_whitespace);
+        let name = parts.next().unwrap_or("").trim().to_string();
+        let input_json = parts.next().unwrap_or("{}").trim().to_string();
+        if !name.is_empty() {
+            return HostAction::ForgeRun { name, input_json };
+        }
+    }
+
+    // Native OS volume & media transport controls (0 vision tokens, <15 ms).
+    if let Some(vol) = detect_volume_intent(clean_low) {
+        return HostAction::SystemVolume(vol);
+    }
+    if let Some(media) = detect_media_key(clean_low) {
+        return HostAction::MediaKey(media);
     }
 
     // Safe read-only diagnostic shortcuts.
@@ -145,7 +441,9 @@ pub fn route_host_intent(input: &str, recent_user_msgs: &[String]) -> HostAction
     // Window focus shortcuts.
     for prefix in ["switch to ", "switch window to ", "focus on ", "focus "] {
         if low.starts_with(prefix) {
-            let target = trimmed[prefix.len()..].trim().trim_matches(|c: char| matches!(c, '.' | '!' | '?' | '"' | '\''));
+            let target = trimmed[prefix.len()..]
+                .trim()
+                .trim_matches(|c: char| matches!(c, '.' | '!' | '?' | '"' | '\''));
             if !target.is_empty() && target.len() <= 60 {
                 return HostAction::SwitchWindow(target.to_string());
             }
@@ -163,7 +461,9 @@ pub fn route_host_intent(input: &str, recent_user_msgs: &[String]) -> HostAction
     // Direct URL opening.
     for prefix in ["open ", "go to ", "visit ", "navigate to "] {
         if low.starts_with(prefix) {
-            let arg = trimmed[prefix.len()..].trim().trim_end_matches(|c: char| matches!(c, '.' | ',' | ';' | '!' | '?'));
+            let arg = trimmed[prefix.len()..]
+                .trim()
+                .trim_end_matches(|c: char| matches!(c, '.' | ',' | ';' | '!' | '?'));
             let first_tok = arg.split_whitespace().next().unwrap_or("");
             if looks_like_url(first_tok) {
                 let full = if first_tok.starts_with("http://") || first_tok.starts_with("https://") {
@@ -176,17 +476,33 @@ pub fn route_host_intent(input: &str, recent_user_msgs: &[String]) -> HostAction
         }
     }
 
+    // Direct Settings URI shortcut (e.g. "open sound settings", "open seeting").
+    if ["open ", "launch ", "start "].iter().any(|p| low.starts_with(p)) {
+        if let Some(uri) = detect_settings_uri(clean_low) {
+            // If they only want settings open (no extra compound verb other than sound/display/etc.), open URI natively.
+            let extra_action = ["draw", "paint", "search", "type", "click", "install"]
+                .iter()
+                .any(|v| clean_low.contains(v));
+            if !extra_action {
+                return HostAction::OpenSettings(uri.to_string());
+            }
+        }
+    }
+
     // Pure app launch (single app, no follow-up action verb) -> native OPEN_APP.
     for prefix in ["open ", "launch ", "start "] {
         if low.starts_with(prefix) {
-            let arg = trimmed[prefix.len()..].trim().trim_end_matches(|c: char| matches!(c, '.' | '!' | '?'));
+            let arg = trimmed[prefix.len()..]
+                .trim()
+                .trim_end_matches(|c: char| matches!(c, '.' | '!' | '?'));
             let arg_low = arg.to_ascii_lowercase();
             let words: Vec<&str> = arg_low.split_whitespace().collect();
             let compound_words = [
-                "and", "then", "in", "on", "to", "for", "with", "from", "draw", "paint",
+                "and", "then", "any", "in", "on", "to", "for", "with", "from", "draw", "paint",
                 "search", "send", "write", "type", "click", "play", "find", "create", "make",
             ];
-            let mut is_compound = words.len() > 3 || words.iter().any(|w| compound_words.contains(w));
+            let mut is_compound =
+                words.len() > 3 || words.iter().any(|w| compound_words.contains(w));
             if words == ["paint"] || words == ["ms", "paint"] || words == ["mspaint"] {
                 is_compound = false;
             }
@@ -209,14 +525,11 @@ pub fn route_host_intent(input: &str, recent_user_msgs: &[String]) -> HostAction
             | "right-click"
             | "drag"
             | "play"
-            | "pause"
-            | "resume"
-            | "skip"
-            | "change"
-            | "changge"
             | "search"
             | "scroll"
             | "type"
+            | "change"
+            | "changge"
     ) {
         return HostAction::GuiCursor(trimmed.to_string());
     }
@@ -230,13 +543,22 @@ mod tests {
 
     #[test]
     fn host_router_routes_native_first_and_resolves_retries() {
-        assert_eq!(route_host_intent("switch to Paint", &[]), HostAction::SwitchWindow("Paint".into()));
+        assert_eq!(
+            route_host_intent("switch to Paint", &[]),
+            HostAction::SwitchWindow("Paint".into())
+        );
         assert_eq!(
             route_host_intent("open blender.org/download", &[]),
             HostAction::OpenUrl("https://blender.org/download".into())
         );
-        assert_eq!(route_host_intent("check winget", &[]), HostAction::RunTerminal("winget --version".into()));
-        assert_eq!(route_host_intent("open chrome", &[]), HostAction::OpenApp("chrome".into()));
+        assert_eq!(
+            route_host_intent("check winget", &[]),
+            HostAction::RunTerminal("winget --version".into())
+        );
+        assert_eq!(
+            route_host_intent("open chrome", &[]),
+            HostAction::OpenApp("chrome".into())
+        );
         assert!(matches!(
             route_host_intent("open ms paint and draw a house", &[]),
             HostAction::GuiCursor(_)
@@ -247,7 +569,74 @@ mod tests {
         ];
         assert_eq!(
             resolve_retry_goal("retry", &hist),
-            Some("install blender or open chrome and search blender download (user selected: option2)".into())
+            Some(
+                "install blender or open chrome and search blender download (user selected: option2)"
+                    .into()
+            )
+        );
+    }
+
+    #[test]
+    fn host_router_fixes_all_screenshot_regressions() {
+        // Img 4: "hey " conversational prefix MUST NOT fall into Chat!
+        assert!(matches!(
+            route_host_intent("hey open ms paint and draw a simly emoji", &[]),
+            HostAction::GuiCursor(_)
+        ));
+        assert_eq!(
+            extract_app_from_goal("hey open ms paint and draw a simly emoji"),
+            Some("mspaint".into())
+        );
+
+        // Img 6 & 5: volume typos & full volume MUST route to native SystemVolume!
+        assert_eq!(
+            route_host_intent("increase the volume", &[]),
+            HostAction::SystemVolume(VolumeAction::Up)
+        );
+        assert_eq!(
+            route_host_intent("increse the volume to full", &[]),
+            HostAction::SystemVolume(VolumeAction::Max)
+        );
+        assert_eq!(
+            route_host_intent("set volume to 40%", &[]),
+            HostAction::SystemVolume(VolumeAction::SetPercent(40))
+        );
+        assert_eq!(
+            route_host_intent("mute", &[]),
+            HostAction::SystemVolume(VolumeAction::Mute)
+        );
+
+        // Img 5: "open seeting and increses" routes natively instead of blind taskbar clicks!
+        assert_eq!(
+            route_host_intent("open seeting and increses", &[]),
+            HostAction::SystemVolume(VolumeAction::Up)
+        );
+        assert_eq!(
+            route_host_intent("open sound settings", &[]),
+            HostAction::OpenSettings("ms-settings:sound".into())
+        );
+
+        // Img 7: "Open apple music any play any tamil song" extracts Apple Music for pre-launch!
+        assert!(matches!(
+            route_host_intent("Open apple music any play any tamil song", &[]),
+            HostAction::GuiCursor(_)
+        ));
+        assert_eq!(
+            extract_app_from_goal("Open apple music any play any tamil song"),
+            Some("Apple Music".into())
+        );
+
+        // Self-building ToolForge routes.
+        assert!(matches!(
+            route_host_intent("build a tool to count lines in a file", &[]),
+            HostAction::ForgeCreate(_)
+        ));
+        assert_eq!(
+            route_host_intent("run tool adder {\"a\":1,\"b\":2}", &[]),
+            HostAction::ForgeRun {
+                name: "adder".into(),
+                input_json: "{\"a\":1,\"b\":2}".into(),
+            }
         );
     }
 }

@@ -426,6 +426,13 @@ fn keysym_for_name(name: &str) -> Option<u32> {
         "f10" => 0xffc7,
         "f11" => 0xffc8,
         "f12" => 0xffc9,
+        "volume_down" | "vol_down" | "audio_lower_volume" => 0x1008_ff11,
+        "volume_mute" | "vol_mute" | "mute" | "audio_mute" => 0x1008_ff12,
+        "volume_up" | "vol_up" | "audio_raise_volume" => 0x1008_ff13,
+        "media_play_pause" | "play_pause" | "audio_play" => 0x1008_ff14,
+        "media_stop" | "audio_stop" => 0x1008_ff15,
+        "media_prev" | "prev_track" | "audio_prev" => 0x1008_ff16,
+        "media_next" | "next_track" | "audio_next" => 0x1008_ff17,
         _ => {
             let mut chars = name.chars();
             let ch = chars.next()?;
@@ -462,6 +469,13 @@ fn xdotool_key_name(name: &str) -> String {
         "right" => "Right".into(),
         "down" => "Down".into(),
         "space" => "space".into(),
+        "volume_down" | "vol_down" | "audio_lower_volume" => "XF86AudioLowerVolume".into(),
+        "volume_mute" | "vol_mute" | "mute" | "audio_mute" => "XF86AudioMute".into(),
+        "volume_up" | "vol_up" | "audio_raise_volume" => "XF86AudioRaiseVolume".into(),
+        "media_play_pause" | "play_pause" | "audio_play" => "XF86AudioPlay".into(),
+        "media_stop" | "audio_stop" => "XF86AudioStop".into(),
+        "media_prev" | "prev_track" | "audio_prev" => "XF86AudioPrev".into(),
+        "media_next" | "next_track" | "audio_next" => "XF86AudioNext".into(),
         other if other.starts_with('f') && other[1..].parse::<u8>().is_ok() => other.to_uppercase(),
         _ => name.trim().to_string(),
     }

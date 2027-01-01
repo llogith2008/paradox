@@ -20,7 +20,8 @@ pub use audio::{
 };
 
 pub use delta::{
-    compute_dhash_rgb, encode_jpeg_rgb, hamming_distance, DeltaResult, DeltaStats, TileDeltaTracker,
+    compute_dhash_rgb, encode_jpeg_rgb, hamming_distance, prepare_vlm_frame_rgb, DeltaResult,
+    DeltaStats, TileDeltaTracker,
 };
 pub use dispatch::dispatch_action;
 pub use fs_safe::{default_allowed_roots, is_sensitive_path, validate_safe_path};
