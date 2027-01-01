@@ -136,11 +136,11 @@ impl LocalAgent {
                 Err(e) => format!("Could not switch to '{title}': {e}"),
             },
             HostAction::OpenUrl(url) => match self.platform.open_app(&url) {
-                Ok(()) => format!("Opened {url} directly in your browser."),
+                Ok(_) => format!("Opened {url} directly in your browser."),
                 Err(e) => format!("Could not open {url}: {e}"),
             },
             HostAction::OpenApp(app) => match self.platform.open_app(&app) {
-                Ok(()) => format!("Opened '{app}' natively."),
+                Ok(launched) => format!("Opened '{launched}' natively."),
                 Err(e) => format!("Could not open '{app}': {e}"),
             },
             HostAction::RunTerminal(cmd) => {
