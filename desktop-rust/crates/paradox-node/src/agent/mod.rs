@@ -9,12 +9,14 @@
 //! - OS-aware anti-hallucination chat guard & clean history
 //! - Blood-powered self-building `ToolForge` wired directly into chat
 
+pub mod action_guard;
 pub mod forge;
 pub mod host_router;
 pub mod model_vault;
 pub mod policy;
 pub mod router;
 pub mod skydive;
+pub mod trace_log;
 pub mod vlm_client;
 pub mod voice;
 
@@ -22,8 +24,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use paradox_platform::PlatformBackend;
-use serde_json::Value;
+use serde_json::{json, Value};
 
+pub use action_guard::{
+    diff_ui_elements, is_committing_action, normalize_commit_text, verify_action_outcome,
+    ActionVerdict, IdempotencyLedger,
+};
 pub use forge::blood::{BloodToolchain, ToolCapability};
 pub use forge::{ToolForge, ToolManifest, ToolRuntime};
 pub use host_router::{
@@ -37,6 +43,7 @@ pub use model_vault::{
 pub use policy::{CommandPolicy, CommandPolicyMode, PolicyDecision};
 pub use router::TwoBrainRouter;
 pub use skydive::{OverlayEvent, SkydiveCursorAgent, SkydiveReport, StepRecord};
+pub use trace_log::{default_log_dir, redact_secrets, TraceLogger};
 pub use vlm_client::{HttpVlmClient, VisionTier, VlmBackend, VlmResponse};
 pub use voice::{
     build_openai_audio_multipart, clean_text_for_tts, is_voice_stop_phrase,
@@ -112,6 +119,7 @@ pub struct LocalAgent {
     router: Arc<TwoBrainRouter>,
     policy: Mutex<CommandPolicy>,
     forge: Arc<ToolForge>,
+    logger: Arc<TraceLogger>,
     cancel_flag: Arc<AtomicBool>,
     forge_dirty: AtomicBool,
     history: Mutex<Vec<(String, String)>>,
@@ -130,11 +138,21 @@ impl LocalAgent {
             router,
             policy: Mutex::new(CommandPolicy::new(policy_mode)),
             forge,
+            logger: Arc::new(TraceLogger::new(default_log_dir())),
             cancel_flag: Arc::new(AtomicBool::new(false)),
             forge_dirty: AtomicBool::new(false),
             history: Mutex::new(Vec::new()),
             recent_user_msgs: Mutex::new(Vec::new()),
         }
+    }
+
+    pub fn with_logger(mut self, logger: Arc<TraceLogger>) -> Self {
+        self.logger = logger;
+        self
+    }
+
+    pub fn logger(&self) -> &Arc<TraceLogger> {
+        &self.logger
     }
 
     pub fn cancel_flag(&self) -> Arc<AtomicBool> {
@@ -436,6 +454,13 @@ impl LocalAgent {
                 action = routed;
             }
         }
+        self.logger.record(
+            "chat_turn",
+            json!({
+                "message": message.chars().take(400).collect::<String>(),
+                "route": format!("{action:?}"),
+            }),
+        );
         if let Ok(mut u) = self.recent_user_msgs.lock() {
             u.push(message.trim().to_string());
             if u.len() > 20 {
@@ -491,7 +516,8 @@ impl LocalAgent {
                 let skydive = SkydiveCursorAgent::new(
                     Arc::clone(&self.platform),
                     Arc::clone(&self.router),
-                );
+                )
+                .with_logger(Arc::clone(&self.logger));
                 let report = skydive
                     .run_goal_with_hooks(
                         &goal,
@@ -501,6 +527,19 @@ impl LocalAgent {
                         on_overlay,
                     )
                     .await;
+                self.logger.record(
+                    "skydive_finish",
+                    json!({
+                        "goal": goal,
+                        "ok": report.ok,
+                        "done": report.done,
+                        "cancelled": report.cancelled,
+                        "fast_steps": report.fast_steps,
+                        "expert_steps": report.expert_steps,
+                        "steps": report.steps.len(),
+                        "summary": report.summary,
+                    }),
+                );
                 if report.cancelled {
                     report.summary
                 } else {
@@ -534,6 +573,10 @@ impl LocalAgent {
                     Ok(r) => {
                         if looks_like_hallucinated_action(&r.text) {
                             store_in_history = false;
+                            self.logger.record(
+                                "hallucination_blocked",
+                                json!({"raw_reply": r.text.chars().take(400).collect::<String>()}),
+                            );
                             "No desktop action ran for that message (it entered text chat). Try phrasing it directly like 'open ms paint and draw a smiley emoji' or 'volume max' so PARADOX executes it natively.".into()
                         } else {
                             r.text
@@ -558,6 +601,10 @@ impl LocalAgent {
                 }
             }
         }
+        self.logger.record(
+            "chat_reply",
+            json!({"reply": reply.chars().take(500).collect::<String>()}),
+        );
         LocalTurnOutcome::Reply(reply)
     }
 }

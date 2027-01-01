@@ -12,9 +12,9 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use paradox_crypto::{fingerprint_hex, DeviceIdentity};
 use paradox_node::agent::{
-    is_voice_stop_phrase, transcribe_wav_from_vault, BloodToolchain, CommandPolicyMode,
-    HttpVlmClient, LocalAgent, LocalTts, LocalTurnOutcome, ModelEndpointConfig, ModelVaultConfig,
-    OverlayEvent, ToolCapability, ToolForge, ToolManifest, TwoBrainRouter,
+    default_log_dir, is_voice_stop_phrase, transcribe_wav_from_vault, BloodToolchain,
+    CommandPolicyMode, HttpVlmClient, LocalAgent, LocalTts, LocalTurnOutcome, ModelEndpointConfig,
+    ModelVaultConfig, OverlayEvent, ToolCapability, ToolForge, ToolManifest, TwoBrainRouter,
 };
 use paradox_node::{
     decode_ed25519_pub_b64, ApprovalCallback, ApprovalRequest, AuthClient, DeviceInfo, NodeClient,
@@ -133,6 +133,7 @@ pub enum UiCommand {
     ForgeDeleteTool {
         name: String,
     },
+    OpenLogsFolder,
     Shutdown,
 }
 
@@ -464,6 +465,11 @@ async fn worker_loop(
     let mut policy_mode = CommandPolicyMode::AutonomousSafe;
     let mut remote_plugin_enabled = false;
     let mut echo_cooldown_until: Option<Instant> = None;
+    emit(
+        &ev_tx,
+        &egui_ctx,
+        UiEvent::Info(format!("Trace logs: {}", default_log_dir().display())),
+    );
     let mut vad_tick = tokio::time::interval(VAD_POLL_INTERVAL);
     vad_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -1089,6 +1095,19 @@ async fn worker_loop(
                     let tools = forge_c.list_tools();
                     emit(&tx, &ctx, UiEvent::ForgeToolsLoaded { blood, tools });
                 });
+            }
+
+            UiCommand::OpenLogsFolder => {
+                let dir = default_log_dir();
+                let _ = std::fs::create_dir_all(&dir);
+                let path_s = dir.to_string_lossy().into_owned();
+                if let Err(e) = local_platform.open_app(&path_s) {
+                    emit(
+                        &ev_tx,
+                        &egui_ctx,
+                        UiEvent::Info(format!("Could not open logs folder ({path_s}): {e}")),
+                    );
+                }
             }
 
             UiCommand::SetAutoSpeak(enabled) => {

@@ -1405,6 +1405,9 @@ impl ParadoxApp {
                 if ui.small_button("Clear").clicked() {
                     self.state.logs.clear();
                 }
+                if ui.small_button("Logs").on_hover_text("Open persistent JSONL trace logs").clicked() {
+                    self.worker.send(UiCommand::OpenLogsFolder);
+                }
             });
         });
         Frame::new()

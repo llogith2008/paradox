@@ -1,21 +1,33 @@
 //! Role 2+3: Native Rust Two-Brain SkydiveCursorAgent running directly against `PlatformBackend`.
+//!
+//! Transaction loop: `Observe -> Single Act -> Verify Outcome (ROI/window/UIA) -> Decide`.
+//! Enforces an idempotency lock over committed sends (`type!`, `Enter`, `Send` clicks) so
+//! WhatsApp/chat apps never receive duplicate messages, and logs every step to `TraceLogger`.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use paradox_platform::{prepare_vlm_frame_rgb, MouseButton, PlatformBackend, ScrollDir, UiElementInfo};
+use paradox_platform::{
+    compute_action_diff_rgb, prepare_vlm_frame_with_diff_rgb, MouseButton, PlatformBackend,
+    ScrollDir, UiElementInfo,
+};
 use paradox_proto::ril::parse_ril_command;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 
+use crate::agent::action_guard::{
+    is_committing_action, verify_action_outcome, IdempotencyLedger,
+};
 use crate::agent::host_router::extract_app_from_goal;
 use crate::agent::router::TwoBrainRouter;
+use crate::agent::trace_log::TraceLogger;
 use crate::agent::vlm_client::VisionTier;
 
 const VLM_MAX_W: u32 = 1280;
 const VLM_MAX_H: u32 = 720;
 const VLM_JPEG_QUALITY: u8 = 72;
+const CLICK_ROI_RADIUS_NORM: i64 = 80;
 const REPEAT_CLICK_RADIUS_NORM: i64 = 28;
 const REPEAT_CLICK_MAX_TOTAL: usize = 3;
 
@@ -33,6 +45,8 @@ pub struct StepRecord {
     pub tier: String,
     pub detail: String,
     pub changed: bool,
+    pub verdict: String,
+    pub roi_pct: Option<u32>,
     pub latency_ms: u64,
 }
 
@@ -48,16 +62,32 @@ pub struct SkydiveReport {
     pub steps: Vec<StepRecord>,
 }
 
-/// Closed-loop local desktop cursor controller with SoM `[N]` grounding, pre-launch,
-/// adaptive settle, radius-based loop prevention, live overlay events, and barge-in cancel.
+/// Closed-loop local desktop cursor controller with single-act verification, ROI diff boxes,
+/// pinned idempotency ledger, post-commit Expert verification, and rotating trace logs.
 pub struct SkydiveCursorAgent {
     platform: Arc<dyn PlatformBackend>,
     router: Arc<TwoBrainRouter>,
+    logger: Option<Arc<TraceLogger>>,
 }
 
 impl SkydiveCursorAgent {
     pub fn new(platform: Arc<dyn PlatformBackend>, router: Arc<TwoBrainRouter>) -> Self {
-        Self { platform, router }
+        Self {
+            platform,
+            router,
+            logger: None,
+        }
+    }
+
+    pub fn with_logger(mut self, logger: Arc<TraceLogger>) -> Self {
+        self.logger = Some(logger);
+        self
+    }
+
+    fn log(&self, event: &str, data: Value) {
+        if let Some(logger) = &self.logger {
+            logger.record(event, data);
+        }
     }
 
     fn norm_to_px(norm: i64, size: u32) -> i32 {
@@ -100,24 +130,17 @@ impl SkydiveCursorAgent {
             .join(", ")
     }
 
-    fn frame_changed(before: &[u8], after: &[u8]) -> bool {
-        if before.len() != after.len() {
-            return true;
-        }
-        let mut diff_count = 0usize;
-        let step = (before.len() / 8_000).max(1);
-        let mut i = 0;
-        while i < before.len() {
-            let d = (before[i] as i16 - after[i] as i16).abs();
-            if d > 18 {
-                diff_count += 1;
-                if diff_count >= 12 {
-                    return true;
-                }
+    fn click_target_label(tool: &str, args: &Value, elems: &[UiElementInfo]) -> Option<String> {
+        match tool {
+            "CLICK_ID" => {
+                let cid = args["id"].as_u64().unwrap_or(0) as usize;
+                elems
+                    .get(cid.saturating_sub(1))
+                    .map(|e| e.name.trim().to_string())
             }
-            i += step;
+            "CLICK_UI" => args["name"].as_str().map(|s| s.trim().to_string()),
+            _ => None,
         }
-        false
     }
 
     fn count_nearby_clicks(clicks: &[(i64, i64)], pt: (i64, i64), radius: i64) -> usize {
@@ -173,6 +196,30 @@ impl SkydiveCursorAgent {
         Some((pass, observed, missing))
     }
 
+    fn parse_commit_json(text: &str) -> Option<(bool, String, String)> {
+        let start = text.find('{')?;
+        let end = text.rfind('}')?;
+        if end <= start {
+            return None;
+        }
+        let v: Value = serde_json::from_str(&text[start..=end]).ok()?;
+        let sent = v.get("sent")?.as_bool()?;
+        let observed = v
+            .get("observed")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let missing = v
+            .get("missing")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        Some((sent, observed, missing))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn build_prompt(
         goal: &str,
         w: u32,
@@ -181,6 +228,8 @@ impl SkydiveCursorAgent {
         max_steps: usize,
         active_window: &str,
         ui_hint: &str,
+        committed_summary: &str,
+        last_verdict: &str,
         history: &[StepRecord],
         stall_note: &str,
     ) -> String {
@@ -189,7 +238,7 @@ impl SkydiveCursorAgent {
             .rev()
             .take(6)
             .rev()
-            .map(|r| format!("{}. {} (changed={})", r.step, r.detail, r.changed))
+            .map(|r| format!("{}. {} -> {}", r.step, r.detail, r.verdict))
             .collect::<Vec<_>>()
             .join("\n");
         let win_line = if active_window.is_empty() {
@@ -202,6 +251,16 @@ impl SkydiveCursorAgent {
         } else {
             format!("\nDetected numbered UI boxes drawn on image ([id]Name@(x,y)): {ui_hint}")
         };
+        let committed_line = if committed_summary.is_empty() {
+            String::new()
+        } else {
+            format!("\nCOMMITTED EFFECTS (DO NOT REPEAT): {committed_summary}")
+        };
+        let verdict_line = if last_verdict.is_empty() {
+            String::new()
+        } else {
+            format!("\nLAST ACTION VERDICT: {last_verdict} (cyan box marks exact changed region if any)")
+        };
         let note_line = if stall_note.is_empty() {
             String::new()
         } else {
@@ -209,12 +268,15 @@ impl SkydiveCursorAgent {
         };
         format!(
             "You are PARADOX Skydive, a local native Rust computer-use agent on {}.\n\
-             Screen {w}x{h} | step {step_idx}/{max_steps} | axes: x=0..1000 LEFT→RIGHT, y=0..1000 TOP→BOTTOM (smaller y is HIGHER){win_line}{ui_line}\n\
+             Screen {w}x{h} | step {step_idx}/{max_steps} | axes: x=0..1000 LEFT→RIGHT, y=0..1000 TOP→BOTTOM (smaller y is HIGHER){win_line}{ui_line}{committed_line}{verdict_line}\n\
              Goal: {goal}\n\
-             Done so far:\n{}{note_line}\n\n\
-             GROUNDING RULE: Colored numbered boxes [N] are drawn on the screenshot. PREFER «click_id N», «dclick_id N», «open App», or «focus \"App\"» over raw x,y whenever a box or app fits! Never re-click a taskbar icon if the app is already launching or open.\n\
-             Reply ONLY with 1-4 PARADOX-RIL commands using INTEGER coords 0..1000:\n\
-             «click_id 9» «dclick_id 12» «click_ui \"Name\"» «click 500,300» «dclick 420,380» «drag 300,400 600,400» \
+             Recent steps:\n{}{note_line}\n\n\
+             STRICT EXECUTION RULES:\n\
+             1. Reply with EXACTLY 1 PARADOX-RIL action per turn (multiple strokes allowed ONLY for «draw»/«drag»).\n\
+             2. Colored numbered boxes [N] are drawn on the screenshot. PREFER «click_id N», «dclick_id N», «open App», or «focus \"App\"» over raw x,y.\n\
+             3. If LAST ACTION VERDICT is NO_EFFECT, your previous click/action DID NOT WORK — do NOT blindly repeat it; adjust target or strategy.\n\
+             4. NEVER press Enter or click Send after «type!», and NEVER re-type text listed under COMMITTED EFFECTS.\n\
+             Commands: «click_id 9» «dclick_id 12» «click_ui \"Name\"» «click 500,300» «dclick 420,380» «drag 300,400 600,400» \
              «draw 300,500 500,500 500,700 300,700 300,500» «type \"text\"» «type! \"text then Enter\"» «key ctrl+l» \
              «scroll down 3» «focus \"Paint\"» «open App Name» «done \"what is visibly confirmed\"»\n\
              Never output «done» in the same reply as actions.",
@@ -373,7 +435,11 @@ impl SkydiveCursorAgent {
                     self.platform.press_key("enter").map_err(|e| e.to_string())?;
                 }
                 Ok((
-                    format!("type \"{}\"", text.chars().take(48).collect::<String>()),
+                    format!(
+                        "type{} \"{}\"",
+                        if args["press_enter"].as_bool().unwrap_or(false) { "!" } else { "" },
+                        text.chars().take(48).collect::<String>()
+                    ),
                     None,
                     false,
                 ))
@@ -415,18 +481,21 @@ impl SkydiveCursorAgent {
 
     async fn settle_capture(
         &self,
+        width: u32,
+        height: u32,
         prev_rgb: &[u8],
-        launched_or_focused: bool,
+        click_norm: Option<(i64, i64)>,
+        launched_or_committing: bool,
         cancel: &AtomicBool,
-    ) -> Option<(paradox_platform::CapturedFrame, bool)> {
-        let max_wait = if launched_or_focused {
+    ) -> Option<(paradox_platform::CapturedFrame, paradox_platform::ActionDiffReport)> {
+        let max_wait = if launched_or_committing {
             Duration::from_millis(1200)
         } else {
             Duration::from_millis(850)
         };
         let step_wait = Duration::from_millis(180);
         let mut waited = Duration::ZERO;
-        let mut last_frame = None;
+        let mut last = None;
         while waited < max_wait {
             if cancel.load(Ordering::Acquire) {
                 return None;
@@ -434,14 +503,59 @@ impl SkydiveCursorAgent {
             tokio::time::sleep(step_wait).await;
             waited += step_wait;
             if let Ok(next_f) = self.platform.capture_screen() {
-                let changed = Self::frame_changed(prev_rgb, &next_f.raw_rgb);
-                last_frame = Some((next_f, changed));
-                if changed && (!launched_or_focused || waited >= Duration::from_millis(450)) {
-                    return last_frame;
+                let diff = compute_action_diff_rgb(
+                    width.min(next_f.width),
+                    height.min(next_f.height),
+                    prev_rgb,
+                    &next_f.raw_rgb,
+                    click_norm,
+                    CLICK_ROI_RADIUS_NORM,
+                );
+                let hit = click_norm
+                    .and_then(|_| diff.local_roi_ratio)
+                    .map(|r| r >= 0.008)
+                    .unwrap_or(diff.global_changed_ratio >= 0.006);
+                last = Some((next_f, diff));
+                if hit && (!launched_or_committing || waited >= Duration::from_millis(450)) {
+                    return last;
                 }
             }
         }
-        last_frame
+        last
+    }
+
+    async fn verify_commit_on_screen(
+        &self,
+        goal: &str,
+        committed_summary: &str,
+        frame: &paradox_platform::CapturedFrame,
+        active_win: &str,
+    ) -> Option<(bool, String, String)> {
+        let prompt = format!(
+            "You are a STRICT commit verifier. Goal: {goal}\n\
+             Already dispatched: {committed_summary}\n\
+             Active window: {active_win}\n\
+             Check the screenshot: did that message/text/command visibly appear as SENT or submitted (e.g., message bubble in chat, cleared input box, or updated view)?\n\
+             Reply ONLY JSON: {{\"sent\": true/false, \"observed\": \"...\", \"missing\": \"...\"}}"
+        );
+        let jpeg = prepare_vlm_frame_with_diff_rgb(
+            frame.width,
+            frame.height,
+            &frame.raw_rgb,
+            &[],
+            None,
+            VLM_MAX_W,
+            VLM_MAX_H,
+            VLM_JPEG_QUALITY,
+        )
+        .map(|(b, _, _)| b)
+        .unwrap_or_else(|_| frame.jpeg_bytes.clone());
+        let resp = self
+            .router
+            .analyze_image(&prompt, &jpeg, VisionTier::Expert)
+            .await
+            .ok()?;
+        Self::parse_commit_json(&resp.text)
     }
 
     pub async fn run_goal<F>(
@@ -481,7 +595,6 @@ impl SkydiveCursorAgent {
         let mut active_win = self.active_window_label();
         let mut pre_launched = false;
 
-        // Pre-launch / focus any named app natively BEFORE step 1 so we never click taskbar 5x!
         if let Some(app_name) = extract_app_from_goal(goal) {
             if !Self::active_window_matches(&active_win, &app_name) {
                 if self.platform.focus_window(&app_name).is_ok() {
@@ -528,15 +641,25 @@ impl SkydiveCursorAgent {
         let mut elems = self.platform.inspect_ui(80).unwrap_or_default();
         let mut history: Vec<StepRecord> = Vec::new();
         let mut all_clicks: Vec<(i64, i64)> = Vec::new();
+        let mut ledger = IdempotencyLedger::new();
         let mut no_change_streak = 0u32;
         let mut changed_steps = u32::from(pre_launched);
         let mut escalate_next = false;
+        let mut expert_override_once = false;
         let mut audit_rejects = 0u32;
         let mut stall_note = String::new();
+        let mut last_verdict_str = String::new();
+        let mut last_diff_box: Option<[i32; 4]> = None;
         let mut fast_steps = 0u32;
         let mut expert_steps = 0u32;
 
+        self.log(
+            "skydive_start",
+            json!({"goal": goal, "max_steps": clamped, "active_win": active_win, "pre_launched": pre_launched}),
+        );
+
         for step_idx in 1..=clamped {
+            ledger.advance_step(step_idx);
             if cancel.load(Ordering::Acquire) {
                 return SkydiveReport {
                     ok: false,
@@ -569,17 +692,19 @@ impl SkydiveCursorAgent {
                 clamped,
                 &active_win,
                 &Self::ui_hint(&elems),
+                &ledger.render_pinned_summary(),
+                &last_verdict_str,
                 &history,
                 &stall_note,
             );
             stall_note.clear();
 
-            // Resize to 1280x720 and draw Set-of-Mark [N] bounding boxes for sharper grounding & faster uploads.
-            let vlm_jpeg = prepare_vlm_frame_rgb(
+            let vlm_jpeg = prepare_vlm_frame_with_diff_rgb(
                 frame.width,
                 frame.height,
                 &frame.raw_rgb,
                 &elems,
+                last_diff_box,
                 VLM_MAX_W,
                 VLM_MAX_H,
                 VLM_JPEG_QUALITY,
@@ -638,20 +763,24 @@ impl SkydiveCursorAgent {
                 if changed_steps == 0 && audit_rejects < 1 {
                     audit_rejects += 1;
                     stall_note =
-                        "VERIFICATION REJECTED: 0 actions visibly changed screen yet.".into();
+                        "VERIFICATION REJECTED: 0 actions produced a verified screen change yet."
+                            .into();
                     continue;
                 }
                 let audit_prompt = format!(
                     "You are a STRICT visual QA auditor. Goal: {goal}\nClaimed: {claim}\n\
                      Active window: {active_win}\n\
+                     Committed effects: {}\n\
                      Verify strictly (drawing orientation/no stray lines, media Pause icon, sent message, active app).\n\
-                     Reply ONLY JSON: {{\"pass\": true/false, \"observed\": \"...\", \"missing\": \"...\"}}"
+                     Reply ONLY JSON: {{\"pass\": true/false, \"observed\": \"...\", \"missing\": \"...\"}}",
+                    ledger.render_pinned_summary()
                 );
-                let audit_jpeg = prepare_vlm_frame_rgb(
+                let audit_jpeg = prepare_vlm_frame_with_diff_rgb(
                     frame.width,
                     frame.height,
                     &frame.raw_rgb,
                     &[],
+                    last_diff_box,
                     VLM_MAX_W,
                     VLM_MAX_H,
                     VLM_JPEG_QUALITY,
@@ -664,6 +793,10 @@ impl SkydiveCursorAgent {
                     .await
                 {
                     if let Some((pass, obs, miss)) = Self::parse_audit_json(&a_resp.text) {
+                        self.log(
+                            "qa_audit",
+                            json!({"step": step_idx, "pass": pass, "observed": obs, "missing": miss}),
+                        );
                         if !pass {
                             if audit_rejects < 2 && step_idx < clamped {
                                 audit_rejects += 1;
@@ -714,6 +847,8 @@ impl SkydiveCursorAgent {
                         resp.text.chars().take(60).collect::<String>()
                     ),
                     changed: false,
+                    verdict: "PARSE_ERROR".into(),
+                    roi_pct: None,
                     latency_ms: resp.latency_ms,
                 });
                 escalate_next = true;
@@ -724,10 +859,20 @@ impl SkydiveCursorAgent {
                 continue;
             }
 
+            let before_rgb = frame.raw_rgb.clone();
+            let before_w = frame.width;
+            let before_h = frame.height;
+            let before_win = active_win.clone();
+            let before_elems = elems.clone();
+
             let mut labels = Vec::new();
             let mut step_clicks = Vec::new();
-            let mut launched_any = false;
+            let mut last_click_norm = None;
+            let mut launched_or_committing = false;
+            let mut committed_this_step = false;
+            let mut blocked_reason: Option<String> = None;
             let mut exec_err: Option<String> = None;
+
             for act in &actions {
                 if cancel.load(Ordering::Acquire) {
                     return SkydiveReport {
@@ -741,6 +886,25 @@ impl SkydiveCursorAgent {
                         steps: history,
                     };
                 }
+                let target_lbl = Self::click_target_label(&act.tool, &act.args, &elems);
+                if let Err(reason) = ledger.check_before_exec(
+                    &act.tool,
+                    &act.args,
+                    target_lbl.as_deref(),
+                    expert_override_once,
+                ) {
+                    blocked_reason = Some(reason);
+                    break;
+                }
+                expert_override_once = false;
+
+                let is_commit = is_committing_action(&act.tool, &act.args, target_lbl.as_deref());
+                let is_click = matches!(
+                    act.tool.as_str(),
+                    "CLICK_SCREEN" | "CLICK_ID" | "CLICK_UI"
+                );
+                let is_draw_or_drag = matches!(act.tool.as_str(), "DRAW_PATH" | "DRAG_MOUSE");
+
                 match self.execute_step(
                     &act.tool,
                     &act.args,
@@ -750,12 +914,27 @@ impl SkydiveCursorAgent {
                     &mut on_overlay,
                 ) {
                     Ok((lbl, pt, is_launch)) => {
+                        ledger.record_executed(
+                            step_idx,
+                            &act.tool,
+                            &act.args,
+                            target_lbl.as_deref(),
+                        );
                         labels.push(lbl);
                         if let Some(p) = pt {
                             step_clicks.push(p);
+                            last_click_norm = Some(p);
                         }
-                        if is_launch {
-                            launched_any = true;
+                        if is_launch || is_commit {
+                            launched_or_committing = true;
+                        }
+                        if is_commit {
+                            committed_this_step = true;
+                        }
+                        // Strict single-act verification gate: halt batch immediately after ANY
+                        // click, launch, focus, or committing action so we verify effect before acting again!
+                        if !is_draw_or_drag && (is_click || is_launch || is_commit) {
+                            break;
                         }
                     }
                     Err(e) => {
@@ -764,6 +943,7 @@ impl SkydiveCursorAgent {
                     }
                 }
             }
+
             if let Some(err) = exec_err {
                 return SkydiveReport {
                     ok: false,
@@ -777,17 +957,79 @@ impl SkydiveCursorAgent {
                 };
             }
 
+            // If the idempotency ledger blocked a duplicate send/enter/click, immediately ask Expert
+            // whether the earlier commit already landed on screen instead of letting it spam!
+            if let Some(reason) = blocked_reason {
+                self.log(
+                    "action_blocked",
+                    json!({"step": step_idx, "reason": reason, "committed": ledger.render_pinned_summary()}),
+                );
+                on_progress(
+                    format!("Step {step_idx}/{clamped}: [GUARD] {reason} — verifying screen"),
+                    step_idx,
+                    clamped,
+                );
+                if let Some((sent, obs, miss)) = self
+                    .verify_commit_on_screen(
+                        goal,
+                        &ledger.render_pinned_summary(),
+                        &frame,
+                        &active_win,
+                    )
+                    .await
+                {
+                    expert_steps += 1;
+                    if sent {
+                        return SkydiveReport {
+                            ok: true,
+                            done: true,
+                            cancelled: false,
+                            summary: if obs.is_empty() {
+                                "Verified earlier action already completed on screen.".into()
+                            } else {
+                                obs
+                            },
+                            fast_steps,
+                            expert_steps,
+                            audit_passed: Some(true),
+                            steps: history,
+                        };
+                    }
+                    expert_override_once = true;
+                    stall_note = format!(
+                        "EXPERT CONFIRMED NOT SENT: {obs} {miss}. You may retry ONCE cleanly."
+                    );
+                } else {
+                    stall_note = format!("DUPLICATE BLOCKED: {reason}. Check screen before sending again.");
+                }
+                escalate_next = true;
+                continue;
+            }
+
             if tier == VisionTier::Expert {
                 expert_steps += 1;
             } else {
                 fast_steps += 1;
             }
 
-            let prev_rgb = frame.raw_rgb.clone();
-            let mut changed = false;
-            if let Some((next_f, ch)) = self.settle_capture(&prev_rgb, launched_any, &cancel).await {
+            let mut diff = paradox_platform::ActionDiffReport {
+                global_changed_ratio: 0.0,
+                local_roi_ratio: last_click_norm.map(|_| 0.0),
+                changed_bbox_norm: None,
+            };
+            if let Some((next_f, d)) = self
+                .settle_capture(
+                    before_w,
+                    before_h,
+                    &before_rgb,
+                    last_click_norm,
+                    launched_or_committing,
+                    &cancel,
+                )
+                .await
+            {
                 frame = next_f;
-                changed = ch;
+                diff = d;
             } else if cancel.load(Ordering::Acquire) {
                 return SkydiveReport {
                     ok: false,
@@ -800,37 +1042,110 @@ impl SkydiveCursorAgent {
                     steps: history,
                 };
             }
+
+            elems = self.platform.inspect_ui(80).unwrap_or_default();
+            active_win = self.active_window_label();
+
+            let verdict = verify_action_outcome(
+                &before_win,
+                &active_win,
+                &before_elems,
+                &elems,
+                &diff,
+                last_click_norm.is_some(),
+            );
+            let changed = verdict.succeeded();
+            let verdict_str = verdict.summary();
+            let roi_pct = diff.local_roi_ratio.map(|r| (r * 100.0).round() as u32);
+            last_verdict_str = verdict_str.clone();
+            last_diff_box = diff.changed_bbox_norm;
+
             if changed {
                 changed_steps += 1;
                 no_change_streak = 0;
             } else {
                 no_change_streak += 1;
+                escalate_next = true;
+                stall_note = format!(
+                    "PREVIOUS ACTION FAILED ({verdict_str}). Do NOT repeat blindly — pick a different control/strategy!"
+                );
             }
-
-            elems = self.platform.inspect_ui(80).unwrap_or_default();
-            active_win = self.active_window_label();
 
             let detail = labels.join("; ");
             let badge = if tier == VisionTier::Expert { "[S2] " } else { "" };
             let uia_tag = format!("[UIA: {}]", elems.len());
             on_progress(
                 format!(
-                    "Step {step_idx}/{clamped}: {badge}{detail} ({} ms) {uia_tag}",
+                    "Step {step_idx}/{clamped}: {badge}{detail} — {verdict_str} ({} ms) {uia_tag}",
                     resp.latency_ms
                 ),
                 step_idx,
                 clamped,
+            );
+            self.log(
+                "skydive_step",
+                json!({
+                    "step": step_idx,
+                    "tier": tier.as_str(),
+                    "raw_reply": resp.text.chars().take(240).collect::<String>(),
+                    "executed": detail,
+                    "verdict": verdict_str,
+                    "roi_pct": roi_pct,
+                    "global_pct": (diff.global_changed_ratio * 100.0).round(),
+                    "uia_count": elems.len(),
+                    "active_win": active_win,
+                    "latency_ms": resp.latency_ms,
+                }),
             );
             history.push(StepRecord {
                 step: step_idx,
                 tier: tier.as_str().into(),
                 detail: detail.clone(),
                 changed,
+                verdict: verdict_str,
+                roi_pct,
                 latency_ms: resp.latency_ms,
             });
 
-            // Radius-based global repeat-click guard catches non-consecutive retries
-            // (e.g. Apple Music taskbar 367,972 / 372,973 across separate steps!).
+            // Immediately verify irreversible commits (e.g. `type! "hi"` in WhatsApp) with Expert
+            // so the task finishes cleanly on send #1 instead of looping and sending 2-3x!
+            if committed_this_step {
+                if let Some((sent, obs, miss)) = self
+                    .verify_commit_on_screen(
+                        goal,
+                        &ledger.render_pinned_summary(),
+                        &frame,
+                        &active_win,
+                    )
+                    .await
+                {
+                    expert_steps += 1;
+                    self.log(
+                        "commit_check",
+                        json!({"step": step_idx, "sent": sent, "observed": obs, "missing": miss}),
+                    );
+                    if sent {
+                        return SkydiveReport {
+                            ok: true,
+                            done: true,
+                            cancelled: false,
+                            summary: if obs.is_empty() {
+                                format!("Verified committed: {detail}")
+                            } else {
+                                obs
+                            },
+                            fast_steps,
+                            expert_steps,
+                            audit_passed: Some(true),
+                            steps: history,
+                        };
+                    }
+                    stall_note = format!("COMMIT NOT CONFIRMED: {obs} {miss}");
+                    escalate_next = true;
+                }
+            }
+
+            // Radius-based global repeat-click guard catches non-consecutive retries.
             for pt in step_clicks {
                 all_clicks.push(pt);
                 let hits = Self::count_nearby_clicks(&all_clicks, pt, REPEAT_CLICK_RADIUS_NORM);
@@ -884,12 +1199,23 @@ mod tests {
     use crate::agent::vlm_client::{VlmBackend, VlmResponse};
     use crate::error::NodeError;
     use futures_util::future::BoxFuture;
-    use paradox_platform::MockPlatform;
+    use paradox_platform::{MockPlatform, RecordedAction};
     use std::sync::Mutex;
 
     struct ScriptedVlm {
         replies: Mutex<Vec<String>>,
         tiers: Mutex<Vec<VisionTier>>,
+        prompts: Mutex<Vec<String>>,
+    }
+
+    impl ScriptedVlm {
+        fn new(replies: Vec<&str>) -> Self {
+            Self {
+                replies: Mutex::new(replies.into_iter().map(String::from).collect()),
+                tiers: Mutex::new(Vec::new()),
+                prompts: Mutex::new(Vec::new()),
+            }
+        }
     }
 
     impl VlmBackend for ScriptedVlm {
@@ -904,13 +1230,15 @@ mod tests {
         }
         fn analyze_image<'a>(
             &'a self,
-            _prompt: &'a str,
+            prompt: &'a str,
             _jpeg: &'a [u8],
             tier: VisionTier,
             _timeout: Duration,
         ) -> BoxFuture<'a, Result<VlmResponse, NodeError>> {
+            let prompt_s = prompt.to_string();
             Box::pin(async move {
                 self.tiers.lock().unwrap().push(tier);
+                self.prompts.lock().unwrap().push(prompt_s);
                 let text = self.replies.lock().unwrap().remove(0);
                 Ok(VlmResponse {
                     text,
@@ -1013,16 +1341,13 @@ mod tests {
             inner: MockPlatform::new(100, 100),
             click_count: Mutex::new(0),
         });
-        let vlm = Arc::new(ScriptedVlm {
-            replies: Mutex::new(vec![
-                "not valid ril".into(),                                              // step 1: fast -> parse error
-                "«click 500,500»".into(),                                            // step 2: expert (escalated!)
-                "«done \"all good\"»".into(),                                        // step 3: claims done
-                "{\"pass\": false, \"observed\": \"wrong\", \"missing\": \"fix\"}".into(), // audit rejects!
-                "«click 400,400»".into(),                                            // step 4: expert retries
-            ]),
-            tiers: Mutex::new(Vec::new()),
-        });
+        let vlm = Arc::new(ScriptedVlm::new(vec![
+            "not valid ril",
+            "«click 500,500»",
+            "«done \"all good\"»",
+            "{\"pass\": false, \"observed\": \"wrong\", \"missing\": \"fix\"}",
+            "«click 400,400»",
+        ]));
         let router = Arc::new(TwoBrainRouter::new(
             Arc::clone(&vlm) as Arc<dyn VlmBackend>,
             None,
@@ -1043,16 +1368,13 @@ mod tests {
             inner: MockPlatform::new(100, 100),
             click_count: Mutex::new(0),
         });
-        let vlm = Arc::new(ScriptedVlm {
-            replies: Mutex::new(vec![
-                "«click 367,972»".into(), // hit 1
-                "«click 304,391»".into(), // stray click in between!
-                "«click 367,975»".into(), // hit 2 (within radius 28)
-                "«click 109,970»".into(), // another stray click!
-                "«click 372,973»".into(), // hit 3 -> MUST STOP immediately!
-            ]),
-            tiers: Mutex::new(Vec::new()),
-        });
+        let vlm = Arc::new(ScriptedVlm::new(vec![
+            "«click 367,972»",
+            "«click 304,391»",
+            "«click 367,975»",
+            "«click 109,970»",
+            "«click 372,973»",
+        ]));
         let router = Arc::new(TwoBrainRouter::new(
             Arc::clone(&vlm) as Arc<dyn VlmBackend>,
             None,
@@ -1080,12 +1402,104 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn skydive_prevents_double_whatsapp_hi_in_batch_and_verifies_commit() {
+        let mock = Arc::new(MockPlatform::new(100, 100));
+        let vlm = Arc::new(ScriptedVlm::new(vec![
+            // Tries to double-send in ONE batch (`type! "hi"` followed by `key enter`).
+            "«type! \"hi\"» «key enter»",
+            // Post-commit Expert check confirms "hi" bubble IS visible -> DONE immediately!
+            "{\"sent\": true, \"observed\": \"hi bubble sent in chat\", \"missing\": \"\"}",
+        ]));
+        let router = Arc::new(TwoBrainRouter::new(
+            Arc::clone(&vlm) as Arc<dyn VlmBackend>,
+            None,
+            None,
+        ));
+        let agent = SkydiveCursorAgent::new(Arc::clone(&mock) as Arc<dyn PlatformBackend>, router);
+        let report = agent.run_goal("send hi in chat", 6, |_, _, _| {}).await;
+        assert!(report.done);
+        assert_eq!(report.audit_passed, Some(true));
+        let recorded = mock.recorded_actions();
+        let typed = recorded
+            .iter()
+            .filter(|a| matches!(a, RecordedAction::TypeText { text } if text == "hi"))
+            .count();
+        let enters = recorded
+            .iter()
+            .filter(|a| matches!(a, RecordedAction::PressKey { chord } if chord == "enter"))
+            .count();
+        assert_eq!(typed, 1, "must type 'hi' strictly once");
+        assert_eq!(enters, 1, "batch must halt after committing type! (no double enter)");
+    }
+
+    #[tokio::test]
+    async fn skydive_marks_distant_blink_as_no_effect_and_escalates() {
+        struct DistantBlinkPlatform {
+            inner: MockPlatform,
+            clicked: AtomicBool,
+        }
+        impl PlatformBackend for DistantBlinkPlatform {
+            fn info(&self) -> paradox_platform::PlatformInfo { self.inner.info() }
+            fn capture_screen(&self) -> Result<paradox_platform::CapturedFrame, paradox_platform::PlatformError> {
+                self.inner.capture_screen()
+            }
+            fn click(&self, x: i32, y: i32, btn: MouseButton, dbl: bool) -> Result<(), paradox_platform::PlatformError> {
+                let res = self.inner.click(x, y, btn, dbl);
+                if !self.clicked.swap(true, Ordering::AcqRel) {
+                    // Flip only a 2x2 pixel corner blink far from (500,500)
+                    let mut rgb = self.inner.capture_screen()?.raw_rgb;
+                    for cy in 2..4 {
+                        for cx in 94..96 {
+                            let i = (cy * 100 + cx) * 3;
+                            rgb[i] = 255;
+                            rgb[i + 1] = 255;
+                            rgb[i + 2] = 255;
+                        }
+                    }
+                    let _ = self.inner.set_frame_rgb(100, 100, rgb);
+                }
+                res
+            }
+            fn move_mouse(&self, x: i32, y: i32) -> Result<(), paradox_platform::PlatformError> { self.inner.move_mouse(x, y) }
+            fn scroll(&self, d: ScrollDir, a: i32) -> Result<(), paradox_platform::PlatformError> { self.inner.scroll(d, a) }
+            fn type_text(&self, t: &str) -> Result<(), paradox_platform::PlatformError> { self.inner.type_text(t) }
+            fn press_key(&self, k: &str) -> Result<(), paradox_platform::PlatformError> { self.inner.press_key(k) }
+            fn open_app(&self, t: &str) -> Result<String, paradox_platform::PlatformError> { self.inner.open_app(t) }
+            fn run_command(&self, c: &str, ms: u64) -> Result<paradox_platform::CommandOutput, paradox_platform::PlatformError> { self.inner.run_command(c, ms) }
+            fn read_file(&self, p: &str, m: usize) -> Result<String, paradox_platform::PlatformError> { self.inner.read_file(p, m) }
+            fn write_file(&self, p: &str, c: &str) -> Result<(), paradox_platform::PlatformError> { self.inner.write_file(p, c) }
+            fn list_dir(&self, p: &str) -> Result<Vec<paradox_platform::DirEntryInfo>, paradox_platform::PlatformError> { self.inner.list_dir(p) }
+            fn clipboard_get(&self) -> Result<String, paradox_platform::PlatformError> { self.inner.clipboard_get() }
+            fn clipboard_set(&self, t: &str) -> Result<(), paradox_platform::PlatformError> { self.inner.clipboard_set(t) }
+        }
+
+        let plat = Arc::new(DistantBlinkPlatform {
+            inner: MockPlatform::new(100, 100),
+            clicked: AtomicBool::new(false),
+        });
+        let vlm = Arc::new(ScriptedVlm::new(vec![
+            "«click 500,500»",
+            "«click 200,200»",
+        ]));
+        let router = Arc::new(TwoBrainRouter::new(
+            Arc::clone(&vlm) as Arc<dyn VlmBackend>,
+            None,
+            None,
+        ));
+        let agent = SkydiveCursorAgent::new(plat, router);
+        let report = agent.run_goal("click button", 2, |_, _, _| {}).await;
+        assert!(report.steps[0].verdict.starts_with("NO_EFFECT"));
+        assert!(!report.steps[0].changed);
+        let tiers = vlm.tiers.lock().unwrap().clone();
+        assert_eq!(tiers[0], VisionTier::Fast);
+        assert_eq!(tiers[1], VisionTier::Expert);
+        assert!(vlm.prompts.lock().unwrap()[1].contains("NO_EFFECT"));
+    }
+
+    #[tokio::test]
     async fn skydive_respects_cancel_flag_immediately() {
         let mock = Arc::new(MockPlatform::new(100, 100));
-        let vlm = Arc::new(ScriptedVlm {
-            replies: Mutex::new(vec!["«click 500,500»".into()]),
-            tiers: Mutex::new(Vec::new()),
-        });
+        let vlm = Arc::new(ScriptedVlm::new(vec!["«click 500,500»"]));
         let router = Arc::new(TwoBrainRouter::new(
             Arc::clone(&vlm) as Arc<dyn VlmBackend>,
             None,

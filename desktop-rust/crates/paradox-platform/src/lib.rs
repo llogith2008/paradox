@@ -20,7 +20,8 @@ pub use audio::{
 };
 
 pub use delta::{
-    compute_dhash_rgb, encode_jpeg_rgb, hamming_distance, prepare_vlm_frame_rgb, DeltaResult,
+    compute_action_diff_rgb, compute_dhash_rgb, encode_jpeg_rgb, hamming_distance,
+    prepare_vlm_frame_rgb, prepare_vlm_frame_with_diff_rgb, ActionDiffReport, DeltaResult,
     DeltaStats, TileDeltaTracker,
 };
 pub use dispatch::dispatch_action;

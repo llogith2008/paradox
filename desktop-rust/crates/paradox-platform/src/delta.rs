@@ -231,6 +231,143 @@ fn draw_som_badge(img: &mut RgbImage, x: i32, y: i32, id: usize, bg: [u8; 3]) {
     }
 }
 
+/// Post-action pixel change summary distinguishing true local click effects from distant blinks.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ActionDiffReport {
+    pub global_changed_ratio: f64,
+    pub local_roi_ratio: Option<f64>,
+    pub changed_bbox_norm: Option<[i32; 4]>,
+}
+
+fn px_differs(a: &[u8], b: &[u8], idx: usize) -> bool {
+    let dr = (a[idx] as i32 - b[idx] as i32).abs();
+    let dg = (a[idx + 1] as i32 - b[idx + 1] as i32).abs();
+    let db = (a[idx + 2] as i32 - b[idx + 2] as i32).abs();
+    dr + dg + db > 45
+}
+
+/// Compare two RGB frames globally and inside the `click_norm ± roi_radius_norm` region.
+/// Prevents false-positive `changed=true` signals caused by clock ticks or blinking carets.
+pub fn compute_action_diff_rgb(
+    width: u32,
+    height: u32,
+    before_rgb: &[u8],
+    after_rgb: &[u8],
+    click_norm: Option<(i64, i64)>,
+    roi_radius_norm: i64,
+) -> ActionDiffReport {
+    let expected = (width as usize)
+        .saturating_mul(height as usize)
+        .saturating_mul(3);
+    if width == 0
+        || height == 0
+        || before_rgb.len() < expected
+        || after_rgb.len() < expected
+        || expected == 0
+    {
+        return ActionDiffReport {
+            global_changed_ratio: 1.0,
+            local_roi_ratio: click_norm.map(|_| 1.0),
+            changed_bbox_norm: None,
+        };
+    }
+
+    let w = width as usize;
+    let h = height as usize;
+    let stride_x = (w / 100).max(1);
+    let stride_y = (h / 100).max(1);
+    let mut g_total = 0usize;
+    let mut g_changed = 0usize;
+    let mut min_x = w;
+    let mut min_y = h;
+    let mut max_x = 0usize;
+    let mut max_y = 0usize;
+
+    let mut y = 0usize;
+    while y < h {
+        let mut x = 0usize;
+        while x < w {
+            let idx = (y * w + x) * 3;
+            g_total += 1;
+            if px_differs(before_rgb, after_rgb, idx) {
+                g_changed += 1;
+                if x < min_x {
+                    min_x = x;
+                }
+                if y < min_y {
+                    min_y = y;
+                }
+                if x > max_x {
+                    max_x = x;
+                }
+                if y > max_y {
+                    max_y = y;
+                }
+            }
+            x += stride_x;
+        }
+        y += stride_y;
+    }
+
+    let global_changed_ratio = if g_total == 0 {
+        0.0
+    } else {
+        g_changed as f64 / g_total as f64
+    };
+    let changed_bbox_norm = if g_changed >= 2 {
+        Some([
+            ((min_x as f64 / w as f64) * 1000.0).round() as i32,
+            ((min_y as f64 / h as f64) * 1000.0).round() as i32,
+            ((max_x as f64 / w as f64) * 1000.0).round() as i32,
+            ((max_y as f64 / h as f64) * 1000.0).round() as i32,
+        ])
+    } else {
+        None
+    };
+
+    let local_roi_ratio = click_norm.map(|(cx, cy)| {
+        let r = roi_radius_norm.clamp(15, 250);
+        let x0 = (((cx - r).clamp(0, 1000) as f64 / 1000.0) * w as f64).floor() as usize;
+        let x1 = (((cx + r).clamp(0, 1000) as f64 / 1000.0) * w as f64)
+            .ceil()
+            .min(w as f64) as usize;
+        let y0 = (((cy - r).clamp(0, 1000) as f64 / 1000.0) * h as f64).floor() as usize;
+        let y1 = (((cy + r).clamp(0, 1000) as f64 / 1000.0) * h as f64)
+            .ceil()
+            .min(h as f64) as usize;
+        let rw = x1.saturating_sub(x0);
+        let rh = y1.saturating_sub(y0);
+        let rx_step = (rw / 64).max(1);
+        let ry_step = (rh / 64).max(1);
+        let mut l_total = 0usize;
+        let mut l_changed = 0usize;
+        let mut ly = y0;
+        while ly < y1 {
+            let mut lx = x0;
+            while lx < x1 {
+                let idx = (ly * w + lx) * 3;
+                l_total += 1;
+                if px_differs(before_rgb, after_rgb, idx) {
+                    l_changed += 1;
+                }
+                lx += rx_step;
+            }
+            ly += ry_step;
+        }
+        if l_total == 0 {
+            0.0
+        } else {
+            l_changed as f64 / l_total as f64
+        }
+    });
+
+    ActionDiffReport {
+        global_changed_ratio,
+        local_roi_ratio,
+        changed_bbox_norm,
+    }
+}
+
 /// Downscale a raw RGB frame to fit within `max_w x max_h` (preserving aspect ratio),
 /// optionally draw Set-of-Mark `[1]..[N]` bounding boxes + corner ID badges, and JPEG-encode.
 /// Returns `(jpeg_bytes, out_width, out_height)`.
@@ -239,6 +376,22 @@ pub fn prepare_vlm_frame_rgb(
     height: u32,
     rgb: &[u8],
     elems: &[UiElementInfo],
+    max_w: u32,
+    max_h: u32,
+    quality: u8,
+) -> Result<(Vec<u8>, u32, u32), PlatformError> {
+    prepare_vlm_frame_with_diff_rgb(width, height, rgb, elems, None, max_w, max_h, quality)
+}
+
+/// Same as [`prepare_vlm_frame_rgb`], plus an optional bright-cyan change-highlight box
+/// showing the exact region that changed after the previous action.
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_vlm_frame_with_diff_rgb(
+    width: u32,
+    height: u32,
+    rgb: &[u8],
+    elems: &[UiElementInfo],
+    diff_box_norm: Option<[i32; 4]>,
     max_w: u32,
     max_h: u32,
     quality: u8,
@@ -284,6 +437,18 @@ pub fn prepare_vlm_frame_rgb(
         let color = SOM_PALETTE[idx % SOM_PALETTE.len()];
         draw_rect_outline(&mut img, x0, y0, x1, y1, color);
         draw_som_badge(&mut img, x0, y0, idx + 1, color);
+    }
+
+    if let Some([dx0, dy0, dx1, dy1]) = diff_box_norm {
+        if dx1 > dx0 && dy1 > dy0 && !((dx1 - dx0) > 900 && (dy1 - dy0) > 900) {
+            let x0 = ((dx0.clamp(0, 1000) as i64 * out_w as i64) / 1000) as i32;
+            let y0 = ((dy0.clamp(0, 1000) as i64 * out_h as i64) / 1000) as i32;
+            let x1 = (((dx1.clamp(0, 1000) as i64 * out_w as i64) / 1000) as i32).min(out_w as i32 - 1);
+            let y1 = (((dy1.clamp(0, 1000) as i64 * out_h as i64) / 1000) as i32).min(out_h as i32 - 1);
+            if x1 - x0 >= 6 && y1 - y0 >= 6 {
+                draw_rect_outline(&mut img, x0, y0, x1, y1, [0, 229, 255]);
+            }
+        }
     }
 
     let mut out = Vec::new();
@@ -767,5 +932,55 @@ mod tests {
         assert_eq!((w2, h2), (1280, 720));
         assert!(!jpeg_som.is_empty());
         assert_ne!(jpeg_plain, jpeg_som, "SoM badge & outline must visibly annotate the frame");
+    }
+
+    #[test]
+    fn action_diff_distinguishes_local_hit_from_distant_blink() {
+        let before = vec![20u8; 200 * 200 * 3];
+        // Case A: tiny 2x2 clock/cursor blink at (190,10), far from click (500,500)=(100,100)
+        let mut after_blink = before.clone();
+        for y in 10..12 {
+            for x in 190..192 {
+                let i = (y * 200 + x) * 3;
+                after_blink[i] = 255;
+                after_blink[i + 1] = 255;
+                after_blink[i + 2] = 255;
+            }
+        }
+        let rep_blink = compute_action_diff_rgb(200, 200, &before, &after_blink, Some((500, 500)), 80);
+        assert_eq!(rep_blink.local_roi_ratio, Some(0.0));
+        assert!(rep_blink.global_changed_ratio < 0.005);
+
+        // Case B: real 30x30 UI update centered on (100,100)
+        let mut after_hit = before.clone();
+        for y in 85..115 {
+            for x in 85..115 {
+                let i = (y * 200 + x) * 3;
+                after_hit[i] = 240;
+                after_hit[i + 1] = 240;
+                after_hit[i + 2] = 240;
+            }
+        }
+        let rep_hit = compute_action_diff_rgb(200, 200, &before, &after_hit, Some((500, 500)), 80);
+        assert!(rep_hit.local_roi_ratio.unwrap_or(0.0) > 0.1);
+        assert!(rep_hit.changed_bbox_norm.is_some());
+    }
+
+    #[test]
+    fn prepare_vlm_frame_with_diff_draws_change_box() {
+        let rgb = make_patterned_rgb(640, 360);
+        let (plain, _, _) = prepare_vlm_frame_with_diff_rgb(640, 360, &rgb, &[], None, 640, 360, 72).unwrap();
+        let (with_box, _, _) = prepare_vlm_frame_with_diff_rgb(
+            640,
+            360,
+            &rgb,
+            &[],
+            Some([200, 200, 400, 400]),
+            640,
+            360,
+            72,
+        )
+        .unwrap();
+        assert_ne!(plain, with_box);
     }
 }
