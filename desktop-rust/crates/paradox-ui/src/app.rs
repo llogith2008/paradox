@@ -388,7 +388,8 @@ impl ParadoxApp {
     }
 
     fn handle_ptt_shortcut(&mut self, ctx: &egui::Context) {
-        if self.state.profile.is_none() || self.state.pending_approval.is_some() {
+        let ready = self.state.model_vault_unlocked || self.state.profile.is_some();
+        if !ready || self.state.pending_approval.is_some() || self.state.pending_local_cmd.is_some() {
             self.state.ptt_key_held = false;
             self.state.ptt_started_on_press = false;
             self.state.ptt_pressed_at = None;
@@ -862,6 +863,11 @@ impl ParadoxApp {
             return;
         }
         // Single Escape denies an active approval modal immediately.
+        if let Some((cmd, _)) = self.state.pending_local_cmd.take() {
+            self.state
+                .push_log(LogLevel::Warn, "POLICY", format!("Denied command via Esc: {cmd}"));
+            return;
+        }
         if let Some(req) = self.state.pending_approval.take() {
             self.state.approval_focus_set = false;
             self.worker.send(UiCommand::ApprovalDecision {
@@ -872,9 +878,9 @@ impl ParadoxApp {
                 .push_log(LogLevel::Warn, "APPROVAL", format!("Denied '{}' via Esc", req.action));
             return;
         }
-        // Double-Escape triggers global barge-in STOP when signed in;
+        // Double-Escape triggers global barge-in STOP in Local-First or Remote mode;
         // a single Escape while recording cancels the active voice clip immediately.
-        if self.state.profile.is_some() {
+        if self.state.model_vault_unlocked || self.state.profile.is_some() || self.state.chat_busy {
             if self.state.voice_state == VoiceUiState::Recording {
                 self.worker.send(UiCommand::CancelVoiceRecord);
             }
@@ -882,6 +888,7 @@ impl ParadoxApp {
             if let Some(prev) = self.state.last_escape_at {
                 if now.duration_since(prev) <= DOUBLE_ESC_WINDOW {
                     self.state.last_escape_at = None;
+                    self.state.chat_busy = false;
                     self.worker.send(UiCommand::SendBargeIn {
                         reason: "double_escape".into(),
                     });
@@ -1291,7 +1298,11 @@ impl ParadoxApp {
             }
 
             let voice_label = if !self.state.remote_plugin_enabled && self.state.audio_status == "Ready" {
-                "Local text mode (Mic uses optional Cloud VM)".to_string()
+                if self.state.model_vault_unlocked {
+                    "Local voice ready · Mic / Ctrl+Space".to_string()
+                } else {
+                    "Unlock Models to enable Local AI & Voice".to_string()
+                }
             } else {
                 format!("Voice · {}", self.state.audio_status)
             };

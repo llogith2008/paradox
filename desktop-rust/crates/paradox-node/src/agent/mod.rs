@@ -16,6 +16,7 @@ pub mod policy;
 pub mod router;
 pub mod skydive;
 pub mod vlm_client;
+pub mod voice;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -37,6 +38,10 @@ pub use policy::{CommandPolicy, CommandPolicyMode, PolicyDecision};
 pub use router::TwoBrainRouter;
 pub use skydive::{OverlayEvent, SkydiveCursorAgent, SkydiveReport, StepRecord};
 pub use vlm_client::{HttpVlmClient, VisionTier, VlmBackend, VlmResponse};
+pub use voice::{
+    build_openai_audio_multipart, clean_text_for_tts, is_voice_stop_phrase,
+    transcribe_wav_from_vault, LocalTts,
+};
 
 /// Result of handling one local chat turn through `LocalAgent`.
 #[derive(Debug, Clone)]

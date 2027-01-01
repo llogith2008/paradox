@@ -12,9 +12,9 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use paradox_crypto::{fingerprint_hex, DeviceIdentity};
 use paradox_node::agent::{
-    BloodToolchain, CommandPolicyMode, HttpVlmClient, LocalAgent, LocalTurnOutcome,
-    ModelEndpointConfig, ModelVaultConfig, OverlayEvent, ToolCapability, ToolForge, ToolManifest,
-    TwoBrainRouter,
+    is_voice_stop_phrase, transcribe_wav_from_vault, BloodToolchain, CommandPolicyMode,
+    HttpVlmClient, LocalAgent, LocalTts, LocalTurnOutcome, ModelEndpointConfig, ModelVaultConfig,
+    OverlayEvent, ToolCapability, ToolForge, ToolManifest, TwoBrainRouter,
 };
 use paradox_node::{
     decode_ed25519_pub_b64, ApprovalCallback, ApprovalRequest, AuthClient, DeviceInfo, NodeClient,
@@ -202,6 +202,7 @@ type SharedRecorder = Arc<Mutex<Option<AudioRecorder>>>;
 #[derive(Clone)]
 struct VoiceRuntime {
     player: Arc<AudioPlayer>,
+    local_tts: Arc<LocalTts>,
     auto_speak: Arc<AtomicBool>,
     always_on_mic: Arc<AtomicBool>,
     typing_active: Arc<AtomicBool>,
@@ -209,6 +210,7 @@ struct VoiceRuntime {
     vad_recording: Arc<AtomicBool>,
     vad_starting: Arc<AtomicBool>,
     node_connected: Arc<AtomicBool>,
+    local_voice_ready: Arc<AtomicBool>,
     transcribing_since: Arc<Mutex<Option<Instant>>>,
     audio_gen: Arc<AtomicU64>,
     vis_gen: Arc<AtomicU64>,
@@ -220,6 +222,7 @@ impl VoiceRuntime {
     fn new(overlay: CursorOverlayHandle) -> Self {
         Self {
             player: Arc::new(AudioPlayer::new()),
+            local_tts: Arc::new(LocalTts::new()),
             auto_speak: Arc::new(AtomicBool::new(true)),
             always_on_mic: Arc::new(AtomicBool::new(false)),
             typing_active: Arc::new(AtomicBool::new(false)),
@@ -227,6 +230,7 @@ impl VoiceRuntime {
             vad_recording: Arc::new(AtomicBool::new(false)),
             vad_starting: Arc::new(AtomicBool::new(false)),
             node_connected: Arc::new(AtomicBool::new(false)),
+            local_voice_ready: Arc::new(AtomicBool::new(false)),
             transcribing_since: Arc::new(Mutex::new(None)),
             audio_gen: Arc::new(AtomicU64::new(0)),
             vis_gen: Arc::new(AtomicU64::new(0)),
@@ -290,6 +294,7 @@ impl VoiceRuntime {
         let next_gen = self.audio_gen.fetch_add(1, Ordering::AcqRel) + 1;
         self.set_transcribing(false);
         self.player.stop();
+        self.local_tts.stop();
         self.cancel_recorder_async();
         next_gen
     }
@@ -455,6 +460,7 @@ async fn worker_loop(
         ],
     ));
     let mut local_agent: Option<Arc<LocalAgent>> = None;
+    let mut local_vault_cfg: Option<ModelVaultConfig> = None;
     let mut policy_mode = CommandPolicyMode::AutonomousSafe;
     let mut remote_plugin_enabled = false;
     let mut echo_cooldown_until: Option<Instant> = None;
@@ -474,6 +480,8 @@ async fn worker_loop(
                     &voice,
                     &mut echo_cooldown_until,
                     &session,
+                    &local_agent,
+                    &local_vault_cfg,
                     &voice_lang,
                     &ev_tx,
                     &egui_ctx,
@@ -922,6 +930,8 @@ async fn worker_loop(
                                     policy_mode,
                                     Arc::clone(&forge),
                                 )));
+                                local_vault_cfg = Some(cfg.clone());
+                                voice.local_voice_ready.store(true, Ordering::Release);
                                 emit(
                                     &ev_tx,
                                     &egui_ctx,
@@ -956,6 +966,8 @@ async fn worker_loop(
                                 policy_mode,
                                 Arc::clone(&forge),
                             )));
+                            local_vault_cfg = Some(config.clone());
+                            voice.local_voice_ready.store(true, Ordering::Release);
                             emit(&ev_tx, &egui_ctx, UiEvent::ModelVaultSaved);
                             emit(&ev_tx, &egui_ctx, UiEvent::ModelVaultLoaded(config));
                         }
@@ -1084,6 +1096,7 @@ async fn worker_loop(
                 if !enabled {
                     voice.audio_gen.fetch_add(1, Ordering::AcqRel);
                     voice.player.stop();
+                    voice.local_tts.stop();
                     emit(&ev_tx, &egui_ctx, UiEvent::VoiceState(VoiceUiState::Idle));
                 }
                 emit(
@@ -1286,35 +1299,50 @@ async fn worker_loop(
 
                 let byte_len = wav_bytes.len();
                 let mode = if was_vad { "vad" } else { "ptt" };
-                let sent = session
-                    .as_ref()
-                    .and_then(|st| st.node_handle.as_ref())
-                    .map(|h| h.send_audio(wav_bytes, voice_lang.clone(), mode.into()));
-                match sent {
-                    Some(Ok(())) => {
-                        emit(
-                            &ev_tx,
-                            &egui_ctx,
-                            UiEvent::AudioStatus(format!("Sent {byte_len} B encrypted voice")),
-                        );
-                    }
-                    Some(Err(e)) => {
-                        voice.set_transcribing(false);
-                        emit(&ev_tx, &egui_ctx, UiEvent::VoiceState(VoiceUiState::Error));
-                        emit(
-                            &ev_tx,
-                            &egui_ctx,
-                            UiEvent::AudioStatus(format!("Voice send failed: {e}")),
-                        );
-                    }
-                    None => {
-                        voice.set_transcribing(false);
-                        emit(&ev_tx, &egui_ctx, UiEvent::VoiceState(VoiceUiState::Error));
-                        emit(
-                            &ev_tx,
-                            &egui_ctx,
-                            UiEvent::AudioStatus("Not connected to PARADOX server".into()),
-                        );
+                if let (Some(agent), Some(vcfg)) = (local_agent.clone(), local_vault_cfg.clone()) {
+                    dispatch_local_voice_clip(
+                        wav_bytes,
+                        voice_lang.clone(),
+                        my_gen,
+                        agent,
+                        vcfg,
+                        voice.clone(),
+                        ev_tx.clone(),
+                        egui_ctx.clone(),
+                    );
+                } else {
+                    let sent = session
+                        .as_ref()
+                        .and_then(|st| st.node_handle.as_ref())
+                        .map(|h| h.send_audio(wav_bytes, voice_lang.clone(), mode.into()));
+                    match sent {
+                        Some(Ok(())) => {
+                            emit(
+                                &ev_tx,
+                                &egui_ctx,
+                                UiEvent::AudioStatus(format!("Sent {byte_len} B encrypted voice")),
+                            );
+                        }
+                        Some(Err(e)) => {
+                            voice.set_transcribing(false);
+                            emit(&ev_tx, &egui_ctx, UiEvent::VoiceState(VoiceUiState::Error));
+                            emit(
+                                &ev_tx,
+                                &egui_ctx,
+                                UiEvent::AudioStatus(format!("Voice send failed: {e}")),
+                            );
+                        }
+                        None => {
+                            voice.set_transcribing(false);
+                            emit(&ev_tx, &egui_ctx, UiEvent::VoiceState(VoiceUiState::Error));
+                            emit(
+                                &ev_tx,
+                                &egui_ctx,
+                                UiEvent::AudioStatus(
+                                    "Unlock Models for local voice, or enable Cloud VM in Security".into(),
+                                ),
+                            );
+                        }
                     }
                 }
             }
@@ -1415,16 +1443,166 @@ async fn worker_loop(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn dispatch_local_voice_clip(
+    wav_bytes: Vec<u8>,
+    lang: String,
+    my_gen: u64,
+    agent: Arc<LocalAgent>,
+    vault_cfg: ModelVaultConfig,
+    voice: VoiceRuntime,
+    tx: Sender<UiEvent>,
+    ctx: egui::Context,
+) {
+    tokio::spawn(async move {
+        let stt_res = transcribe_wav_from_vault(&vault_cfg, &wav_bytes, &lang).await;
+        if voice.audio_gen.load(Ordering::Acquire) != my_gen {
+            return;
+        }
+        let text = match stt_res {
+            Ok(t) => t,
+            Err(e) => {
+                voice.set_transcribing(false);
+                emit(&tx, &ctx, UiEvent::VoiceState(VoiceUiState::Error));
+                emit(&tx, &ctx, UiEvent::AudioStatus(format!("STT error: {e}")));
+                return;
+            }
+        };
+        if text.trim().is_empty() {
+            voice.set_transcribing(false);
+            emit(&tx, &ctx, UiEvent::VoiceState(VoiceUiState::Idle));
+            emit(&tx, &ctx, UiEvent::AudioStatus("No speech detected".into()));
+            return;
+        }
+        let stopped = is_voice_stop_phrase(&text);
+        emit(
+            &tx,
+            &ctx,
+            UiEvent::VoiceTranscript {
+                text: text.clone(),
+                language: lang,
+                stopped,
+            },
+        );
+        if stopped {
+            agent.cancel_active();
+            voice.stop_all_audio();
+            emit(&tx, &ctx, UiEvent::VoiceState(VoiceUiState::Idle));
+            emit(&tx, &ctx, UiEvent::AudioStatus("Stopped by voice".into()));
+            return;
+        }
+
+        voice.set_transcribing(false);
+        let tx_p = tx.clone();
+        let ctx_p = ctx.clone();
+        let overlay_h = voice.overlay.clone();
+        let outcome = agent
+            .handle_chat_with_hooks(
+                &text,
+                move |p_text, step, max_steps| {
+                    emit(
+                        &tx_p,
+                        &ctx_p,
+                        UiEvent::AgentProgress {
+                            text: p_text,
+                            step: step as u32,
+                            max_steps: max_steps as u32,
+                        },
+                    );
+                },
+                move |ov_ev| match ov_ev {
+                    OverlayEvent::Move { x, y, label } => {
+                        overlay_h.move_to(x, y, label, 900);
+                    }
+                    OverlayEvent::Click { x, y, label } => {
+                        overlay_h.pulse_click(x, y, label);
+                    }
+                    OverlayEvent::Trail { points, label } => {
+                        overlay_h.show_trail(points, label);
+                    }
+                },
+            )
+            .await;
+
+        if agent.take_forge_updated() {
+            let blood = agent.forge().blood_status().cloned();
+            let tools = agent.forge().list_tools();
+            emit(&tx, &ctx, UiEvent::ForgeToolsLoaded { blood, tools });
+        }
+
+        let speak_reply = match outcome {
+            LocalTurnOutcome::Reply(reply) => {
+                emit(&tx, &ctx, UiEvent::ChatReplyResult(Ok(reply.clone())));
+                reply
+            }
+            LocalTurnOutcome::NeedsCommandApproval { command, reason } => {
+                emit(
+                    &tx,
+                    &ctx,
+                    UiEvent::LocalCommandApproval { command, reason },
+                );
+                emit(
+                    &tx,
+                    &ctx,
+                    UiEvent::ChatReplyResult(Ok("Waiting for command approval…".into())),
+                );
+                "Approval needed before running that command.".into()
+            }
+        };
+
+        if voice.auto_speak.load(Ordering::Acquire)
+            && voice.audio_gen.load(Ordering::Acquire) == my_gen
+        {
+            voice.cancel_vad_recorder_async();
+            match voice.local_tts.speak_async(&speak_reply) {
+                Ok(()) => {
+                    emit(&tx, &ctx, UiEvent::VoiceState(VoiceUiState::Speaking));
+                    emit(&tx, &ctx, UiEvent::AudioStatus("Speaking locally…".into()));
+                    let tts = Arc::clone(&voice.local_tts);
+                    let audio_gen = Arc::clone(&voice.audio_gen);
+                    let tx_s = tx.clone();
+                    let ctx_s = ctx.clone();
+                    tokio::spawn(async move {
+                        while audio_gen.load(Ordering::Acquire) == my_gen {
+                            tokio::time::sleep(Duration::from_millis(120)).await;
+                            if audio_gen.load(Ordering::Acquire) != my_gen {
+                                break;
+                            }
+                            if !tts.is_speaking() {
+                                emit(&tx_s, &ctx_s, UiEvent::VoiceState(VoiceUiState::Idle));
+                                emit(&tx_s, &ctx_s, UiEvent::AudioStatus("Ready".into()));
+                                break;
+                            }
+                        }
+                    });
+                }
+                Err(e) => {
+                    emit(&tx, &ctx, UiEvent::VoiceState(VoiceUiState::Idle));
+                    emit(&tx, &ctx, UiEvent::AudioStatus(format!("TTS unavailable: {e}")));
+                }
+            }
+        } else {
+            emit(&tx, &ctx, UiEvent::VoiceState(VoiceUiState::Idle));
+            emit(&tx, &ctx, UiEvent::AudioStatus("Ready".into()));
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn poll_always_on_vad(
     voice: &VoiceRuntime,
     echo_cooldown_until: &mut Option<Instant>,
     session: &Option<SessionState>,
+    local_agent: &Option<Arc<LocalAgent>>,
+    local_vault_cfg: &Option<ModelVaultConfig>,
     voice_lang: &str,
     ev_tx: &Sender<UiEvent>,
     egui_ctx: &egui::Context,
 ) {
+    let voice_ready =
+        voice.node_connected.load(Ordering::Acquire) || voice.local_voice_ready.load(Ordering::Acquire);
     if !voice.always_on_mic.load(Ordering::Acquire)
-        || !voice.node_connected.load(Ordering::Acquire)
+        || !voice_ready
         || voice.typing_active.load(Ordering::Acquire)
     {
         voice.cancel_vad_recorder_async();
@@ -1445,7 +1623,7 @@ async fn poll_always_on_vad(
     }
 
     // Echo guard: immediately drop any active VAD capture while PARADOX is speaking.
-    if voice.player.is_playing() {
+    if voice.player.is_playing() || voice.local_tts.is_speaking() {
         *echo_cooldown_until = Some(Instant::now() + VAD_ECHO_COOLDOWN);
         voice.cancel_vad_recorder_async();
         return;
@@ -1521,11 +1699,14 @@ async fn poll_always_on_vad(
             VadAction::SendClip(rec) => {
                 let my_gen = voice.audio_gen.fetch_add(1, Ordering::AcqRel) + 1;
                 let encoded = tokio::task::spawn_blocking(move || rec.stop_and_encode_wav()).await;
+                let voice_ready_now = voice.node_connected.load(Ordering::Acquire)
+                    || voice.local_voice_ready.load(Ordering::Acquire);
                 if voice.audio_gen.load(Ordering::Acquire) != my_gen
                     || voice.player.is_playing()
+                    || voice.local_tts.is_speaking()
                     || voice.typing_active.load(Ordering::Acquire)
                     || !voice.always_on_mic.load(Ordering::Acquire)
-                    || !voice.node_connected.load(Ordering::Acquire)
+                    || !voice_ready_now
                 {
                     return;
                 }
@@ -1559,30 +1740,43 @@ async fn poll_always_on_vad(
                     egui_ctx,
                     UiEvent::AudioStatus("Processing voice...".into()),
                 );
-                let sent = session
-                    .as_ref()
-                    .and_then(|st| st.node_handle.as_ref())
-                    .map(|h| h.send_audio(wav_bytes, voice_lang.to_string(), "vad".into()));
-                match sent {
-                    Some(Ok(())) => {
-                        emit(
-                            ev_tx,
-                            egui_ctx,
-                            UiEvent::AudioStatus(format!("Sent {byte_len} B encrypted voice")),
-                        );
-                    }
-                    Some(Err(e)) => {
-                        voice.set_transcribing(false);
-                        emit(ev_tx, egui_ctx, UiEvent::VoiceState(VoiceUiState::Error));
-                        emit(
-                            ev_tx,
-                            egui_ctx,
-                            UiEvent::AudioStatus(format!("Voice send failed: {e}")),
-                        );
-                    }
-                    None => {
-                        voice.set_transcribing(false);
-                        emit(ev_tx, egui_ctx, UiEvent::VoiceState(VoiceUiState::Idle));
+                if let (Some(agent), Some(vcfg)) = (local_agent.clone(), local_vault_cfg.clone()) {
+                    dispatch_local_voice_clip(
+                        wav_bytes,
+                        voice_lang.to_string(),
+                        my_gen,
+                        agent,
+                        vcfg,
+                        voice.clone(),
+                        ev_tx.clone(),
+                        egui_ctx.clone(),
+                    );
+                } else {
+                    let sent = session
+                        .as_ref()
+                        .and_then(|st| st.node_handle.as_ref())
+                        .map(|h| h.send_audio(wav_bytes, voice_lang.to_string(), "vad".into()));
+                    match sent {
+                        Some(Ok(())) => {
+                            emit(
+                                ev_tx,
+                                egui_ctx,
+                                UiEvent::AudioStatus(format!("Sent {byte_len} B encrypted voice")),
+                            );
+                        }
+                        Some(Err(e)) => {
+                            voice.set_transcribing(false);
+                            emit(ev_tx, egui_ctx, UiEvent::VoiceState(VoiceUiState::Error));
+                            emit(
+                                ev_tx,
+                                egui_ctx,
+                                UiEvent::AudioStatus(format!("Voice send failed: {e}")),
+                            );
+                        }
+                        None => {
+                            voice.set_transcribing(false);
+                            emit(ev_tx, egui_ctx, UiEvent::VoiceState(VoiceUiState::Idle));
+                        }
                     }
                 }
             }
@@ -1608,9 +1802,11 @@ async fn poll_always_on_vad(
             Ok(Ok(rec)) => {
                 let still_valid = voice_clone.audio_gen.load(Ordering::Acquire) == my_gen
                     && voice_clone.always_on_mic.load(Ordering::Acquire)
-                    && voice_clone.node_connected.load(Ordering::Acquire)
+                    && (voice_clone.node_connected.load(Ordering::Acquire)
+                        || voice_clone.local_voice_ready.load(Ordering::Acquire))
                     && !voice_clone.manual_recording.load(Ordering::Acquire)
                     && !voice_clone.player.is_playing()
+                    && !voice_clone.local_tts.is_speaking()
                     && !voice_clone.is_transcribing();
                 if !still_valid {
                     tokio::task::spawn_blocking(move || rec.cancel());
