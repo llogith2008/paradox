@@ -4,6 +4,8 @@ on:
   push:
     paths:
       - "desktop-rust/**"
+      - "tools/paradox-tinyasr/**"
+      - "scripts/bundle_offline_voice.py"
       - "paradox/server/**"
       - "paradox/tools/node_tools.py"
       - "paradox/tools/safety_probe.py"
@@ -12,6 +14,8 @@ on:
   pull_request:
     paths:
       - "desktop-rust/**"
+      - "tools/paradox-tinyasr/**"
+      - "scripts/bundle_offline_voice.py"
       - "paradox/server/**"
       - "paradox/tools/node_tools.py"
       - "paradox/tools/safety_probe.py"
@@ -74,10 +78,14 @@ jobs:
       - name: Build release binaries
         run: cargo build --workspace --release --target ${{ matrix.target }}
 
+      - name: Stage release bundle with offline TinyASR (STT) & Piper (TTS)
+        working-directory: .
+        run: |
+          python -c "import shutil, pathlib; b=pathlib.Path('bundle'); b.mkdir(exist_ok=True); shutil.copy2('desktop-rust/${{ matrix.node_bin }}', b/pathlib.Path('${{ matrix.node_bin }}').name); shutil.copy2('desktop-rust/${{ matrix.ui_bin }}', b/pathlib.Path('${{ matrix.ui_bin }}').name)"
+          python scripts/bundle_offline_voice.py "${{ github.workspace }}" bundle
+
       - name: Upload release artifacts
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact_name }}
-          path: |
-            desktop-rust/${{ matrix.node_bin }}
-            desktop-rust/${{ matrix.ui_bin }}
+          path: bundle/

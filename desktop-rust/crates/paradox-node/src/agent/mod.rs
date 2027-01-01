@@ -56,7 +56,10 @@ pub use tinyasr::{
 };
 pub use trace_log::{default_log_dir, redact_secrets, TraceLogger};
 pub use vlm_client::{HttpVlmClient, VisionTier, VlmBackend, VlmResponse};
-pub use voice::{clean_text_for_tts, is_voice_stop_phrase, LocalTts};
+pub use voice::{
+    clean_text_for_tts, contains_tamil_script, detect_local_tts, is_voice_stop_phrase, LocalTts,
+    LocalTtsStatus,
+};
 
 /// Result of handling one local chat turn through `LocalAgent`.
 #[derive(Debug, Clone)]

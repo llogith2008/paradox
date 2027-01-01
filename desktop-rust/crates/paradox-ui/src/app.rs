@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 use egui::{Align, Color32, CornerRadius, Frame, Key, Layout, Margin, RichText, ScrollArea, Stroke};
 use paradox_node::agent::{
     default_model_vault_path, validate_model_url, BloodToolchain, CommandPolicyMode,
-    ModelEndpointConfig, ModelVaultConfig, ProviderKind, TinyAsrPack, TinyAsrStatus, ToolManifest,
+    LocalTtsStatus, ModelEndpointConfig, ModelVaultConfig, ProviderKind, TinyAsrPack,
+    TinyAsrStatus, ToolManifest,
 };
 use paradox_node::{
     default_vault_path, ApprovalRequest, NodeEvent, NodeProfile, PairedDevice, ServerKeyInfo,
@@ -135,8 +136,9 @@ pub struct ParadoxAppState {
     forge_run_inputs: HashMap<String, String>,
     forge_status: Option<String>,
 
-    // Offline Voice (Telegram TinyASR · zero API key)
+    // Offline Voice (Bundled Telegram TinyASR STT + Piper Neural TTS · zero API key)
     tinyasr_status: Option<TinyAsrStatus>,
+    tts_status: Option<LocalTtsStatus>,
     tinyasr_pack: TinyAsrPack,
     tinyasr_installing: bool,
     tinyasr_message: Option<String>,
@@ -231,6 +233,7 @@ impl ParadoxAppState {
             forge_status: None,
 
             tinyasr_status: None,
+            tts_status: None,
             tinyasr_pack: TinyAsrPack::Auto,
             tinyasr_installing: false,
             tinyasr_message: None,
@@ -855,6 +858,9 @@ impl ParadoxApp {
                 UiEvent::TinyAsrStatusChanged(st) => {
                     self.state.tinyasr_status = Some(st);
                 }
+                UiEvent::LocalTtsStatusChanged(st) => {
+                    self.state.tts_status = Some(st);
+                }
                 UiEvent::TinyAsrInstallResult(res) => {
                     self.state.tinyasr_installing = false;
                     match res {
@@ -1341,6 +1347,20 @@ impl ParadoxApp {
                 .state
                 .tinyasr_status
                 .as_ref()
+                .map(|s| s.bundled)
+                .unwrap_or(false)
+                && self
+                    .state
+                    .tts_status
+                    .as_ref()
+                    .map(|s| s.bundled)
+                    .unwrap_or(false)
+            {
+                "Bundled Voice (TinyASR + Piper) · Mic / Ctrl+Space".to_string()
+            } else if self
+                .state
+                .tinyasr_status
+                .as_ref()
                 .map(|s| s.installed)
                 .unwrap_or(false)
             {
@@ -1601,31 +1621,51 @@ impl ParadoxApp {
         );
         ui.add_space(8.0);
 
-        // Zero-API Offline Voice (Telegram TinyASR STT + Native OS TTS)
+        // Zero-API Offline Voice (Bundled Telegram TinyASR STT + Piper Neural TTS)
         Frame::new()
             .fill(BG_SURFACE)
             .stroke(Stroke::new(1.0_f32, BORDER_SLATE))
             .corner_radius(CornerRadius::same(12))
             .inner_margin(Margin::same(12))
             .show(ui, |ui| {
+                let stt_bundled = self
+                    .state
+                    .tinyasr_status
+                    .as_ref()
+                    .map(|s| s.bundled)
+                    .unwrap_or(false);
+                let tts_bundled = self
+                    .state
+                    .tts_status
+                    .as_ref()
+                    .map(|s| s.bundled)
+                    .unwrap_or(false);
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("Offline Voice · Telegram TinyASR (No API Key Needed)")
+                        RichText::new("Offline Voice · TinyASR (STT) + Piper Neural Voice (TTS)")
                             .strong()
                             .size(14.0),
                     );
-                    let (bg, fg, txt) = match self.state.tinyasr_status.as_ref() {
-                        Some(st) if st.installed => (BG_EMERALD_TINT, ACCENT_EMERALD, "TinyASR Ready"),
-                        Some(st) if st.runtime == "windows_sapi" => {
-                            (BG_CYAN_TINT, ACCENT_CYAN, "Windows SAPI Fallback")
-                        }
-                        _ => (BG_AMBER_TINT, ACCENT_AMBER, "Not Installed"),
+                    let (bg, fg, txt) = if stt_bundled && tts_bundled {
+                        (BG_EMERALD_TINT, ACCENT_EMERALD, "Bundled & Ready")
+                    } else if self
+                        .state
+                        .tinyasr_status
+                        .as_ref()
+                        .map(|s| s.installed)
+                        .unwrap_or(false)
+                    {
+                        (BG_EMERALD_TINT, ACCENT_EMERALD, "TinyASR Ready")
+                    } else if cfg!(windows) {
+                        (BG_CYAN_TINT, ACCENT_CYAN, "Windows SAPI Fallback")
+                    } else {
+                        (BG_AMBER_TINT, ACCENT_AMBER, "Not Installed")
                     };
                     pill(ui, bg, fg, txt);
                 });
                 ui.label(
                     RichText::new(
-                        "Apache-2.0 on-device STT (INT4 Zipformer, 33-39 MB). Voice replies use zero-API OS TTS (Windows Speech / spd-say / espeak-ng).",
+                        "Telegram TinyASR is STT-only (Apache-2.0, EN + TA). For clear offline voice replies, Piper neural TTS (MIT, en_US-lessac-medium + ta_IN-google-medium) is bundled directly in the desktop package — zero API keys needed.",
                     )
                     .small()
                     .color(TEXT_MUTED),
@@ -1633,16 +1673,32 @@ impl ParadoxApp {
                 if let Some(st) = &self.state.tinyasr_status {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(
-                            RichText::new(format!("Runtime: {}", st.runtime))
+                            RichText::new(format!("STT: {}", st.runtime))
                                 .small()
                                 .monospace()
                                 .color(TEXT_MUTED),
                         );
                         if st.en_pack_cached {
-                            pill(ui, BG_EMERALD_TINT, ACCENT_EMERALD, "EN Cached");
+                            pill(ui, BG_EMERALD_TINT, ACCENT_EMERALD, "EN STT");
                         }
                         if st.ta_pack_cached {
-                            pill(ui, BG_EMERALD_TINT, ACCENT_EMERALD, "TA Cached");
+                            pill(ui, BG_EMERALD_TINT, ACCENT_EMERALD, "TA STT");
+                        }
+                    });
+                }
+                if let Some(tts) = &self.state.tts_status {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(format!("TTS: {}", tts.runtime))
+                                .small()
+                                .monospace()
+                                .color(TEXT_MUTED),
+                        );
+                        if tts.en_voice_ready {
+                            pill(ui, BG_EMERALD_TINT, ACCENT_EMERALD, "EN Lessac");
+                        }
+                        if tts.ta_voice_ready {
+                            pill(ui, BG_EMERALD_TINT, ACCENT_EMERALD, "TA Google");
                         }
                     });
                 }
@@ -1661,24 +1717,27 @@ impl ParadoxApp {
                         self.worker
                             .send(UiCommand::SetTinyAsrPack(self.state.tinyasr_pack));
                     }
-                    let install_lbl = if self.state.tinyasr_installing {
-                        "Installing…"
-                    } else {
-                        "Install / Download TinyASR"
-                    };
-                    let install_btn = egui::Button::new(
-                        RichText::new(install_lbl).strong().color(Color32::WHITE),
-                    )
-                    .fill(ACCENT_CYAN);
-                    if ui
-                        .add_enabled(!self.state.tinyasr_installing, install_btn)
-                        .clicked()
-                    {
-                        self.state.tinyasr_installing = true;
-                        self.state.tinyasr_message = Some("Downloading pack & installing tinyasr…".into());
-                        self.worker.send(UiCommand::InstallTinyAsr {
-                            pack: self.state.tinyasr_pack,
-                        });
+                    if !stt_bundled {
+                        let install_lbl = if self.state.tinyasr_installing {
+                            "Installing…"
+                        } else {
+                            "Install / Download TinyASR"
+                        };
+                        let install_btn = egui::Button::new(
+                            RichText::new(install_lbl).strong().color(Color32::WHITE),
+                        )
+                        .fill(ACCENT_CYAN);
+                        if ui
+                            .add_enabled(!self.state.tinyasr_installing, install_btn)
+                            .clicked()
+                        {
+                            self.state.tinyasr_installing = true;
+                            self.state.tinyasr_message =
+                                Some("Downloading pack & installing tinyasr…".into());
+                            self.worker.send(UiCommand::InstallTinyAsr {
+                                pack: self.state.tinyasr_pack,
+                            });
+                        }
                     }
                     if ui.button("Check").clicked() {
                         self.worker.send(UiCommand::CheckTinyAsr);

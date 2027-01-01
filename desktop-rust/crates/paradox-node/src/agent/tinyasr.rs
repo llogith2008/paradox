@@ -64,19 +64,65 @@ impl TinyAsrPack {
         }
     }
 
+    pub fn raw_filename(self) -> &'static str {
+        match self {
+            TinyAsrPack::Ta => "ta-te-kn-ml.tzf",
+            TinyAsrPack::En | TinyAsrPack::Auto => "en-ru-uk.tzf",
+        }
+    }
+
     pub fn download_url(self) -> String {
         format!("{HF_BASE_URL}/{}", self.filename())
     }
 }
 
-/// Detected local TinyASR installation & cached pack status.
+/// Detected local TinyASR installation & cached/bundled pack status.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TinyAsrStatus {
     pub installed: bool,
-    pub runtime: String, // "cli:<path>" | "python:<bin>" | "windows_sapi" | "none"
+    pub bundled: bool,
+    pub runtime: String, // "bundled:<path>" | "cli:<path>" | "python:<bin>" | "windows_sapi" | "none"
     pub en_pack_cached: bool,
     pub ta_pack_cached: bool,
     pub cache_dir: String,
+}
+
+fn exe_dir() -> Option<PathBuf> {
+    std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf))
+}
+
+fn find_bundled_tinyasr() -> Option<PathBuf> {
+    let dir = exe_dir()?;
+    let bin = if cfg!(windows) {
+        dir.join("paradox-tinyasr.exe")
+    } else {
+        dir.join("paradox-tinyasr")
+    };
+    if bin.is_file() {
+        Some(bin)
+    } else {
+        None
+    }
+}
+
+fn find_bundled_model_files(model_id: &str) -> Option<(PathBuf, PathBuf)> {
+    let pack = if model_id == "ta" {
+        TinyAsrPack::Ta
+    } else {
+        TinyAsrPack::En
+    };
+    let search_dirs = [
+        exe_dir().map(|d| d.join("models").join("tinyasr")),
+        Some(default_tinyasr_dir().join("models")),
+    ];
+    for maybe_dir in search_dirs.into_iter().flatten() {
+        let model = maybe_dir.join(pack.raw_filename());
+        let vad = maybe_dir.join("silero_vad.onnx");
+        if model.is_file() && vad.is_file() {
+            return Some((model, vad));
+        }
+    }
+    None
 }
 
 pub fn default_tinyasr_dir() -> PathBuf {
@@ -153,16 +199,46 @@ pub fn parse_tinyasr_output(stdout: &str) -> String {
     trimmed.to_string()
 }
 
-/// Inspect local TinyASR CLI/Python runtime and downloaded INT4 model packs.
+/// Inspect local bundled/CLI/Python TinyASR runtime and downloaded INT4 model packs.
 pub fn detect_tinyasr() -> TinyAsrStatus {
     let cache = default_tinyasr_dir();
     let models_dir = cache.join("models");
-    let en_cached = models_dir.join(TinyAsrPack::En.filename()).is_file();
-    let ta_cached = models_dir.join(TinyAsrPack::Ta.filename()).is_file();
+    let bundled_dir = exe_dir().map(|d| d.join("models").join("tinyasr"));
 
+    let en_bundled = bundled_dir
+        .as_ref()
+        .map(|d| d.join(TinyAsrPack::En.raw_filename()).is_file() && d.join("silero_vad.onnx").is_file())
+        .unwrap_or(false);
+    let ta_bundled = bundled_dir
+        .as_ref()
+        .map(|d| d.join(TinyAsrPack::Ta.raw_filename()).is_file() && d.join("silero_vad.onnx").is_file())
+        .unwrap_or(false);
+    let en_cached = en_bundled
+        || models_dir.join(TinyAsrPack::En.filename()).is_file()
+        || models_dir.join(TinyAsrPack::En.raw_filename()).is_file();
+    let ta_cached = ta_bundled
+        || models_dir.join(TinyAsrPack::Ta.filename()).is_file()
+        || models_dir.join(TinyAsrPack::Ta.raw_filename()).is_file();
+
+    if let Some(bundled_bin) = find_bundled_tinyasr() {
+        if en_bundled || ta_bundled || en_cached || ta_cached {
+            return TinyAsrStatus {
+                installed: true,
+                bundled: true,
+                runtime: format!("bundled:{}", bundled_bin.display()),
+                en_pack_cached: en_cached,
+                ta_pack_cached: ta_cached,
+                cache_dir: bundled_dir
+                    .unwrap_or_else(|| cache.clone())
+                    .to_string_lossy()
+                    .into_owned(),
+            };
+        }
+    }
     if let Some(cli) = find_tinyasr_cli() {
         return TinyAsrStatus {
             installed: true,
+            bundled: false,
             runtime: format!("cli:{}", cli.display()),
             en_pack_cached: en_cached,
             ta_pack_cached: ta_cached,
@@ -172,6 +248,7 @@ pub fn detect_tinyasr() -> TinyAsrStatus {
     if let Some(py) = find_python_with_tinyasr() {
         return TinyAsrStatus {
             installed: true,
+            bundled: false,
             runtime: format!("python:{py}"),
             en_pack_cached: en_cached,
             ta_pack_cached: ta_cached,
@@ -180,6 +257,7 @@ pub fn detect_tinyasr() -> TinyAsrStatus {
     }
     TinyAsrStatus {
         installed: false,
+        bundled: false,
         runtime: if cfg!(windows) {
             "windows_sapi".into()
         } else {
@@ -348,7 +426,43 @@ pub async fn transcribe_wav_local(
         let _cleanup = TempWavGuard(tmp_path.clone());
         let tmp_str = tmp_path.to_string_lossy().into_owned();
 
-        // 1. Primary: Telegram TinyASR standalone CLI (`tinyasr transcribe <wav> --model en|ta --json`)
+        // 0. Bundled standalone zero-dependency Rust `paradox-tinyasr(.exe)` shipped inside the desktop package.
+        if let Some(bundled_bin) = find_bundled_tinyasr() {
+            if let Some((model_path, vad_path)) = find_bundled_model_files(model_id)
+                .or_else(|| find_bundled_model_files("en"))
+            {
+                let bin_s = bundled_bin.to_string_lossy().into_owned();
+                let model_s = model_path.to_string_lossy().into_owned();
+                let vad_s = vad_path.to_string_lossy().into_owned();
+                let eff_lang = if model_s.contains("ta-te-kn-ml") { "ta" } else { "en" };
+                let out = run_command_with_timeout(
+                    &bin_s,
+                    &[
+                        "transcribe",
+                        &tmp_str,
+                        "--model-file",
+                        &model_s,
+                        "--vad",
+                        &vad_s,
+                        "--lang",
+                        eff_lang,
+                        "--json",
+                    ],
+                    25_000,
+                )
+                .map_err(|e| NodeError::Config(format!("Bundled TinyASR error: {e}")))?;
+                if out.exit_code == 0 && !out.timed_out {
+                    return Ok(parse_tinyasr_output(&out.stdout));
+                }
+                return Err(NodeError::Config(format!(
+                    "Bundled TinyASR failed (exit {}): {}",
+                    out.exit_code,
+                    out.stderr.chars().take(180).collect::<String>()
+                )));
+            }
+        }
+
+        // 1. Primary fallback: external `tinyasr` CLI on PATH (`tinyasr transcribe <wav> --model en|ta --json`)
         if let Some(cli) = find_tinyasr_cli() {
             let cli_s = cli.to_string_lossy().into_owned();
             let out = run_command_with_timeout(

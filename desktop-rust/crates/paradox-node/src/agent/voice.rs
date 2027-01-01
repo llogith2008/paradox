@@ -1,18 +1,115 @@
-//! Zero-API Local Voice: stop-phrase detection, TTS text sanitizer & native OS TTS.
+//! Zero-API Local Voice: stop-phrase detection, TTS sanitizer, bundled **Piper** neural TTS & OS fallback.
 //!
-//! STT runs 100% locally via Telegram **TinyASR** (see [`crate::agent::tinyasr`]) — NO separate cloud API key required.
+//! Telegram **TinyASR** is strictly **STT-only** (speech-to-text, see [`crate::agent::tinyasr`]).
+//! For clear, natural, offline voice responses, PARADOX bundles **Piper TTS** (`rhasspy/piper`, MIT)
+//! with `en_US-lessac-medium.onnx` (and `ta_IN-google-medium.onnx` for Tamil) directly inside the
+//! desktop release package, falling back seamlessly to OS speech (`System.Speech` / `spd-say` / `espeak-ng`)
+//! when running a bare dev build without bundled models.
 
-#[cfg(target_os = "windows")]
+use std::fs;
 use std::io::Write;
+#[cfg(target_os = "windows")]
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
+
 use crate::error::NodeError;
 
 const MAX_TTS_CHARS: usize = 420;
+const EN_VOICE_FILE: &str = "en_US-lessac-medium.onnx";
+const TA_VOICE_FILE: &str = "ta_IN-google-medium.onnx";
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Detected bundled/local TTS engine status shown in the `Models` tab.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalTtsStatus {
+    pub bundled: bool,
+    pub runtime: String, // "piper:<path>" | "windows_sapi" | "os_speech"
+    pub en_voice_ready: bool,
+    pub ta_voice_ready: bool,
+}
+
+struct TempWavGuard(PathBuf);
+impl Drop for TempWavGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn exe_dir() -> Option<PathBuf> {
+    std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf))
+}
+
+fn find_bundled_piper() -> Option<(PathBuf, PathBuf)> {
+    let dir = exe_dir()?.join("piper");
+    let bin = if cfg!(windows) {
+        dir.join("piper.exe")
+    } else {
+        dir.join("piper")
+    };
+    if bin.is_file() {
+        Some((bin, dir))
+    } else {
+        None
+    }
+}
+
+fn find_tts_voice(want_tamil: bool) -> Option<PathBuf> {
+    let tts_dir = exe_dir()?.join("models").join("tts");
+    let primary = if want_tamil { TA_VOICE_FILE } else { EN_VOICE_FILE };
+    let p = tts_dir.join(primary);
+    if p.is_file() {
+        return Some(p);
+    }
+    let fallback = tts_dir.join(EN_VOICE_FILE);
+    if fallback.is_file() {
+        Some(fallback)
+    } else {
+        None
+    }
+}
+
+/// True if text contains Tamil Unicode script characters (`U+0B80..=U+0BFF`).
+pub fn contains_tamil_script(text: &str) -> bool {
+    text.chars().any(|c| ('\u{0B80}'..='\u{0BFF}').contains(&c))
+}
+
+/// Inspect bundled Piper binary and English/Tamil neural voice models next to the executable.
+pub fn detect_local_tts() -> LocalTtsStatus {
+    if let Some((bin, _dir)) = find_bundled_piper() {
+        let en_ok = exe_dir()
+            .map(|d| d.join("models").join("tts").join(EN_VOICE_FILE).is_file())
+            .unwrap_or(false);
+        let ta_ok = exe_dir()
+            .map(|d| d.join("models").join("tts").join(TA_VOICE_FILE).is_file())
+            .unwrap_or(false);
+        if en_ok || ta_ok {
+            return LocalTtsStatus {
+                bundled: true,
+                runtime: format!("piper:{}", bin.display()),
+                en_voice_ready: en_ok,
+                ta_voice_ready: ta_ok,
+            };
+        }
+    }
+    LocalTtsStatus {
+        bundled: false,
+        runtime: if cfg!(windows) {
+            "windows_sapi".into()
+        } else {
+            "os_speech".into()
+        },
+        en_voice_ready: false,
+        ta_voice_ready: false,
+    }
+}
 
 /// Return true if a transcribed voice utterance is an immediate barge-in stop command.
 pub fn is_voice_stop_phrase(text: &str) -> bool {
@@ -36,7 +133,7 @@ pub fn is_voice_stop_phrase(text: &str) -> bool {
     )
 }
 
-/// Strip markdown formatting, URLs, and verbose telemetry before feeding text to OS TTS.
+/// Strip markdown formatting, URLs, receipts, and verbose telemetry before feeding text to TTS.
 pub fn clean_text_for_tts(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len().min(MAX_TTS_CHARS));
     for word in raw.split_whitespace() {
@@ -48,7 +145,7 @@ pub fn clean_text_for_tts(raw: &str) -> String {
         }
         let cleaned: String = word
             .chars()
-            .filter(|c| !matches!(c, '*' | '`' | '#' | '~' | '«' | '»'))
+            .filter(|c| !matches!(c, '*' | '`' | '#' | '~' | '«' | '»' | '✓' | '✗' | '⏹' | '⏸'))
             .collect();
         if cleaned.is_empty() {
             continue;
@@ -64,11 +161,126 @@ pub fn clean_text_for_tts(raw: &str) -> String {
     out.trim().trim_end_matches('(').trim().to_string()
 }
 
-/// Native cancellable zero-API OS TTS player (Windows `System.Speech`, Linux `spd-say`/`espeak-ng`).
+fn spawn_os_fallback_tts(cleaned: &str) -> Result<Child, NodeError> {
+    #[cfg(target_os = "windows")]
+    let child_res = {
+        let script = concat!(
+            "[Console]::InputEncoding = [System.Text.Encoding]::UTF8; ",
+            "Add-Type -AssemblyName System.Speech; ",
+            "$t = [Console]::In.ReadToEnd(); ",
+            "if ($t.Trim().Length -gt 0) { ",
+            "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; ",
+            "$s.Rate = 1; ",
+            "$s.Speak($t) }"
+        );
+        let mut cmd = Command::new("powershell.exe");
+        cmd.args(["-NoProfile", "-NonInteractive", "-Command", script])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        cmd.spawn().map(|mut c| {
+            if let Some(mut stdin) = c.stdin.take() {
+                let _ = stdin.write_all(cleaned.as_bytes());
+                let _ = stdin.flush();
+            }
+            c
+        })
+    };
+
+    #[cfg(not(target_os = "windows"))]
+    let child_res = {
+        Command::new("spd-say")
+            .args(["-w", cleaned])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .or_else(|_| {
+                Command::new("espeak-ng")
+                    .arg(cleaned)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+            })
+            .or_else(|_| {
+                Command::new("espeak")
+                    .arg(cleaned)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+            })
+    };
+
+    child_res.map_err(|e| NodeError::Config(format!("Local TTS unavailable: {e}")))
+}
+
+fn spawn_wav_playback(wav_path: &Path) -> Result<Child, NodeError> {
+    let p_str = wav_path.to_string_lossy().into_owned();
+    #[cfg(target_os = "windows")]
+    {
+        // Pass WAV path over UTF-8 stdin -> immune to quotes/spaces in user profiles.
+        let script = concat!(
+            "[Console]::InputEncoding = [System.Text.Encoding]::UTF8; ",
+            "$p = [Console]::In.ReadToEnd().Trim(); ",
+            "if ($p.Length -gt 0) { ",
+            "$sp = New-Object System.Media.SoundPlayer($p); ",
+            "$sp.PlaySync() }"
+        );
+        let mut cmd = Command::new("powershell.exe");
+        cmd.args(["-NoProfile", "-NonInteractive", "-Command", script])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        cmd.spawn()
+            .map(|mut c| {
+                if let Some(mut stdin) = c.stdin.take() {
+                    let _ = stdin.write_all(p_str.as_bytes());
+                    let _ = stdin.flush();
+                }
+                c
+            })
+            .map_err(|e| NodeError::Config(format!("WAV playback failed: {e}")))
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        Command::new("pw-play")
+            .arg(&p_str)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .or_else(|_| {
+                Command::new("paplay")
+                    .arg(&p_str)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+            })
+            .or_else(|_| {
+                Command::new("aplay")
+                    .args(["-q", &p_str])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+            })
+            .map_err(|e| NodeError::Config(format!("Linux audio playback failed: {e}")))
+    }
+}
+
+/// Native cancellable offline TTS player preferring bundled **Piper** neural ONNX voices
+/// (`en_US-lessac-medium` / `ta_IN-google-medium`), falling back to OS speech when absent.
 #[derive(Default)]
 pub struct LocalTts {
     active_child: Arc<Mutex<Option<Child>>>,
     speaking: Arc<AtomicBool>,
+    gen: Arc<AtomicU64>,
 }
 
 impl LocalTts {
@@ -81,6 +293,7 @@ impl LocalTts {
     }
 
     pub fn stop(&self) {
+        self.gen.fetch_add(1, Ordering::AcqRel);
         self.speaking.store(false, Ordering::Release);
         if let Ok(mut slot) = self.active_child.lock() {
             if let Some(mut child) = slot.take() {
@@ -91,72 +304,160 @@ impl LocalTts {
     }
 
     pub fn speak_async(&self, text: &str) -> Result<(), NodeError> {
+        let want_ta = contains_tamil_script(text);
+        self.speak_async_with_lang(text, if want_ta { "ta" } else { "en" })
+    }
+
+    pub fn speak_async_with_lang(&self, text: &str, lang_hint: &str) -> Result<(), NodeError> {
         let cleaned = clean_text_for_tts(text);
         if cleaned.is_empty() {
             return Ok(());
         }
         self.stop();
+        let my_gen = self.gen.fetch_add(1, Ordering::AcqRel) + 1;
+        let want_tamil =
+            contains_tamil_script(&cleaned) || lang_hint.to_ascii_lowercase().starts_with("ta");
 
-        #[cfg(target_os = "windows")]
-        let child_res = {
-            let script = concat!(
-                "[Console]::InputEncoding = [System.Text.Encoding]::UTF8; ",
-                "Add-Type -AssemblyName System.Speech; ",
-                "$t = [Console]::In.ReadToEnd(); ",
-                "if ($t.Trim().Length -gt 0) { ",
-                "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; ",
-                "$s.Rate = 1; ",
-                "$s.Speak($t) }"
-            );
-            let mut cmd = Command::new("powershell.exe");
-            cmd.args(["-NoProfile", "-NonInteractive", "-Command", script])
+        // Priority 1: Bundled Piper neural TTS (crystal-clear offline speech, zero API key!).
+        if let (Some((piper_bin, piper_dir)), Some(voice_onnx)) =
+            (find_bundled_piper(), find_tts_voice(want_tamil))
+        {
+            self.speaking.store(true, Ordering::Release);
+            let slot_ref = Arc::clone(&self.active_child);
+            let flag_ref = Arc::clone(&self.speaking);
+            let gen_ref = Arc::clone(&self.gen);
+            let text_owned = cleaned.clone();
+
+            thread::spawn(move || {
+                let tmp_wav =
+                    std::env::temp_dir().join(format!("paradox-tts-{}.wav", uuid::Uuid::new_v4()));
+                let _guard = TempWavGuard(tmp_wav.clone());
+
+                let mut cmd = Command::new(&piper_bin);
+                cmd.args([
+                    "--model",
+                    &voice_onnx.to_string_lossy(),
+                    "--output_file",
+                    &tmp_wav.to_string_lossy(),
+                ])
+                .current_dir(&piper_dir)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
-            cmd.spawn().map(|mut c| {
-                if let Some(mut stdin) = c.stdin.take() {
-                    let _ = stdin.write_all(cleaned.as_bytes());
-                    let _ = stdin.flush();
+
+                #[cfg(target_os = "windows")]
+                cmd.creation_flags(CREATE_NO_WINDOW);
+
+                #[cfg(not(target_os = "windows"))]
+                {
+                    let existing = std::env::var("LD_LIBRARY_PATH").unwrap_or_default();
+                    let next = if existing.is_empty() {
+                        piper_dir.to_string_lossy().into_owned()
+                    } else {
+                        format!("{}:{existing}", piper_dir.display())
+                    };
+                    cmd.env("LD_LIBRARY_PATH", next);
                 }
-                c
-            })
-        };
 
-        #[cfg(not(target_os = "windows"))]
-        let child_res = {
-            Command::new("spd-say")
-                .args(["-w", &cleaned])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .or_else(|_| {
-                    Command::new("espeak-ng")
-                        .arg(&cleaned)
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .spawn()
-                })
-                .or_else(|_| {
-                    Command::new("espeak")
-                        .arg(&cleaned)
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .spawn()
-                })
-        };
+                let mut piper_ok = false;
+                if let Ok(mut child) = cmd.spawn() {
+                    if let Some(mut stdin) = child.stdin.take() {
+                        let _ = stdin.write_all(text_owned.as_bytes());
+                        let _ = stdin.flush();
+                    }
+                    let pid = child.id();
+                    if let Ok(mut slot) = slot_ref.lock() {
+                        *slot = Some(child);
+                    }
+                    loop {
+                        if gen_ref.load(Ordering::Acquire) != my_gen {
+                            return;
+                        }
+                        thread::sleep(Duration::from_millis(40));
+                        let state = match slot_ref.lock() {
+                            Ok(mut slot) => match slot.as_mut() {
+                                Some(c) if c.id() == pid => match c.try_wait() {
+                                    Ok(Some(st)) => {
+                                        let _ = slot.take();
+                                        Some(st.success())
+                                    }
+                                    Ok(None) => None,
+                                    Err(_) => {
+                                        let _ = slot.take();
+                                        Some(false)
+                                    }
+                                },
+                                _ => return,
+                            },
+                            Err(_) => return,
+                        };
+                        if let Some(ok) = state {
+                            piper_ok = ok
+                                && fs::metadata(&tmp_wav)
+                                    .map(|m| m.len() > 44)
+                                    .unwrap_or(false);
+                            break;
+                        }
+                    }
+                }
 
-        let child = child_res.map_err(|e| NodeError::Config(format!("Local TTS unavailable: {e}")))?;
+                if gen_ref.load(Ordering::Acquire) != my_gen {
+                    return;
+                }
+
+                let play_child = if piper_ok {
+                    spawn_wav_playback(&tmp_wav).ok()
+                } else {
+                    None
+                };
+                let active = play_child.or_else(|| spawn_os_fallback_tts(&text_owned).ok());
+                let Some(child) = active else {
+                    if gen_ref.load(Ordering::Acquire) == my_gen {
+                        flag_ref.store(false, Ordering::Release);
+                    }
+                    return;
+                };
+
+                let pid = child.id();
+                if let Ok(mut slot) = slot_ref.lock() {
+                    *slot = Some(child);
+                }
+                loop {
+                    thread::sleep(Duration::from_millis(60));
+                    let done = match slot_ref.lock() {
+                        Ok(mut slot) => match slot.as_mut() {
+                            Some(c) if c.id() == pid => match c.try_wait() {
+                                Ok(Some(_)) | Err(_) => {
+                                    let _ = slot.take();
+                                    true
+                                }
+                                Ok(None) => false,
+                            },
+                            _ => return,
+                        },
+                        Err(_) => true,
+                    };
+                    if done {
+                        if gen_ref.load(Ordering::Acquire) == my_gen {
+                            flag_ref.store(false, Ordering::Release);
+                        }
+                        return;
+                    }
+                }
+            });
+            return Ok(());
+        }
+
+        // Priority 2: Built-in zero-API OS TTS fallback (dev builds without bundled Piper).
+        let child = spawn_os_fallback_tts(&cleaned)?;
         let pid = child.id();
         self.speaking.store(true, Ordering::Release);
         if let Ok(mut slot) = self.active_child.lock() {
             *slot = Some(child);
         }
-
         let slot_ref = Arc::clone(&self.active_child);
         let flag_ref = Arc::clone(&self.speaking);
+        let gen_ref = Arc::clone(&self.gen);
         thread::spawn(move || loop {
             thread::sleep(Duration::from_millis(80));
             let done = match slot_ref.lock() {
@@ -173,7 +474,9 @@ impl LocalTts {
                 Err(_) => true,
             };
             if done {
-                flag_ref.store(false, Ordering::Release);
+                if gen_ref.load(Ordering::Acquire) == my_gen {
+                    flag_ref.store(false, Ordering::Release);
+                }
                 return;
             }
         });
@@ -186,15 +489,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn voice_stop_phrase_and_tts_sanitizer() {
+    fn voice_stop_phrase_tamil_detection_and_tts_sanitizer() {
         assert!(is_voice_stop_phrase("Stop!"));
         assert!(is_voice_stop_phrase("paradox stop."));
         assert!(is_voice_stop_phrase("cancel"));
         assert!(!is_voice_stop_phrase("stop playing and open chrome"));
 
+        assert!(contains_tamil_script("வணக்கம் நண்பா"));
+        assert!(!contains_tamil_script("Hello buddy"));
+
         let cleaned = clean_text_for_tts(
-            "**Opened** `Apple Music` https://example.com (fast=2 · expert=0)",
+            "**Opened** `Apple Music` ✓ https://example.com (fast=2 · expert=0)",
         );
         assert_eq!(cleaned, "Opened Apple Music");
+
+        let st = detect_local_tts();
+        assert!(!st.runtime.is_empty());
     }
 }

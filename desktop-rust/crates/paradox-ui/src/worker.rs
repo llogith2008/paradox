@@ -12,11 +12,11 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use paradox_crypto::{fingerprint_hex, DeviceIdentity};
 use paradox_node::agent::{
-    default_log_dir, detect_tinyasr, execute_offline_host_action, install_tinyasr_offline,
-    is_voice_stop_phrase, route_host_intent, transcribe_wav_local, BloodToolchain,
-    CommandPolicyMode, HttpVlmClient, LocalAgent, LocalTts, LocalTurnOutcome, ModelEndpointConfig,
-    ModelVaultConfig, OverlayEvent, TinyAsrPack, TinyAsrStatus, ToolCapability, ToolForge,
-    ToolManifest, TwoBrainRouter,
+    default_log_dir, detect_local_tts, detect_tinyasr, execute_offline_host_action,
+    install_tinyasr_offline, is_voice_stop_phrase, route_host_intent, transcribe_wav_local,
+    BloodToolchain, CommandPolicyMode, HttpVlmClient, LocalAgent, LocalTts, LocalTtsStatus,
+    LocalTurnOutcome, ModelEndpointConfig, ModelVaultConfig, OverlayEvent, TinyAsrPack,
+    TinyAsrStatus, ToolCapability, ToolForge, ToolManifest, TwoBrainRouter,
 };
 use paradox_node::{
     decode_ed25519_pub_b64, ApprovalCallback, ApprovalRequest, AuthClient, DeviceInfo, NodeClient,
@@ -201,6 +201,7 @@ pub enum UiEvent {
         result: Result<String, String>,
     },
     TinyAsrStatusChanged(TinyAsrStatus),
+    LocalTtsStatusChanged(LocalTtsStatus),
     TinyAsrInstallResult(Result<TinyAsrStatus, String>),
     LoggedOut,
     Info(String),
@@ -474,7 +475,7 @@ async fn worker_loop(
     let mut policy_mode = CommandPolicyMode::AutonomousSafe;
     let mut remote_plugin_enabled = false;
     let mut echo_cooldown_until: Option<Instant> = None;
-    // Windows has built-in offline SAPI fallback, so local voice is usable with zero API keys right away.
+    // Windows has built-in offline SAPI fallback; bundled TinyASR enables instant offline voice on Linux too.
     voice
         .local_voice_ready
         .store(cfg!(windows), Ordering::Release);
@@ -484,8 +485,10 @@ async fn worker_loop(
         let ready_flag = Arc::clone(&voice.local_voice_ready);
         tokio::task::spawn_blocking(move || {
             let st = detect_tinyasr();
+            let tts = detect_local_tts();
             ready_flag.store(st.installed || cfg!(windows), Ordering::Release);
             emit(&tx, &ctx, UiEvent::TinyAsrStatusChanged(st));
+            emit(&tx, &ctx, UiEvent::LocalTtsStatusChanged(tts));
         });
     }
     emit(
@@ -840,6 +843,7 @@ async fn worker_loop(
                     let tx = ev_tx.clone();
                     let ctx = egui_ctx.clone();
                     let overlay_h = voice.overlay.clone();
+                    let voice_c = voice.clone();
                     tokio::spawn(async move {
                         let tx_p = tx.clone();
                         let ctx_p = ctx.clone();
@@ -875,9 +879,10 @@ async fn worker_loop(
                             let tools = agent.forge().list_tools();
                             emit(&tx, &ctx, UiEvent::ForgeToolsLoaded { blood, tools });
                         }
-                        match outcome {
+                        let speak_opt = match outcome {
                             LocalTurnOutcome::Reply(reply) => {
-                                emit(&tx, &ctx, UiEvent::ChatReplyResult(Ok(reply)));
+                                emit(&tx, &ctx, UiEvent::ChatReplyResult(Ok(reply.clone())));
+                                Some(reply)
                             }
                             LocalTurnOutcome::NeedsCommandApproval { command, reason } => {
                                 emit(
@@ -892,6 +897,39 @@ async fn worker_loop(
                                         "Waiting for command approval…".into(),
                                     )),
                                 );
+                                Some("Approval needed before running that command.".into())
+                            }
+                        };
+                        if let Some(reply_txt) = speak_opt {
+                            if voice_c.auto_speak.load(Ordering::Acquire) {
+                                let my_gen = voice_c.audio_gen.fetch_add(1, Ordering::AcqRel) + 1;
+                                voice_c.cancel_vad_recorder_async();
+                                if voice_c.local_tts.speak_async(&reply_txt).is_ok() {
+                                    let status_msg = if detect_local_tts().bundled {
+                                        "Speaking (Piper)…".into()
+                                    } else {
+                                        "Speaking locally…".into()
+                                    };
+                                    emit(&tx, &ctx, UiEvent::VoiceState(VoiceUiState::Speaking));
+                                    emit(&tx, &ctx, UiEvent::AudioStatus(status_msg));
+                                    let tts = Arc::clone(&voice_c.local_tts);
+                                    let audio_gen = Arc::clone(&voice_c.audio_gen);
+                                    let tx_s = tx.clone();
+                                    let ctx_s = ctx.clone();
+                                    tokio::spawn(async move {
+                                        while audio_gen.load(Ordering::Acquire) == my_gen {
+                                            tokio::time::sleep(Duration::from_millis(120)).await;
+                                            if audio_gen.load(Ordering::Acquire) != my_gen {
+                                                break;
+                                            }
+                                            if !tts.is_speaking() {
+                                                emit(&tx_s, &ctx_s, UiEvent::VoiceState(VoiceUiState::Idle));
+                                                emit(&tx_s, &ctx_s, UiEvent::AudioStatus("Ready".into()));
+                                                break;
+                                            }
+                                        }
+                                    });
+                                }
                             }
                         }
                     });
@@ -1138,8 +1176,10 @@ async fn worker_loop(
                 let ready_flag = Arc::clone(&voice.local_voice_ready);
                 tokio::task::spawn_blocking(move || {
                     let st = detect_tinyasr();
+                    let tts = detect_local_tts();
                     ready_flag.store(st.installed || cfg!(windows), Ordering::Release);
                     emit(&tx, &ctx, UiEvent::TinyAsrStatusChanged(st));
+                    emit(&tx, &ctx, UiEvent::LocalTtsStatusChanged(tts));
                 });
             }
 
@@ -1562,6 +1602,7 @@ fn dispatch_local_voice_clip(
             return;
         }
         let stopped = is_voice_stop_phrase(&text);
+        let lang_for_tts = lang.clone();
         emit(
             &tx,
             &ctx,
@@ -1655,10 +1696,18 @@ fn dispatch_local_voice_clip(
             && voice.audio_gen.load(Ordering::Acquire) == my_gen
         {
             voice.cancel_vad_recorder_async();
-            match voice.local_tts.speak_async(&speak_reply) {
+            match voice
+                .local_tts
+                .speak_async_with_lang(&speak_reply, &lang_for_tts)
+            {
                 Ok(()) => {
+                    let msg = if detect_local_tts().bundled {
+                        "Speaking (Piper)…".into()
+                    } else {
+                        "Speaking locally…".into()
+                    };
                     emit(&tx, &ctx, UiEvent::VoiceState(VoiceUiState::Speaking));
-                    emit(&tx, &ctx, UiEvent::AudioStatus("Speaking locally…".into()));
+                    emit(&tx, &ctx, UiEvent::AudioStatus(msg));
                     let tts = Arc::clone(&voice.local_tts);
                     let audio_gen = Arc::clone(&voice.audio_gen);
                     let tx_s = tx.clone();
