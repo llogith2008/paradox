@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use egui::{Align, Color32, CornerRadius, Frame, Key, Layout, Margin, RichText, ScrollArea, Stroke};
 use paradox_node::agent::{
     default_model_vault_path, validate_model_url, BloodToolchain, CommandPolicyMode,
-    ModelEndpointConfig, ModelVaultConfig, ProviderKind, ToolManifest,
+    ModelEndpointConfig, ModelVaultConfig, ProviderKind, TinyAsrPack, TinyAsrStatus, ToolManifest,
 };
 use paradox_node::{
     default_vault_path, ApprovalRequest, NodeEvent, NodeProfile, PairedDevice, ServerKeyInfo,
@@ -135,6 +135,12 @@ pub struct ParadoxAppState {
     forge_run_inputs: HashMap<String, String>,
     forge_status: Option<String>,
 
+    // Offline Voice (Telegram TinyASR · zero API key)
+    tinyasr_status: Option<TinyAsrStatus>,
+    tinyasr_pack: TinyAsrPack,
+    tinyasr_installing: bool,
+    tinyasr_message: Option<String>,
+
     // Fluid spring animation state (critically damped, zero idle CPU)
     nav_indicator_idx: SpringValue,
     approval_anim: SpringValue,
@@ -224,6 +230,11 @@ impl ParadoxAppState {
             forge_run_inputs: HashMap::new(),
             forge_status: None,
 
+            tinyasr_status: None,
+            tinyasr_pack: TinyAsrPack::Auto,
+            tinyasr_installing: false,
+            tinyasr_message: None,
+
             nav_indicator_idx: SpringValue::ui_default(0.0),
             approval_anim: SpringValue::new(0.0, 1.0, 0.24),
             orb_anim: SpringValue::new(0.0, 1.0, 0.26),
@@ -294,6 +305,7 @@ impl ParadoxApp {
         let overlay = CursorOverlayHandle::new();
         let worker = WorkerHandle::spawn(cc.egui_ctx.clone(), overlay.clone());
         worker.send(UiCommand::ForgeListTools);
+        worker.send(UiCommand::CheckTinyAsr);
         Self {
             state: ParadoxAppState::new_default(),
             overlay,
@@ -388,7 +400,15 @@ impl ParadoxApp {
     }
 
     fn handle_ptt_shortcut(&mut self, ctx: &egui::Context) {
-        let ready = self.state.model_vault_unlocked || self.state.profile.is_some();
+        let ready = self.state.model_vault_unlocked
+            || self.state.profile.is_some()
+            || self
+                .state
+                .tinyasr_status
+                .as_ref()
+                .map(|s| s.installed)
+                .unwrap_or(false)
+            || cfg!(windows);
         if !ready || self.state.pending_approval.is_some() || self.state.pending_local_cmd.is_some() {
             self.state.ptt_key_held = false;
             self.state.ptt_started_on_press = false;
@@ -832,6 +852,24 @@ impl ParadoxApp {
                         self.state.push_log(LogLevel::Error, "FORGE", msg);
                     }
                 },
+                UiEvent::TinyAsrStatusChanged(st) => {
+                    self.state.tinyasr_status = Some(st);
+                }
+                UiEvent::TinyAsrInstallResult(res) => {
+                    self.state.tinyasr_installing = false;
+                    match res {
+                        Ok(st) => {
+                            let msg = format!("TinyASR ready ({})", st.runtime);
+                            self.state.tinyasr_status = Some(st);
+                            self.state.tinyasr_message = Some(msg.clone());
+                            self.state.push_log(LogLevel::Success, "VOICE", msg);
+                        }
+                        Err(err) => {
+                            self.state.tinyasr_message = Some(format!("Install failed: {err}"));
+                            self.state.push_log(LogLevel::Error, "VOICE", format!("TinyASR install failed: {err}"));
+                        }
+                    }
+                }
                 UiEvent::LoggedOut => {
                     if self.state.orb_mode {
                         self.set_orb_mode(ctx, false);
@@ -1297,14 +1335,20 @@ impl ParadoxApp {
                 self.toggle_always_on_mic();
             }
 
-            let voice_label = if !self.state.remote_plugin_enabled && self.state.audio_status == "Ready" {
-                if self.state.model_vault_unlocked {
-                    "Local voice ready · Mic / Ctrl+Space".to_string()
-                } else {
-                    "Unlock Models to enable Local AI & Voice".to_string()
-                }
-            } else {
+            let voice_label = if self.state.audio_status != "Ready" {
                 format!("Voice · {}", self.state.audio_status)
+            } else if self
+                .state
+                .tinyasr_status
+                .as_ref()
+                .map(|s| s.installed)
+                .unwrap_or(false)
+            {
+                "TinyASR offline voice · Mic / Ctrl+Space".to_string()
+            } else if cfg!(windows) {
+                "Offline voice (Windows SAPI) · Mic / Ctrl+Space".to_string()
+            } else {
+                "Install TinyASR in Models (no API key needed)".to_string()
             };
             ui.label(RichText::new(voice_label).small().color(TEXT_MUTED));
         });
@@ -1555,6 +1599,102 @@ impl ParadoxApp {
                 .small()
                 .color(TEXT_MUTED),
         );
+        ui.add_space(8.0);
+
+        // Zero-API Offline Voice (Telegram TinyASR STT + Native OS TTS)
+        Frame::new()
+            .fill(BG_SURFACE)
+            .stroke(Stroke::new(1.0_f32, BORDER_SLATE))
+            .corner_radius(CornerRadius::same(12))
+            .inner_margin(Margin::same(12))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Offline Voice · Telegram TinyASR (No API Key Needed)")
+                            .strong()
+                            .size(14.0),
+                    );
+                    let (bg, fg, txt) = match self.state.tinyasr_status.as_ref() {
+                        Some(st) if st.installed => (BG_EMERALD_TINT, ACCENT_EMERALD, "TinyASR Ready"),
+                        Some(st) if st.runtime == "windows_sapi" => {
+                            (BG_CYAN_TINT, ACCENT_CYAN, "Windows SAPI Fallback")
+                        }
+                        _ => (BG_AMBER_TINT, ACCENT_AMBER, "Not Installed"),
+                    };
+                    pill(ui, bg, fg, txt);
+                });
+                ui.label(
+                    RichText::new(
+                        "Apache-2.0 on-device STT (INT4 Zipformer, 33-39 MB). Voice replies use zero-API OS TTS (Windows Speech / spd-say / espeak-ng).",
+                    )
+                    .small()
+                    .color(TEXT_MUTED),
+                );
+                if let Some(st) = &self.state.tinyasr_status {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(format!("Runtime: {}", st.runtime))
+                                .small()
+                                .monospace()
+                                .color(TEXT_MUTED),
+                        );
+                        if st.en_pack_cached {
+                            pill(ui, BG_EMERALD_TINT, ACCENT_EMERALD, "EN Cached");
+                        }
+                        if st.ta_pack_cached {
+                            pill(ui, BG_EMERALD_TINT, ACCENT_EMERALD, "TA Cached");
+                        }
+                    });
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Voice Pack").small().color(TEXT_MUTED));
+                    let prev_pack = self.state.tinyasr_pack;
+                    egui::ComboBox::from_id_salt("tinyasr_pack_combo")
+                        .selected_text(self.state.tinyasr_pack.label())
+                        .show_ui(ui, |ui| {
+                            for p in [TinyAsrPack::Auto, TinyAsrPack::En, TinyAsrPack::Ta] {
+                                ui.selectable_value(&mut self.state.tinyasr_pack, p, p.label());
+                            }
+                        });
+                    if self.state.tinyasr_pack != prev_pack {
+                        self.worker
+                            .send(UiCommand::SetTinyAsrPack(self.state.tinyasr_pack));
+                    }
+                    let install_lbl = if self.state.tinyasr_installing {
+                        "Installing…"
+                    } else {
+                        "Install / Download TinyASR"
+                    };
+                    let install_btn = egui::Button::new(
+                        RichText::new(install_lbl).strong().color(Color32::WHITE),
+                    )
+                    .fill(ACCENT_CYAN);
+                    if ui
+                        .add_enabled(!self.state.tinyasr_installing, install_btn)
+                        .clicked()
+                    {
+                        self.state.tinyasr_installing = true;
+                        self.state.tinyasr_message = Some("Downloading pack & installing tinyasr…".into());
+                        self.worker.send(UiCommand::InstallTinyAsr {
+                            pack: self.state.tinyasr_pack,
+                        });
+                    }
+                    if ui.button("Check").clicked() {
+                        self.worker.send(UiCommand::CheckTinyAsr);
+                    }
+                });
+                if let Some(msg) = &self.state.tinyasr_message {
+                    ui.add_space(4.0);
+                    let is_err = msg.starts_with("Install failed");
+                    banner(
+                        ui,
+                        if is_err { BG_RED_TINT } else { BG_EMERALD_TINT },
+                        if is_err { ACCENT_RED } else { ACCENT_EMERALD },
+                        msg,
+                    );
+                }
+            });
         ui.add_space(8.0);
 
         Frame::new()
@@ -2901,6 +3041,8 @@ mod tests {
         assert!(!st.remote_plugin_enabled);
         assert_eq!(st.policy_mode, CommandPolicyMode::AutonomousSafe);
         assert!(!st.model_vault_unlocked);
+        assert_eq!(st.tinyasr_pack, TinyAsrPack::Auto);
+        assert!(!st.tinyasr_installing);
 
         // Configure local state, toggle remote ON then OFF, verify local state stays untouched.
         st.model_vault_cfg.fast.base_url = "https://example.modal.direct".into();

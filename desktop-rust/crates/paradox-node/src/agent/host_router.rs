@@ -1,5 +1,7 @@
 //! Role 1: Deterministic OS / API / Terminal-first host router (<1 ms, zero vision tokens).
 
+use crate::agent::sys_control::{SnapDir, SystemCommand, VDeskAction};
+
 /// Native system volume adjustment executed directly via OS media keys (0 vision tokens).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VolumeAction {
@@ -28,6 +30,7 @@ pub enum HostAction {
     OpenSettings(String),
     SystemVolume(VolumeAction),
     MediaKey(MediaAction),
+    SystemControl(SystemCommand),
     RunTerminal(String),
     ForgeCreate(String),
     ForgeRun { name: String, input_json: String },
@@ -290,7 +293,181 @@ fn detect_settings_uri(low: &str) -> Option<&'static str> {
     if low.contains("bluetooth") {
         return Some("ms-settings:bluetooth");
     }
+    if ["battery", "power saver", "power"].iter().any(|k| low.contains(k)) {
+        return Some("ms-settings:batterysaver");
+    }
+    if ["theme", "color", "colour", "dark", "light", "appearance"].iter().any(|k| low.contains(k)) {
+        return Some("ms-settings:colors");
+    }
+    if low.contains("update") {
+        return Some("ms-settings:windowsupdate");
+    }
+    if low.contains("privacy") {
+        return Some("ms-settings:privacy");
+    }
+    if ["installed app", "apps", "uninstall"].iter().any(|k| low.contains(k)) {
+        return Some("ms-settings:appsfeatures");
+    }
+    if low.contains("taskbar") {
+        return Some("ms-settings:taskbar");
+    }
+    if low.contains("storage") {
+        return Some("ms-settings:storage");
+    }
     Some("ms-settings:")
+}
+
+fn detect_system_command(raw_trimmed: &str, clean_low: &str) -> Option<SystemCommand> {
+    // Let explicit settings phrases route to `OpenSettings` instead of toggling hardware directly.
+    if ["setting", "settings", "seeting", "seetings", "seting", "setings"]
+        .iter()
+        .any(|k| clean_low.contains(k))
+    {
+        return None;
+    }
+
+    // Notifications ("notify <msg>" / "send notification <msg>") preserve original casing.
+    let stripped_low = raw_trimmed.to_ascii_lowercase();
+    for prefix in ["send notification ", "notify me ", "notify "] {
+        if stripped_low.starts_with(prefix) {
+            let body = raw_trimmed[prefix.len()..]
+                .trim()
+                .trim_matches(|c: char| matches!(c, '"' | '\'' | '.'));
+            if !body.is_empty() {
+                return Some(SystemCommand::Notify {
+                    title: "PARADOX".into(),
+                    body: body.to_string(),
+                });
+            }
+        }
+    }
+
+    // Exact or simple phrase controls first.
+    match clean_low {
+        "dark mode" | "turn on dark mode" | "enable dark mode" | "switch to dark mode"
+        | "set dark mode" => return Some(SystemCommand::ThemeDark),
+        "light mode" | "turn on light mode" | "enable light mode" | "switch to light mode"
+        | "set light mode" | "turn off dark mode" | "disable dark mode" => {
+            return Some(SystemCommand::ThemeLight)
+        }
+        "lock" | "lock screen" | "lock pc" | "lock computer" | "lock laptop" | "lock my pc" => {
+            return Some(SystemCommand::LockScreen)
+        }
+        "sleep" | "sleep pc" | "sleep computer" | "sleep laptop" | "go to sleep" | "suspend" => {
+            return Some(SystemCommand::Sleep)
+        }
+        "empty recycle bin" | "clear recycle bin" | "empty trash" | "clear trash" => {
+            return Some(SystemCommand::EmptyRecycleBin)
+        }
+        "snap left" | "snap window left" | "move window left" => {
+            return Some(SystemCommand::WindowSnap(SnapDir::Left))
+        }
+        "snap right" | "snap window right" | "move window right" => {
+            return Some(SystemCommand::WindowSnap(SnapDir::Right))
+        }
+        "maximize" | "maximize window" | "maximise" | "maximise window" => {
+            return Some(SystemCommand::WindowSnap(SnapDir::Maximize))
+        }
+        "minimize" | "minimize window" | "minimise" | "minimise window" => {
+            return Some(SystemCommand::WindowSnap(SnapDir::Minimize))
+        }
+        "show desktop" | "minimize all" | "hide windows" => {
+            return Some(SystemCommand::ShowDesktop)
+        }
+        "task view" | "show task view" | "open task view" | "window overview" => {
+            return Some(SystemCommand::TaskView)
+        }
+        "close window" | "close active window" | "close this window" => {
+            return Some(SystemCommand::CloseWindow)
+        }
+        "new desktop" | "create virtual desktop" | "create new desktop" => {
+            return Some(SystemCommand::VirtualDesktop(VDeskAction::New))
+        }
+        "next desktop" | "switch to next desktop" => {
+            return Some(SystemCommand::VirtualDesktop(VDeskAction::Next))
+        }
+        "prev desktop" | "previous desktop" | "switch to previous desktop" => {
+            return Some(SystemCommand::VirtualDesktop(VDeskAction::Prev))
+        }
+        "battery" | "check battery" | "battery status" | "battery level" | "show battery" => {
+            return Some(SystemCommand::BatteryStatus)
+        }
+        "check ip" | "show ip" | "ip address" | "my ip" | "network info" => {
+            return Some(SystemCommand::NetworkInfo)
+        }
+        "disk space" | "check disk space" | "show disk space" | "disk info" => {
+            return Some(SystemCommand::DiskInfo)
+        }
+        "list processes" | "show processes" | "running processes" | "top processes" => {
+            return Some(SystemCommand::TopProcesses)
+        }
+        "take screenshot" | "take a screenshot" | "screenshot" | "capture screen"
+        | "save screenshot" => return Some(SystemCommand::TakeScreenshot),
+        _ => {}
+    }
+
+    // Brightness controls.
+    if clean_low.contains("brightness") || clean_low == "dim screen" || clean_low == "brighter screen" {
+        if let Some(pct) = extract_percent(clean_low) {
+            return Some(SystemCommand::BrightnessSet(pct));
+        }
+        if ["down", "decrease", "decrese", "lower", "dim", "reduce"]
+            .iter()
+            .any(|k| clean_low.contains(k))
+        {
+            return Some(SystemCommand::BrightnessDown);
+        }
+        if ["up", "increase", "increse", "raise", "brighter", "higher", "max", "full"]
+            .iter()
+            .any(|k| clean_low.contains(k))
+        {
+            if clean_low.contains("max") || clean_low.contains("full") {
+                return Some(SystemCommand::BrightnessSet(100));
+            }
+            return Some(SystemCommand::BrightnessUp);
+        }
+    }
+
+    // Wi-Fi & Bluetooth toggles.
+    let has_on = ["turn on", "enable", "switch on"].iter().any(|k| clean_low.contains(k))
+        || clean_low.ends_with(" on");
+    let has_off = ["turn off", "disable", "switch off"].iter().any(|k| clean_low.contains(k))
+        || clean_low.ends_with(" off");
+    if clean_low.contains("wifi") || clean_low.contains("wi-fi") {
+        if has_off {
+            return Some(SystemCommand::Wifi(false));
+        }
+        if has_on {
+            return Some(SystemCommand::Wifi(true));
+        }
+    }
+    if clean_low.contains("bluetooth") {
+        if has_off {
+            return Some(SystemCommand::Bluetooth(false));
+        }
+        if has_on {
+            return Some(SystemCommand::Bluetooth(true));
+        }
+    }
+
+    // Power profiles.
+    if clean_low.contains("power saver") || clean_low.contains("battery saver") || clean_low == "eco mode" {
+        return Some(SystemCommand::PowerProfile("power-saver".into()));
+    }
+    if clean_low.contains("performance mode")
+        || clean_low.contains("high performance")
+        || clean_low.contains("power profile to performance")
+    {
+        return Some(SystemCommand::PowerProfile("performance".into()));
+    }
+    if clean_low.contains("balanced mode")
+        || clean_low.contains("balanced power")
+        || clean_low.contains("power profile to balanced")
+    {
+        return Some(SystemCommand::PowerProfile("balanced".into()));
+    }
+
+    None
 }
 
 /// Extract a likely app name when a compound GUI goal starts with `"open <app> and/any/then ..."`.
@@ -410,27 +587,21 @@ pub fn route_host_intent(input: &str, recent_user_msgs: &[String]) -> HostAction
         }
     }
 
-    // Native OS volume & media transport controls (0 vision tokens, <15 ms).
+    // Native OS volume, media transport & system controls (0 vision tokens).
     if let Some(vol) = detect_volume_intent(clean_low) {
         return HostAction::SystemVolume(vol);
     }
     if let Some(media) = detect_media_key(clean_low) {
         return HostAction::MediaKey(media);
     }
+    if let Some(sys_cmd) = detect_system_command(trimmed, clean_low) {
+        return HostAction::SystemControl(sys_cmd);
+    }
 
     // Safe read-only diagnostic shortcuts.
     match clean_low {
         "check winget" | "show winget" | "winget version" => {
             return HostAction::RunTerminal("winget --version".into());
-        }
-        "list processes" | "show processes" | "running processes" => {
-            return HostAction::RunTerminal("get-process | select-object -first 20 name,id".into());
-        }
-        "check ip" | "show ip" | "ip address" | "my ip" => {
-            return HostAction::RunTerminal("ipconfig".into());
-        }
-        "disk space" | "check disk space" | "show disk space" => {
-            return HostAction::RunTerminal("get-volume".into());
         }
         "check python version" | "python version" => {
             return HostAction::RunTerminal("python --version".into());
@@ -637,6 +808,81 @@ mod tests {
                 name: "adder".into(),
                 input_json: "{\"a\":1,\"b\":2}".into(),
             }
+        );
+    }
+
+    #[test]
+    fn host_router_routes_cross_platform_system_controls_and_settings() {
+        assert_eq!(
+            route_host_intent("set brightness to 70%", &[]),
+            HostAction::SystemControl(SystemCommand::BrightnessSet(70))
+        );
+        assert_eq!(
+            route_host_intent("turn on dark mode", &[]),
+            HostAction::SystemControl(SystemCommand::ThemeDark)
+        );
+        assert_eq!(
+            route_host_intent("wifi off", &[]),
+            HostAction::SystemControl(SystemCommand::Wifi(false))
+        );
+        assert_eq!(
+            route_host_intent("enable bluetooth", &[]),
+            HostAction::SystemControl(SystemCommand::Bluetooth(true))
+        );
+        assert_eq!(
+            route_host_intent("power saver mode", &[]),
+            HostAction::SystemControl(SystemCommand::PowerProfile("power-saver".into()))
+        );
+        assert_eq!(
+            route_host_intent("lock screen", &[]),
+            HostAction::SystemControl(SystemCommand::LockScreen)
+        );
+        assert_eq!(
+            route_host_intent("sleep pc", &[]),
+            HostAction::SystemControl(SystemCommand::Sleep)
+        );
+        assert_eq!(
+            route_host_intent("empty recycle bin", &[]),
+            HostAction::SystemControl(SystemCommand::EmptyRecycleBin)
+        );
+        assert_eq!(
+            route_host_intent("snap left", &[]),
+            HostAction::SystemControl(SystemCommand::WindowSnap(SnapDir::Left))
+        );
+        assert_eq!(
+            route_host_intent("next desktop", &[]),
+            HostAction::SystemControl(SystemCommand::VirtualDesktop(VDeskAction::Next))
+        );
+        assert_eq!(
+            route_host_intent("check battery", &[]),
+            HostAction::SystemControl(SystemCommand::BatteryStatus)
+        );
+        assert_eq!(
+            route_host_intent("check ip", &[]),
+            HostAction::SystemControl(SystemCommand::NetworkInfo)
+        );
+        assert_eq!(
+            route_host_intent("take a screenshot", &[]),
+            HostAction::SystemControl(SystemCommand::TakeScreenshot)
+        );
+        assert_eq!(
+            route_host_intent("notify Backup Done", &[]),
+            HostAction::SystemControl(SystemCommand::Notify {
+                title: "PARADOX".into(),
+                body: "Backup Done".into(),
+            })
+        );
+        assert_eq!(
+            route_host_intent("open battery settings", &[]),
+            HostAction::OpenSettings("ms-settings:batterysaver".into())
+        );
+        assert_eq!(
+            route_host_intent("open update settings", &[]),
+            HostAction::OpenSettings("ms-settings:windowsupdate".into())
+        );
+        assert_eq!(
+            route_host_intent("open storage settings", &[]),
+            HostAction::OpenSettings("ms-settings:storage".into())
         );
     }
 }

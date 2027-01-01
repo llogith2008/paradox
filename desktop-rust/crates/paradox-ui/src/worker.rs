@@ -12,9 +12,11 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use paradox_crypto::{fingerprint_hex, DeviceIdentity};
 use paradox_node::agent::{
-    default_log_dir, is_voice_stop_phrase, transcribe_wav_from_vault, BloodToolchain,
+    default_log_dir, detect_tinyasr, execute_offline_host_action, install_tinyasr_offline,
+    is_voice_stop_phrase, route_host_intent, transcribe_wav_local, BloodToolchain,
     CommandPolicyMode, HttpVlmClient, LocalAgent, LocalTts, LocalTurnOutcome, ModelEndpointConfig,
-    ModelVaultConfig, OverlayEvent, ToolCapability, ToolForge, ToolManifest, TwoBrainRouter,
+    ModelVaultConfig, OverlayEvent, TinyAsrPack, TinyAsrStatus, ToolCapability, ToolForge,
+    ToolManifest, TwoBrainRouter,
 };
 use paradox_node::{
     decode_ed25519_pub_b64, ApprovalCallback, ApprovalRequest, AuthClient, DeviceInfo, NodeClient,
@@ -134,6 +136,11 @@ pub enum UiCommand {
         name: String,
     },
     OpenLogsFolder,
+    CheckTinyAsr,
+    InstallTinyAsr {
+        pack: TinyAsrPack,
+    },
+    SetTinyAsrPack(TinyAsrPack),
     Shutdown,
 }
 
@@ -193,6 +200,8 @@ pub enum UiEvent {
         name: String,
         result: Result<String, String>,
     },
+    TinyAsrStatusChanged(TinyAsrStatus),
+    TinyAsrInstallResult(Result<TinyAsrStatus, String>),
     LoggedOut,
     Info(String),
 }
@@ -461,10 +470,24 @@ async fn worker_loop(
         ],
     ));
     let mut local_agent: Option<Arc<LocalAgent>> = None;
-    let mut local_vault_cfg: Option<ModelVaultConfig> = None;
+    let mut tinyasr_pack = TinyAsrPack::Auto;
     let mut policy_mode = CommandPolicyMode::AutonomousSafe;
     let mut remote_plugin_enabled = false;
     let mut echo_cooldown_until: Option<Instant> = None;
+    // Windows has built-in offline SAPI fallback, so local voice is usable with zero API keys right away.
+    voice
+        .local_voice_ready
+        .store(cfg!(windows), Ordering::Release);
+    {
+        let tx = ev_tx.clone();
+        let ctx = egui_ctx.clone();
+        let ready_flag = Arc::clone(&voice.local_voice_ready);
+        tokio::task::spawn_blocking(move || {
+            let st = detect_tinyasr();
+            ready_flag.store(st.installed || cfg!(windows), Ordering::Release);
+            emit(&tx, &ctx, UiEvent::TinyAsrStatusChanged(st));
+        });
+    }
     emit(
         &ev_tx,
         &egui_ctx,
@@ -487,7 +510,8 @@ async fn worker_loop(
                     &mut echo_cooldown_until,
                     &session,
                     &local_agent,
-                    &local_vault_cfg,
+                    &local_platform,
+                    tinyasr_pack,
                     &voice_lang,
                     &ev_tx,
                     &egui_ctx,
@@ -936,7 +960,6 @@ async fn worker_loop(
                                     policy_mode,
                                     Arc::clone(&forge),
                                 )));
-                                local_vault_cfg = Some(cfg.clone());
                                 voice.local_voice_ready.store(true, Ordering::Release);
                                 emit(
                                     &ev_tx,
@@ -972,7 +995,6 @@ async fn worker_loop(
                                 policy_mode,
                                 Arc::clone(&forge),
                             )));
-                            local_vault_cfg = Some(config.clone());
                             voice.local_voice_ready.store(true, Ordering::Release);
                             emit(&ev_tx, &egui_ctx, UiEvent::ModelVaultSaved);
                             emit(&ev_tx, &egui_ctx, UiEvent::ModelVaultLoaded(config));
@@ -1108,6 +1130,50 @@ async fn worker_loop(
                         UiEvent::Info(format!("Could not open logs folder ({path_s}): {e}")),
                     );
                 }
+            }
+
+            UiCommand::CheckTinyAsr => {
+                let tx = ev_tx.clone();
+                let ctx = egui_ctx.clone();
+                let ready_flag = Arc::clone(&voice.local_voice_ready);
+                tokio::task::spawn_blocking(move || {
+                    let st = detect_tinyasr();
+                    ready_flag.store(st.installed || cfg!(windows), Ordering::Release);
+                    emit(&tx, &ctx, UiEvent::TinyAsrStatusChanged(st));
+                });
+            }
+
+            UiCommand::SetTinyAsrPack(pack) => {
+                tinyasr_pack = pack;
+                emit(
+                    &ev_tx,
+                    &egui_ctx,
+                    UiEvent::Info(format!("TinyASR voice pack set to {}", pack.label())),
+                );
+            }
+
+            UiCommand::InstallTinyAsr { pack } => {
+                tinyasr_pack = pack;
+                let tx = ev_tx.clone();
+                let ctx = egui_ctx.clone();
+                let ready_flag = Arc::clone(&voice.local_voice_ready);
+                tokio::spawn(async move {
+                    let res = install_tinyasr_offline(pack).await;
+                    match res {
+                        Ok(st) => {
+                            ready_flag.store(st.installed || cfg!(windows), Ordering::Release);
+                            emit(&tx, &ctx, UiEvent::TinyAsrStatusChanged(st.clone()));
+                            emit(&tx, &ctx, UiEvent::TinyAsrInstallResult(Ok(st)));
+                        }
+                        Err(e) => {
+                            emit(
+                                &tx,
+                                &ctx,
+                                UiEvent::TinyAsrInstallResult(Err(e.to_string())),
+                            );
+                        }
+                    }
+                });
             }
 
             UiCommand::SetAutoSpeak(enabled) => {
@@ -1318,13 +1384,14 @@ async fn worker_loop(
 
                 let byte_len = wav_bytes.len();
                 let mode = if was_vad { "vad" } else { "ptt" };
-                if let (Some(agent), Some(vcfg)) = (local_agent.clone(), local_vault_cfg.clone()) {
+                if local_agent.is_some() || voice.local_voice_ready.load(Ordering::Acquire) {
                     dispatch_local_voice_clip(
                         wav_bytes,
                         voice_lang.clone(),
                         my_gen,
-                        agent,
-                        vcfg,
+                        local_agent.clone(),
+                        Arc::clone(&local_platform),
+                        tinyasr_pack,
                         voice.clone(),
                         ev_tx.clone(),
                         egui_ctx.clone(),
@@ -1358,7 +1425,7 @@ async fn worker_loop(
                                 &ev_tx,
                                 &egui_ctx,
                                 UiEvent::AudioStatus(
-                                    "Unlock Models for local voice, or enable Cloud VM in Security".into(),
+                                    "Install Telegram TinyASR in Models (no API key needed)".into(),
                                 ),
                             );
                         }
@@ -1467,14 +1534,15 @@ fn dispatch_local_voice_clip(
     wav_bytes: Vec<u8>,
     lang: String,
     my_gen: u64,
-    agent: Arc<LocalAgent>,
-    vault_cfg: ModelVaultConfig,
+    agent: Option<Arc<LocalAgent>>,
+    platform: Arc<dyn paradox_platform::PlatformBackend>,
+    tinyasr_pack: TinyAsrPack,
     voice: VoiceRuntime,
     tx: Sender<UiEvent>,
     ctx: egui::Context,
 ) {
     tokio::spawn(async move {
-        let stt_res = transcribe_wav_from_vault(&vault_cfg, &wav_bytes, &lang).await;
+        let stt_res = transcribe_wav_local(&wav_bytes, &lang, tinyasr_pack).await;
         if voice.audio_gen.load(Ordering::Acquire) != my_gen {
             return;
         }
@@ -1504,7 +1572,9 @@ fn dispatch_local_voice_clip(
             },
         );
         if stopped {
-            agent.cancel_active();
+            if let Some(a) = agent.as_ref() {
+                a.cancel_active();
+            }
             voice.stop_all_audio();
             emit(&tx, &ctx, UiEvent::VoiceState(VoiceUiState::Idle));
             emit(&tx, &ctx, UiEvent::AudioStatus("Stopped by voice".into()));
@@ -1512,61 +1582,73 @@ fn dispatch_local_voice_clip(
         }
 
         voice.set_transcribing(false);
-        let tx_p = tx.clone();
-        let ctx_p = ctx.clone();
-        let overlay_h = voice.overlay.clone();
-        let outcome = agent
-            .handle_chat_with_hooks(
-                &text,
-                move |p_text, step, max_steps| {
+        let speak_reply = if let Some(agent) = agent {
+            let tx_p = tx.clone();
+            let ctx_p = ctx.clone();
+            let overlay_h = voice.overlay.clone();
+            let outcome = agent
+                .handle_chat_with_hooks(
+                    &text,
+                    move |p_text, step, max_steps| {
+                        emit(
+                            &tx_p,
+                            &ctx_p,
+                            UiEvent::AgentProgress {
+                                text: p_text,
+                                step: step as u32,
+                                max_steps: max_steps as u32,
+                            },
+                        );
+                    },
+                    move |ov_ev| match ov_ev {
+                        OverlayEvent::Move { x, y, label } => {
+                            overlay_h.move_to(x, y, label, 900);
+                        }
+                        OverlayEvent::Click { x, y, label } => {
+                            overlay_h.pulse_click(x, y, label);
+                        }
+                        OverlayEvent::Trail { points, label } => {
+                            overlay_h.show_trail(points, label);
+                        }
+                    },
+                )
+                .await;
+
+            if agent.take_forge_updated() {
+                let blood = agent.forge().blood_status().cloned();
+                let tools = agent.forge().list_tools();
+                emit(&tx, &ctx, UiEvent::ForgeToolsLoaded { blood, tools });
+            }
+
+            match outcome {
+                LocalTurnOutcome::Reply(reply) => {
+                    emit(&tx, &ctx, UiEvent::ChatReplyResult(Ok(reply.clone())));
+                    reply
+                }
+                LocalTurnOutcome::NeedsCommandApproval { command, reason } => {
                     emit(
-                        &tx_p,
-                        &ctx_p,
-                        UiEvent::AgentProgress {
-                            text: p_text,
-                            step: step as u32,
-                            max_steps: max_steps as u32,
-                        },
+                        &tx,
+                        &ctx,
+                        UiEvent::LocalCommandApproval { command, reason },
                     );
-                },
-                move |ov_ev| match ov_ev {
-                    OverlayEvent::Move { x, y, label } => {
-                        overlay_h.move_to(x, y, label, 900);
-                    }
-                    OverlayEvent::Click { x, y, label } => {
-                        overlay_h.pulse_click(x, y, label);
-                    }
-                    OverlayEvent::Trail { points, label } => {
-                        overlay_h.show_trail(points, label);
-                    }
-                },
-            )
-            .await;
-
-        if agent.take_forge_updated() {
-            let blood = agent.forge().blood_status().cloned();
-            let tools = agent.forge().list_tools();
-            emit(&tx, &ctx, UiEvent::ForgeToolsLoaded { blood, tools });
-        }
-
-        let speak_reply = match outcome {
-            LocalTurnOutcome::Reply(reply) => {
-                emit(&tx, &ctx, UiEvent::ChatReplyResult(Ok(reply.clone())));
-                reply
+                    emit(
+                        &tx,
+                        &ctx,
+                        UiEvent::ChatReplyResult(Ok("Waiting for command approval…".into())),
+                    );
+                    "Approval needed before running that command.".into()
+                }
             }
-            LocalTurnOutcome::NeedsCommandApproval { command, reason } => {
-                emit(
-                    &tx,
-                    &ctx,
-                    UiEvent::LocalCommandApproval { command, reason },
-                );
-                emit(
-                    &tx,
-                    &ctx,
-                    UiEvent::ChatReplyResult(Ok("Waiting for command approval…".into())),
-                );
-                "Approval needed before running that command.".into()
-            }
+        } else {
+            // Zero-API offline OS routing when model vault is locked.
+            let action = route_host_intent(&text, &[]);
+            let reply = execute_offline_host_action(&platform, &action).unwrap_or_else(|| {
+                format!(
+                    "Offline voice heard: \"{text}\". Unlock Models in the Models tab for AI chat/cursor tasks."
+                )
+            });
+            emit(&tx, &ctx, UiEvent::ChatReplyResult(Ok(reply.clone())));
+            reply
         };
 
         if voice.auto_speak.load(Ordering::Acquire)
@@ -1613,7 +1695,8 @@ async fn poll_always_on_vad(
     echo_cooldown_until: &mut Option<Instant>,
     session: &Option<SessionState>,
     local_agent: &Option<Arc<LocalAgent>>,
-    local_vault_cfg: &Option<ModelVaultConfig>,
+    local_platform: &Arc<dyn paradox_platform::PlatformBackend>,
+    tinyasr_pack: TinyAsrPack,
     voice_lang: &str,
     ev_tx: &Sender<UiEvent>,
     egui_ctx: &egui::Context,
@@ -1759,13 +1842,14 @@ async fn poll_always_on_vad(
                     egui_ctx,
                     UiEvent::AudioStatus("Processing voice...".into()),
                 );
-                if let (Some(agent), Some(vcfg)) = (local_agent.clone(), local_vault_cfg.clone()) {
+                if local_agent.is_some() || voice.local_voice_ready.load(Ordering::Acquire) {
                     dispatch_local_voice_clip(
                         wav_bytes,
                         voice_lang.to_string(),
                         my_gen,
-                        agent,
-                        vcfg,
+                        local_agent.clone(),
+                        Arc::clone(local_platform),
+                        tinyasr_pack,
                         voice.clone(),
                         ev_tx.clone(),
                         egui_ctx.clone(),

@@ -16,6 +16,9 @@ pub mod model_vault;
 pub mod policy;
 pub mod router;
 pub mod skydive;
+pub mod sys_control;
+pub mod task_planner;
+pub mod tinyasr;
 pub mod trace_log;
 pub mod vlm_client;
 pub mod voice;
@@ -43,12 +46,17 @@ pub use model_vault::{
 pub use policy::{CommandPolicy, CommandPolicyMode, PolicyDecision};
 pub use router::TwoBrainRouter;
 pub use skydive::{OverlayEvent, SkydiveCursorAgent, SkydiveReport, StepRecord};
+pub use sys_control::{execute_system_command, SnapDir, SystemCommand, VDeskAction};
+pub use task_planner::{
+    decompose_prompt, format_multitask_summary, looks_multi_task, SubTaskOutcome, SubTaskReceipt,
+};
+pub use tinyasr::{
+    default_tinyasr_dir, detect_tinyasr, download_tinyasr_pack, install_tinyasr_offline,
+    parse_tinyasr_output, transcribe_wav_local, TinyAsrPack, TinyAsrStatus,
+};
 pub use trace_log::{default_log_dir, redact_secrets, TraceLogger};
 pub use vlm_client::{HttpVlmClient, VisionTier, VlmBackend, VlmResponse};
-pub use voice::{
-    build_openai_audio_multipart, clean_text_for_tts, is_voice_stop_phrase,
-    transcribe_wav_from_vault, LocalTts,
-};
+pub use voice::{clean_text_for_tts, is_voice_stop_phrase, LocalTts};
 
 /// Result of handling one local chat turn through `LocalAgent`.
 #[derive(Debug, Clone)]
@@ -111,6 +119,87 @@ fn parse_json_object(text: &str) -> Option<Value> {
         return None;
     }
     serde_json::from_str::<Value>(&text[start..=end]).ok()
+}
+
+fn apply_volume_on_platform(platform: &Arc<dyn PlatformBackend>, action: VolumeAction) -> String {
+    let press_n = |key: &str, count: usize| -> Result<(), String> {
+        for _ in 0..count {
+            platform.press_key(key).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    };
+    let res = match action {
+        VolumeAction::Max => press_n("volume_up", 50).map(|()| "Volume set to 100% (max).".into()),
+        VolumeAction::Mute => press_n("volume_mute", 1).map(|()| "Audio mute toggled.".into()),
+        VolumeAction::Unmute => press_n("volume_up", 1)
+            .and_then(|()| press_n("volume_down", 1))
+            .map(|()| "Audio unmuted.".into()),
+        VolumeAction::Up => press_n("volume_up", 5).map(|()| "Increased system volume (+10%).".into()),
+        VolumeAction::Down => press_n("volume_down", 5).map(|()| "Decreased system volume (-10%).".into()),
+        VolumeAction::SetPercent(pct) => {
+            let clamped = pct.min(100);
+            let up_steps = ((clamped as f32) / 2.0).round() as usize;
+            press_n("volume_down", 50)
+                .and_then(|()| press_n("volume_up", up_steps))
+                .map(|()| format!("Volume set to ~{clamped}%."))
+        }
+    };
+    match res {
+        Ok(msg) => msg,
+        Err(e) => format!("Could not adjust volume natively: {e}"),
+    }
+}
+
+fn apply_media_on_platform(platform: &Arc<dyn PlatformBackend>, action: MediaAction) -> String {
+    let (key, label) = match action {
+        MediaAction::PlayPause => ("media_play_pause", "Toggled play/pause."),
+        MediaAction::Next => ("media_next", "Skipped to next track."),
+        MediaAction::Prev => ("media_prev", "Went to previous track."),
+    };
+    match platform.press_key(key) {
+        Ok(()) => label.into(),
+        Err(e) => format!("Media key '{key}' failed: {e}"),
+    }
+}
+
+/// Execute safe, zero-API deterministic OS actions offline (even before unlocking `models.vault.json`).
+/// Returns `None` for actions that require confirmation, AI models, or ToolForge.
+pub fn execute_offline_host_action(
+    platform: &Arc<dyn PlatformBackend>,
+    action: &HostAction,
+) -> Option<String> {
+    match action {
+        HostAction::SwitchWindow(title) => Some(match platform.focus_window(title) {
+            Ok(win) => format!("Switched to '{}' ({}).", win.title, win.app),
+            Err(e) => format!("Could not switch to '{title}': {e}"),
+        }),
+        HostAction::OpenUrl(url) => Some(match platform.open_app(url) {
+            Ok(_) => format!("Opened {url} directly in your browser."),
+            Err(e) => format!("Could not open {url}: {e}"),
+        }),
+        HostAction::OpenApp(app) => Some(match platform.open_app(app) {
+            Ok(launched) => format!("Opened '{launched}' natively."),
+            Err(e) => format!("Could not open '{app}': {e}"),
+        }),
+        HostAction::OpenSettings(uri) => Some(match platform.open_app(uri) {
+            Ok(_) => format!("Opened {uri}."),
+            Err(e) => format!("Could not open Settings ({uri}): {e}"),
+        }),
+        HostAction::SystemVolume(vol) => Some(apply_volume_on_platform(platform, *vol)),
+        HostAction::MediaKey(media) => Some(apply_media_on_platform(platform, *media)),
+        HostAction::SystemControl(cmd) => {
+            if cmd.requires_confirmation().is_some() {
+                None
+            } else {
+                Some(execute_system_command(cmd, platform))
+            }
+        }
+        HostAction::RunTerminal(_)
+        | HostAction::ForgeCreate(_)
+        | HostAction::ForgeRun { .. }
+        | HostAction::GuiCursor(_)
+        | HostAction::Chat => None,
+    }
 }
 
 /// High-level standalone desktop agent owning the local cursor, terminal, router, cancel flag, and forge.
@@ -217,44 +306,11 @@ impl LocalAgent {
     }
 
     fn apply_volume_action(&self, action: VolumeAction) -> String {
-        let press_n = |key: &str, count: usize| -> Result<(), String> {
-            for _ in 0..count {
-                self.platform.press_key(key).map_err(|e| e.to_string())?;
-            }
-            Ok(())
-        };
-        let res = match action {
-            VolumeAction::Max => press_n("volume_up", 50).map(|()| "Volume set to 100% (max).".into()),
-            VolumeAction::Mute => press_n("volume_mute", 1).map(|()| "Audio mute toggled.".into()),
-            VolumeAction::Unmute => press_n("volume_up", 1)
-                .and_then(|()| press_n("volume_down", 1))
-                .map(|()| "Audio unmuted.".into()),
-            VolumeAction::Up => press_n("volume_up", 5).map(|()| "Increased system volume (+10%).".into()),
-            VolumeAction::Down => press_n("volume_down", 5).map(|()| "Decreased system volume (-10%).".into()),
-            VolumeAction::SetPercent(pct) => {
-                let clamped = pct.min(100);
-                let up_steps = ((clamped as f32) / 2.0).round() as usize;
-                press_n("volume_down", 50)
-                    .and_then(|()| press_n("volume_up", up_steps))
-                    .map(|()| format!("Volume set to ~{clamped}%."))
-            }
-        };
-        match res {
-            Ok(msg) => msg,
-            Err(e) => format!("Could not adjust volume natively: {e}"),
-        }
+        apply_volume_on_platform(&self.platform, action)
     }
 
     fn apply_media_action(&self, action: MediaAction) -> String {
-        let (key, label) = match action {
-            MediaAction::PlayPause => ("media_play_pause", "Toggled play/pause."),
-            MediaAction::Next => ("media_next", "Skipped to next track."),
-            MediaAction::Prev => ("media_prev", "Went to previous track."),
-        };
-        match self.platform.press_key(key) {
-            Ok(()) => label.into(),
-            Err(e) => format!("Media key '{key}' failed: {e}"),
-        }
+        apply_media_on_platform(&self.platform, action)
     }
 
     async fn classify_intent_llm(&self, message: &str) -> Option<HostAction> {
@@ -431,18 +487,44 @@ impl LocalAgent {
             .await
     }
 
-    pub async fn handle_chat_with_hooks<F, G>(
+    async fn decompose_prompt_llm(&self, message: &str) -> Option<Vec<String>> {
+        let sys = "Split this user request into an ordered JSON array of independent desktop subtasks (max 6).\n\
+                   Keep single-app compound goals like 'open ms paint and draw a smiley emoji' together as ONE item.\n\
+                   Reply ONLY a JSON object: {\"tasks\":[\"...\"]}";
+        let hist = vec![("user".to_string(), message.trim().to_string())];
+        let resp = self
+            .router
+            .chat_text_opts(sys, &hist, VisionTier::Fast, 0.0, 160, 0.0)
+            .await
+            .ok()?;
+        let v = parse_json_object(&resp.text)?;
+        let arr = v.get("tasks")?.as_array()?;
+        let mut out = Vec::new();
+        for item in arr.iter().take(6) {
+            if let Some(s) = item.as_str() {
+                let t = s.trim();
+                if t.len() >= 2 {
+                    out.push(t.to_string());
+                }
+            }
+        }
+        if out.len() >= 2 {
+            Some(out)
+        } else {
+            None
+        }
+    }
+
+    async fn execute_single_subtask<F, G>(
         &self,
         message: &str,
-        mut on_progress: F,
-        on_overlay: G,
+        on_progress: &mut F,
+        on_overlay: &mut G,
     ) -> LocalTurnOutcome
     where
         F: FnMut(String, usize, usize),
         G: FnMut(OverlayEvent),
     {
-        self.cancel_flag.store(false, Ordering::Release);
-
         let recent_users = self
             .recent_user_msgs
             .lock()
@@ -489,6 +571,19 @@ impl LocalAgent {
             },
             HostAction::SystemVolume(vol) => self.apply_volume_action(vol),
             HostAction::MediaKey(media) => self.apply_media_action(media),
+            HostAction::SystemControl(cmd) => {
+                if let Some((confirm_cmd, reason)) = cmd.requires_confirmation() {
+                    if self.policy_mode() != CommandPolicyMode::TrustedSession {
+                        return LocalTurnOutcome::NeedsCommandApproval {
+                            command: confirm_cmd.to_string(),
+                            reason,
+                        };
+                    }
+                    self.run_terminal_confirmed(confirm_cmd)
+                } else {
+                    execute_system_command(&cmd, &self.platform)
+                }
+            }
             HostAction::RunTerminal(cmd) => {
                 let decision = self
                     .policy
@@ -523,8 +618,8 @@ impl LocalAgent {
                         &goal,
                         16,
                         Arc::clone(&self.cancel_flag),
-                        &mut on_progress,
-                        on_overlay,
+                        &mut *on_progress,
+                        &mut *on_overlay,
                     )
                     .await;
                 self.logger.record(
@@ -606,6 +701,113 @@ impl LocalAgent {
             json!({"reply": reply.chars().take(500).collect::<String>()}),
         );
         LocalTurnOutcome::Reply(reply)
+    }
+
+    pub async fn handle_chat_with_hooks<F, G>(
+        &self,
+        message: &str,
+        mut on_progress: F,
+        mut on_overlay: G,
+    ) -> LocalTurnOutcome
+    where
+        F: FnMut(String, usize, usize),
+        G: FnMut(OverlayEvent),
+    {
+        self.cancel_flag.store(false, Ordering::Release);
+
+        let mut subtasks = decompose_prompt(message);
+        if subtasks.is_empty() {
+            return LocalTurnOutcome::Reply(String::new());
+        }
+        if subtasks.len() == 1 && looks_multi_task(message) {
+            if let Some(llm_tasks) = self.decompose_prompt_llm(message).await {
+                subtasks = llm_tasks;
+            }
+        }
+
+        if subtasks.len() == 1 {
+            return self
+                .execute_single_subtask(&subtasks[0], &mut on_progress, &mut on_overlay)
+                .await;
+        }
+
+        let total = subtasks.len();
+        self.logger.record(
+            "task_plan",
+            json!({
+                "total": total,
+                "subtasks": subtasks,
+            }),
+        );
+
+        let mut receipts = Vec::with_capacity(total);
+        for (idx, task) in subtasks.iter().enumerate() {
+            if self.cancel_flag.load(Ordering::Acquire) {
+                receipts.push(SubTaskReceipt {
+                    index: idx + 1,
+                    total,
+                    instruction: task.clone(),
+                    outcome: SubTaskOutcome::Cancelled,
+                });
+                break;
+            }
+
+            on_progress(format!("Task {}/{total}: {task}", idx + 1), idx + 1, total);
+            let out = self
+                .execute_single_subtask(task, &mut on_progress, &mut on_overlay)
+                .await;
+
+            match out {
+                LocalTurnOutcome::Reply(msg) => {
+                    let failed = msg.starts_with("Could not ")
+                        || msg.starts_with("Blocked: ")
+                        || msg.starts_with("Terminal error:")
+                        || msg.starts_with("Local model error:");
+                    let outcome = if self.cancel_flag.load(Ordering::Acquire) && msg.contains("Stopped") {
+                        SubTaskOutcome::Cancelled
+                    } else if failed {
+                        SubTaskOutcome::Failed(msg.clone())
+                    } else {
+                        SubTaskOutcome::Done(msg.clone())
+                    };
+                    self.logger.record(
+                        "subtask_done",
+                        json!({
+                            "index": idx + 1,
+                            "total": total,
+                            "task": task,
+                            "failed": failed,
+                            "reply": msg.chars().take(240).collect::<String>(),
+                        }),
+                    );
+                    receipts.push(SubTaskReceipt {
+                        index: idx + 1,
+                        total,
+                        instruction: task.clone(),
+                        outcome,
+                    });
+                }
+                LocalTurnOutcome::NeedsCommandApproval { command, reason } => {
+                    receipts.push(SubTaskReceipt {
+                        index: idx + 1,
+                        total,
+                        instruction: task.clone(),
+                        outcome: SubTaskOutcome::PendingApproval {
+                            command: command.clone(),
+                            reason: reason.clone(),
+                        },
+                    });
+                    let summary = format_multitask_summary(&receipts);
+                    on_progress(summary, idx + 1, total);
+                    return LocalTurnOutcome::NeedsCommandApproval {
+                        command,
+                        reason: format!("Task {}/{total} ('{task}'): {reason}", idx + 1),
+                    };
+                }
+            }
+        }
+
+        LocalTurnOutcome::Reply(format_multitask_summary(&receipts))
     }
 }
 
@@ -710,6 +912,68 @@ mod tests {
             LocalTurnOutcome::Reply(msg) => assert!(msg.contains("No desktop action ran")),
             _ => panic!("expected honest fallback"),
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn local_agent_executes_multitask_prompt_and_gates_destructive_sys_controls() {
+        let mock = Arc::new(MockPlatform::new(1280, 720));
+        let backend: Arc<dyn VlmBackend> = Arc::new(FakeChatBackend {
+            reply: "ok".into(),
+        });
+        let router = Arc::new(TwoBrainRouter::new(backend, None, None));
+        let dir = std::env::temp_dir().join(format!("paradox-mt-test-{}", uuid::Uuid::new_v4()));
+        let forge = Arc::new(ToolForge::new(dir.clone(), vec![ToolCapability::FsRead]));
+        let agent = LocalAgent::new(
+            Arc::clone(&mock) as Arc<dyn PlatformBackend>,
+            router,
+            CommandPolicyMode::AutonomousSafe,
+            forge,
+        );
+
+        let mut progress = Vec::new();
+        let out = agent
+            .handle_chat(
+                "open chrome and increase volume to full; snap left",
+                |txt, i, n| progress.push((i, n, txt)),
+            )
+            .await;
+        match out {
+            LocalTurnOutcome::Reply(summary) => {
+                assert!(summary.contains("[1/3]"), "missing task 1: {summary}");
+                assert!(summary.contains("[2/3]"), "missing task 2: {summary}");
+                assert!(summary.contains("[3/3]"), "missing task 3: {summary}");
+            }
+            _ => panic!("expected multitask summary reply"),
+        }
+        assert_eq!(progress.len(), 3);
+        assert_eq!(progress[0].0, 1);
+        assert_eq!(progress[2].0, 3);
+        assert!(mock
+            .recorded_actions()
+            .contains(&RecordedAction::PressKey {
+                chord: "win+left".into(),
+            }));
+
+        // Disruptive system controls must pause for confirmation in AutonomousSafe.
+        match agent.handle_chat("sleep pc", |_, _, _| {}).await {
+            LocalTurnOutcome::NeedsCommandApproval { reason, .. } => {
+                assert!(reason.contains("sleep"));
+            }
+            _ => panic!("expected approval gate for sleep"),
+        }
+        match agent.handle_chat("empty recycle bin", |_, _, _| {}).await {
+            LocalTurnOutcome::NeedsCommandApproval { reason, .. } => {
+                assert!(reason.contains("Recycle Bin"));
+            }
+            _ => panic!("expected approval gate for empty recycle bin"),
+        }
+
+        // Offline helper handles safe volume/snap without requiring an unlocked model vault.
+        let p: Arc<dyn PlatformBackend> = Arc::clone(&mock) as Arc<dyn PlatformBackend>;
+        assert!(execute_offline_host_action(&p, &HostAction::SystemControl(SystemCommand::WindowSnap(SnapDir::Right))).is_some());
+        assert!(execute_offline_host_action(&p, &HostAction::SystemControl(SystemCommand::Sleep)).is_none());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
