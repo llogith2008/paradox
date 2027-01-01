@@ -1665,7 +1665,7 @@ impl ParadoxApp {
                 });
                 ui.label(
                     RichText::new(
-                        "Telegram TinyASR is STT-only (Apache-2.0, EN + TA). For clear offline voice replies, Piper neural TTS (MIT, en_US-lessac-medium + ta_IN-google-medium) is bundled directly in the desktop package — zero API keys needed.",
+                        "Telegram TinyASR is STT-only (Apache-2.0, EN + TA). For clear offline voice replies, Piper neural TTS (MIT, en_US-lessac-medium) is bundled directly in the desktop package (Tamil script falls back to OS speech) — zero API keys needed.",
                     )
                     .small()
                     .color(TEXT_MUTED),

@@ -63,14 +63,15 @@ fn find_bundled_piper() -> Option<(PathBuf, PathBuf)> {
 
 fn find_tts_voice(want_tamil: bool) -> Option<PathBuf> {
     let tts_dir = exe_dir()?.join("models").join("tts");
-    let primary = if want_tamil { TA_VOICE_FILE } else { EN_VOICE_FILE };
-    let p = tts_dir.join(primary);
-    if p.is_file() {
-        return Some(p);
+    if want_tamil {
+        let ta = tts_dir.join(TA_VOICE_FILE);
+        // Only use Piper for Tamil Unicode if a compatible Tamil voice is present;
+        // otherwise return None so OS speech handles Tamil instead of an English voice.
+        return if ta.is_file() { Some(ta) } else { None };
     }
-    let fallback = tts_dir.join(EN_VOICE_FILE);
-    if fallback.is_file() {
-        Some(fallback)
+    let en = tts_dir.join(EN_VOICE_FILE);
+    if en.is_file() {
+        Some(en)
     } else {
         None
     }

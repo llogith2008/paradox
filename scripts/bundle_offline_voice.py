@@ -39,8 +39,6 @@ PIPER_HF_BASE = "https://huggingface.co/rhasspy/piper-voices/resolve/main"
 PIPER_VOICES = [
     ("en/en_US/lessac/medium/en_US-lessac-medium.onnx", "en_US-lessac-medium.onnx"),
     ("en/en_US/lessac/medium/en_US-lessac-medium.onnx.json", "en_US-lessac-medium.onnx.json"),
-    ("ta/ta_IN/google/medium/ta_IN-google-medium.onnx", "ta_IN-google-medium.onnx"),
-    ("ta/ta_IN/google/medium/ta_IN-google-medium.onnx.json", "ta_IN-google-medium.onnx.json"),
 ]
 
 
@@ -157,7 +155,6 @@ def run_smoke_tests(tinyasr_bin: Path, piper_bin: Path, bundle_dir: Path, work_d
 
     for voice_file, sample_text, label in [
         ("en_US-lessac-medium.onnx", "PARADOX offline neural voice is ready.", "en"),
-        ("ta_IN-google-medium.onnx", "வணக்கம், பாரடாக்ஸ் தயாராக உள்ளது.", "ta"),
     ]:
         out_wav = work_dir / f"piper_{label}.wav"
         subprocess.run(
