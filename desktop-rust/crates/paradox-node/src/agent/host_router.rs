@@ -681,7 +681,7 @@ pub fn route_host_intent(input: &str, recent_user_msgs: &[String]) -> HostAction
             // Never swallow compound tasks like "open setting and change the wallpaper...".
             let extra_action = [
                 "draw", "paint", "search", "type", "click", "install", "change", "set ",
-                "apply", "switch", "wallpaper", "wallerpaper", "background",
+                "apply", "switch",
             ]
             .iter()
             .any(|v| clean_low.contains(v));

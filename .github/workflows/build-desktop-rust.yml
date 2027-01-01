@@ -45,6 +45,7 @@ jobs:
             ui_bin: target/x86_64-pc-windows-msvc/release/paradox-ui.exe
 
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 12
 
     steps:
       - uses: actions/checkout@v4
@@ -73,7 +74,7 @@ jobs:
       - name: Run workspace tests
         env:
           PARADOX_REPO: ${{ github.workspace }}
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked -- --test-threads=1
 
       - name: Build release binaries
         run: cargo build --workspace --release --target ${{ matrix.target }}

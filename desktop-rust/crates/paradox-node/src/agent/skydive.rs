@@ -1597,8 +1597,8 @@ mod tests {
         let vlm = Arc::new(ScriptedVlm::new(vec![
             // Tries to double-send in ONE batch (`type! "hi"` followed by `key enter`).
             "«type! \"hi\"» «key enter»",
-            // Post-commit Expert check confirms "hi" bubble IS visible -> DONE immediately!
-            "{\"sent\": true, \"observed\": \"hi bubble sent in chat\", \"missing\": \"\"}",
+            // Post-commit Stage-B Coordinator check confirms "hi" bubble IS visible -> DONE immediately!
+            "{\"done\": true, \"progressed\": true, \"observed\": \"hi bubble sent in chat\", \"next_hint\": \"\"}",
         ]));
         let router = Arc::new(TwoBrainRouter::new(
             Arc::clone(&vlm) as Arc<dyn VlmBackend>,
@@ -1738,10 +1738,11 @@ mod tests {
             .await;
         assert!(report.done, "expected recovered run to finish done: {report:?}");
         assert!(report.summary.contains("One Name"));
-        let p0 = &vlm.prompts.lock().unwrap()[0];
+        let prompts = vlm.prompts.lock().unwrap();
+        let p0 = &prompts[0];
         assert!(p0.contains("DO NOT emit «click_id N»"), "missing 0-UIA warning: {p0}");
         assert!(p0.contains("Last active app: Apple Music"), "missing memory block: {p0}");
-        let p1 = &vlm.prompts.lock().unwrap()[1];
+        let p1 = &prompts[1];
         assert!(p1.contains("invalid click_id [7]"), "missing recovery error note: {p1}");
     }
 }
