@@ -11,6 +11,10 @@ use std::time::{Duration, Instant};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use paradox_crypto::{fingerprint_hex, DeviceIdentity};
+use paradox_node::agent::{
+    BloodToolchain, CommandPolicyMode, HttpVlmClient, LocalAgent, LocalTurnOutcome,
+    ModelEndpointConfig, ModelVaultConfig, ToolCapability, ToolForge, ToolManifest, TwoBrainRouter,
+};
 use paradox_node::{
     decode_ed25519_pub_b64, ApprovalCallback, ApprovalRequest, AuthClient, DeviceInfo, NodeClient,
     NodeConfig, NodeEvent, NodeHandle, NodeProfile, PairedDevice, ServerKeyInfo, TotpSetupResponse,
@@ -101,6 +105,33 @@ pub enum UiCommand {
         req_id: String,
         approved: bool,
     },
+    UnlockModelVault {
+        path: PathBuf,
+        passphrase: String,
+    },
+    SaveModelVault {
+        path: PathBuf,
+        passphrase: String,
+        config: ModelVaultConfig,
+    },
+    TestModelEndpoint {
+        id: String,
+        config: ModelEndpointConfig,
+    },
+    SetCommandPolicyMode(CommandPolicyMode),
+    SetRemotePluginEnabled(bool),
+    ApprovePendingLocalCommand {
+        command: String,
+        allow_prefix: bool,
+    },
+    ForgeListTools,
+    ForgeRunTool {
+        name: String,
+        input_json: String,
+    },
+    ForgeDeleteTool {
+        name: String,
+    },
     Shutdown,
 }
 
@@ -140,6 +171,26 @@ pub enum UiEvent {
     DeviceRevoked(Result<String, String>),
     TotpSetup(Result<TotpSetupResponse, String>),
     TotpEnabled(Result<bool, String>),
+    ModelVaultLoaded(ModelVaultConfig),
+    ModelVaultSaved,
+    ModelVaultError(String),
+    ModelTestResult {
+        id: String,
+        result: Result<u64, String>,
+    },
+    RemotePluginStateChanged(bool),
+    LocalCommandApproval {
+        command: String,
+        reason: String,
+    },
+    ForgeToolsLoaded {
+        blood: Option<BloodToolchain>,
+        tools: Vec<ToolManifest>,
+    },
+    ForgeToolOutput {
+        name: String,
+        result: Result<String, String>,
+    },
     LoggedOut,
     Info(String),
 }
@@ -391,6 +442,20 @@ async fn worker_loop(
     let voice = VoiceRuntime::new(overlay);
     let mut voice_lang = DEFAULT_VOICE_LANG.to_string();
     let mut session: Option<SessionState> = None;
+    let local_platform: Arc<dyn paradox_platform::PlatformBackend> = Arc::from(native_platform());
+    let forge = Arc::new(ToolForge::new(
+        ToolForge::default_root_dir(),
+        vec![
+            ToolCapability::FsRead,
+            ToolCapability::FsWrite,
+            ToolCapability::Clock,
+            ToolCapability::Process,
+            ToolCapability::Env,
+        ],
+    ));
+    let mut local_agent: Option<Arc<LocalAgent>> = None;
+    let mut policy_mode = CommandPolicyMode::AutonomousSafe;
+    let mut remote_plugin_enabled = false;
     let mut echo_cooldown_until: Option<Instant> = None;
     let mut vad_tick = tokio::time::interval(VAD_POLL_INTERVAL);
     vad_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -547,6 +612,8 @@ async fn worker_loop(
 
                 match auth_res {
                     Ok((profile, access_token, api)) => {
+                        remote_plugin_enabled = true;
+                        emit(&ev_tx, &egui_ctx, UiEvent::RemotePluginStateChanged(true));
                         stop_session_node(&mut session).await;
                         let (handle, task) = spawn_node_session(
                             &profile,
@@ -618,6 +685,8 @@ async fn worker_loop(
 
                 match res {
                     Ok((profile, access_token, api)) => {
+                        remote_plugin_enabled = true;
+                        emit(&ev_tx, &egui_ctx, UiEvent::RemotePluginStateChanged(true));
                         stop_session_node(&mut session).await;
                         let (handle, task) = spawn_node_session(
                             &profile,
@@ -721,28 +790,265 @@ async fn worker_loop(
             }
 
             UiCommand::SendChat { message } => {
-                if let Some(st) = session.as_ref() {
-                    let api = AuthClient::new(st.api.base_url().as_str()).ok();
-                    let tok = st.access_token.clone();
+                if let Some(agent) = local_agent.clone() {
                     let tx = ev_tx.clone();
                     let ctx = egui_ctx.clone();
-                    if let Some(api) = api {
-                        tokio::spawn(async move {
-                            let res = api.send_chat(&tok, &message).await.map(|v| {
-                                v.get("assistant_message")
-                                    .and_then(|m| m.get("content"))
-                                    .and_then(|c| c.as_str())
-                                    .map(str::to_string)
-                                    .unwrap_or_else(|| v.to_string())
+                    tokio::spawn(async move {
+                        let tx_p = tx.clone();
+                        let ctx_p = ctx.clone();
+                        let outcome = agent
+                            .handle_chat(&message, move |text, step, max_steps| {
+                                emit(
+                                    &tx_p,
+                                    &ctx_p,
+                                    UiEvent::AgentProgress {
+                                        text,
+                                        step: step as u32,
+                                        max_steps: max_steps as u32,
+                                    },
+                                );
+                            })
+                            .await;
+                        match outcome {
+                            LocalTurnOutcome::Reply(reply) => {
+                                emit(&tx, &ctx, UiEvent::ChatReplyResult(Ok(reply)));
+                            }
+                            LocalTurnOutcome::NeedsCommandApproval { command, reason } => {
+                                emit(
+                                    &tx,
+                                    &ctx,
+                                    UiEvent::LocalCommandApproval { command, reason },
+                                );
+                                emit(
+                                    &tx,
+                                    &ctx,
+                                    UiEvent::ChatReplyResult(Ok(
+                                        "Waiting for command approval…".into(),
+                                    )),
+                                );
+                            }
+                        }
+                    });
+                } else if remote_plugin_enabled {
+                    if let Some(st) = session.as_ref() {
+                        let api = AuthClient::new(st.api.base_url().as_str()).ok();
+                        let tok = st.access_token.clone();
+                        let tx = ev_tx.clone();
+                        let ctx = egui_ctx.clone();
+                        if let Some(api) = api {
+                            tokio::spawn(async move {
+                                let res = api.send_chat(&tok, &message).await.map(|v| {
+                                    v.get("assistant_message")
+                                        .and_then(|m| m.get("content"))
+                                        .and_then(|c| c.as_str())
+                                        .map(str::to_string)
+                                        .unwrap_or_else(|| v.to_string())
+                                });
+                                emit(
+                                    &tx,
+                                    &ctx,
+                                    UiEvent::ChatReplyResult(res.map_err(|e| e.to_string())),
+                                );
                             });
+                        } else {
                             emit(
-                                &tx,
-                                &ctx,
-                                UiEvent::ChatReplyResult(res.map_err(|e| e.to_string())),
+                                &ev_tx,
+                                &egui_ctx,
+                                UiEvent::ChatReplyResult(Err(
+                                    "Remote Cloud VM client could not be initialized.".into(),
+                                )),
                             );
-                        });
+                        }
+                    } else {
+                        emit(
+                            &ev_tx,
+                            &egui_ctx,
+                            UiEvent::ChatReplyResult(Err(
+                                "Remote Cloud VM is enabled but not signed in yet. Open Security to sign in, or configure local models in Models."
+                                    .into(),
+                            )),
+                        );
                     }
+                } else {
+                    emit(
+                        &ev_tx,
+                        &egui_ctx,
+                        UiEvent::ChatReplyResult(Err(
+                            "No local model configured yet. Open the Models tab to add/unlock your API keys, or enable Remote Cloud VM in Security."
+                                .into(),
+                        )),
+                    );
                 }
+            }
+
+            UiCommand::UnlockModelVault { path, passphrase } => {
+                match ModelVaultConfig::load(&path, &passphrase) {
+                    Ok(cfg) => {
+                        policy_mode = cfg.policy_mode;
+                        remote_plugin_enabled = cfg.remote_plugin_enabled;
+                        match TwoBrainRouter::from_vault(&cfg) {
+                            Ok(router) => {
+                                local_agent = Some(Arc::new(LocalAgent::new(
+                                    Arc::clone(&local_platform),
+                                    Arc::new(router),
+                                    policy_mode,
+                                    Arc::clone(&forge),
+                                )));
+                                emit(
+                                    &ev_tx,
+                                    &egui_ctx,
+                                    UiEvent::RemotePluginStateChanged(remote_plugin_enabled),
+                                );
+                                emit(&ev_tx, &egui_ctx, UiEvent::ModelVaultLoaded(cfg));
+                            }
+                            Err(e) => emit(
+                                &ev_tx,
+                                &egui_ctx,
+                                UiEvent::ModelVaultError(format!("Model router init failed: {e}")),
+                            ),
+                        }
+                    }
+                    Err(e) => emit(&ev_tx, &egui_ctx, UiEvent::ModelVaultError(e.to_string())),
+                }
+            }
+
+            UiCommand::SaveModelVault {
+                path,
+                passphrase,
+                mut config,
+            } => {
+                config.policy_mode = policy_mode;
+                config.remote_plugin_enabled = remote_plugin_enabled;
+                match config.save(&path, &passphrase) {
+                    Ok(()) => match TwoBrainRouter::from_vault(&config) {
+                        Ok(router) => {
+                            local_agent = Some(Arc::new(LocalAgent::new(
+                                Arc::clone(&local_platform),
+                                Arc::new(router),
+                                policy_mode,
+                                Arc::clone(&forge),
+                            )));
+                            emit(&ev_tx, &egui_ctx, UiEvent::ModelVaultSaved);
+                            emit(&ev_tx, &egui_ctx, UiEvent::ModelVaultLoaded(config));
+                        }
+                        Err(e) => emit(
+                            &ev_tx,
+                            &egui_ctx,
+                            UiEvent::ModelVaultError(format!(
+                                "Saved vault, but router init failed: {e}"
+                            )),
+                        ),
+                    },
+                    Err(e) => emit(&ev_tx, &egui_ctx, UiEvent::ModelVaultError(e.to_string())),
+                }
+            }
+
+            UiCommand::TestModelEndpoint { id, config } => {
+                let tx = ev_tx.clone();
+                let ctx = egui_ctx.clone();
+                tokio::spawn(async move {
+                    let res = HttpVlmClient::test_endpoint(&config)
+                        .await
+                        .map_err(|e| e.to_string());
+                    emit(&tx, &ctx, UiEvent::ModelTestResult { id, result: res });
+                });
+            }
+
+            UiCommand::SetCommandPolicyMode(mode) => {
+                policy_mode = mode;
+                if let Some(agent) = local_agent.as_ref() {
+                    agent.set_policy_mode(mode);
+                }
+                emit(
+                    &ev_tx,
+                    &egui_ctx,
+                    UiEvent::Info(format!("Command policy set to {}", mode.label())),
+                );
+            }
+
+            UiCommand::SetRemotePluginEnabled(enabled) => {
+                remote_plugin_enabled = enabled;
+                if !enabled {
+                    voice.node_connected.store(false, Ordering::Release);
+                    stop_session_node(&mut session).await;
+                    clear_all_pending(&pending);
+                }
+                emit(
+                    &ev_tx,
+                    &egui_ctx,
+                    UiEvent::RemotePluginStateChanged(enabled),
+                );
+            }
+
+            UiCommand::ApprovePendingLocalCommand {
+                command,
+                allow_prefix,
+            } => {
+                if let Some(agent) = local_agent.clone() {
+                    if allow_prefix {
+                        agent.allow_prefix_for_session(&command);
+                    }
+                    let tx = ev_tx.clone();
+                    let ctx = egui_ctx.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let out = agent.run_terminal_confirmed(&command);
+                        emit(&tx, &ctx, UiEvent::ChatReplyResult(Ok(out)));
+                    });
+                }
+            }
+
+            UiCommand::ForgeListTools => {
+                let forge_c = Arc::clone(&forge);
+                let tx = ev_tx.clone();
+                let ctx = egui_ctx.clone();
+                tokio::task::spawn_blocking(move || {
+                    let blood = forge_c.blood_status().cloned();
+                    let tools = forge_c.list_tools();
+                    emit(&tx, &ctx, UiEvent::ForgeToolsLoaded { blood, tools });
+                });
+            }
+
+            UiCommand::ForgeRunTool { name, input_json } => {
+                let forge_c = Arc::clone(&forge);
+                let tx = ev_tx.clone();
+                let ctx = egui_ctx.clone();
+                tokio::task::spawn_blocking(move || {
+                    let res = serde_json::from_str::<serde_json::Value>(if input_json.trim().is_empty() {
+                        "{}"
+                    } else {
+                        &input_json
+                    })
+                    .map_err(|e| format!("invalid JSON input: {e}"))
+                    .and_then(|val| {
+                        forge_c
+                            .execute_tool(&name, val)
+                            .map(|v| serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string()))
+                            .map_err(|e| e.to_string())
+                    });
+                    emit(&tx, &ctx, UiEvent::ForgeToolOutput { name, result: res });
+                });
+            }
+
+            UiCommand::ForgeDeleteTool { name } => {
+                let forge_c = Arc::clone(&forge);
+                let tx = ev_tx.clone();
+                let ctx = egui_ctx.clone();
+                tokio::task::spawn_blocking(move || {
+                    let res = forge_c.delete_tool(&name);
+                    if let Err(e) = res {
+                        emit(
+                            &tx,
+                            &ctx,
+                            UiEvent::ForgeToolOutput {
+                                name,
+                                result: Err(e.to_string()),
+                            },
+                        );
+                    }
+                    let blood = forge_c.blood_status().cloned();
+                    let tools = forge_c.list_tools();
+                    emit(&tx, &ctx, UiEvent::ForgeToolsLoaded { blood, tools });
+                });
             }
 
             UiCommand::SetAutoSpeak(enabled) => {

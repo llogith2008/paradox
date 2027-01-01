@@ -443,3 +443,43 @@ fn audio_payload_and_overlay_voice_messages_roundtrip() {
         assert_eq!(back, m);
     }
 }
+
+#[test]
+fn ril_parses_extended_cursor_verbs_and_parens() {
+    let cid = parse_ril_command("click_id [9]").unwrap();
+    assert_eq!(cid.tool, "CLICK_ID");
+    assert_eq!(cid.args["id"], 9);
+
+    let dcid = parse_ril_command("dclick_id 12").unwrap();
+    assert_eq!(dcid.tool, "CLICK_ID");
+    assert_eq!(dcid.args["double"], true);
+
+    let cui = parse_ril_command("click_ui \"Fill with color\"").unwrap();
+    assert_eq!(cui.tool, "CLICK_UI");
+    assert_eq!(cui.args["name"], "Fill with color");
+
+    let foc = parse_ril_command("focus \"Paint\"").unwrap();
+    assert_eq!(foc.tool, "FOCUS_WINDOW");
+    assert_eq!(foc.args["title_query"], "Paint");
+
+    let paren = parse_ril_command("click (512, 340)").unwrap();
+    assert_eq!(paren.args["x"], 512);
+    assert_eq!(paren.args["y"], 340);
+
+    let drw = parse_ril_command("draw 300,500 500,500 500,700").unwrap();
+    assert_eq!(drw.tool, "DRAW_PATH");
+    assert_eq!(drw.args["points"].as_array().unwrap().len(), 3);
+
+    let mv = parse_ril_command("move 120,240").unwrap();
+    assert_eq!(mv.tool, "MOVE_MOUSE");
+
+    let drg = parse_ril_command("drag 100,200 400,500").unwrap();
+    assert_eq!(drg.tool, "DRAG_MOUSE");
+    assert_eq!(drg.args["x2"], 400);
+
+    let done = parse_ril_command("done \"House verified\"").unwrap();
+    assert_eq!(done.tool, "DONE");
+    assert_eq!(done.args["summary"], "House verified");
+    // parse_ril_plan excludes DONE steps
+    assert!(parse_ril_plan("«done \"ok\"»").is_none());
+}

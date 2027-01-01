@@ -56,10 +56,59 @@ fn parse_signed_int(s: &str) -> Option<i64> {
 }
 
 fn parse_coords(raw: &str) -> Option<(i64, i64)> {
-    let (lhs, rhs) = raw.split_once(',')?;
+    let clean = raw.trim().trim_start_matches('(').trim_end_matches(')');
+    let (lhs, rhs) = clean.split_once(',')?;
     let x = parse_signed_int(lhs.trim_end())?;
     let y = parse_signed_int(rhs.trim_start())?;
     Some((x, y))
+}
+
+fn parse_points(raw: &str) -> Vec<[i64; 2]> {
+    let mut out = Vec::new();
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && out.len() < 256 {
+        // Scan first signed int
+        let start_x = i;
+        if bytes[i] == b'-' {
+            i += 1;
+        }
+        let digits_x = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == digits_x {
+            i = start_x + 1;
+            continue;
+        }
+        let x_str = &raw[start_x..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b',' {
+            continue;
+        }
+        i += 1; // skip ','
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let start_y = i;
+        if i < bytes.len() && bytes[i] == b'-' {
+            i += 1;
+        }
+        let digits_y = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == digits_y {
+            continue;
+        }
+        let y_str = &raw[start_y..i];
+        if let (Ok(x), Ok(y)) = (x_str.parse::<i64>(), y_str.parse::<i64>()) {
+            out.push([x, y]);
+        }
+    }
+    out
 }
 
 fn parse_ascii_uint(s: &str) -> Option<i64> {
@@ -157,6 +206,89 @@ pub fn parse_ril_command(body: &str) -> Option<RilStep> {
                 reason: "RIL scroll".to_string(),
             })
         }
+        "click_id" | "dclick_id" => {
+            let raw_id = arg_str.trim().trim_matches(|c: char| {
+                matches!(c, '[' | ']' | '#' | '(' | ')' | '.' | ',' | ' ')
+            });
+            let cid = parse_ascii_uint(raw_id)?;
+            if !(1..=200).contains(&cid) {
+                return None;
+            }
+            let mut args = json!({ "id": cid });
+            if verb == "dclick_id" {
+                args["double"] = json!(true);
+            }
+            Some(RilStep {
+                tool: "CLICK_ID".to_string(),
+                args,
+                reason: format!("RIL {verb}"),
+            })
+        }
+        "click_ui" => {
+            let target = strip_quotes(arg_str);
+            if target.is_empty() {
+                return None;
+            }
+            Some(RilStep {
+                tool: "CLICK_UI".to_string(),
+                args: json!({ "name": target }),
+                reason: "RIL click_ui".to_string(),
+            })
+        }
+        "focus" => {
+            let target = strip_quotes(arg_str);
+            if target.is_empty() {
+                return None;
+            }
+            Some(RilStep {
+                tool: "FOCUS_WINDOW".to_string(),
+                args: json!({ "title_query": target }),
+                reason: "RIL focus".to_string(),
+            })
+        }
+        "move" => {
+            let pts = parse_points(arg_str);
+            if pts.len() != 1 {
+                return None;
+            }
+            Some(RilStep {
+                tool: "MOVE_MOUSE".to_string(),
+                args: json!({ "x": pts[0][0], "y": pts[0][1] }),
+                reason: "RIL move".to_string(),
+            })
+        }
+        "drag" => {
+            let pts = parse_points(arg_str);
+            if pts.len() != 2 {
+                return None;
+            }
+            Some(RilStep {
+                tool: "DRAG_MOUSE".to_string(),
+                args: json!({
+                    "x1": pts[0][0],
+                    "y1": pts[0][1],
+                    "x2": pts[1][0],
+                    "y2": pts[1][1],
+                }),
+                reason: "RIL drag".to_string(),
+            })
+        }
+        "draw" => {
+            let pts = parse_points(arg_str);
+            if pts.len() < 2 {
+                return None;
+            }
+            Some(RilStep {
+                tool: "DRAW_PATH".to_string(),
+                args: json!({ "points": pts }),
+                reason: "RIL draw".to_string(),
+            })
+        }
+        "done" => Some(RilStep {
+            tool: "DONE".to_string(),
+            args: json!({ "summary": strip_quotes(arg_str) }),
+            reason: "RIL done".to_string(),
+        }),
         "open" => {
             let target = strip_quotes(arg_str);
             if target.is_empty() {
@@ -222,9 +354,11 @@ pub fn parse_ril_plan(text: &str) -> Option<RilPlan> {
                 let inner = after_open[..c].trim();
                 if !inner.is_empty() {
                     if let Some(step) = parse_ril_command(inner) {
-                        steps.push(step);
-                        if steps.len() >= MAX_PLAN_STEPS {
-                            break;
+                        if step.tool != "DONE" {
+                            steps.push(step);
+                            if steps.len() >= MAX_PLAN_STEPS {
+                                break;
+                            }
                         }
                     }
                 }

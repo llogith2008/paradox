@@ -128,7 +128,7 @@ fn read_bounded<R: Read>(reader: Option<R>, limit: usize) -> String {
     String::from_utf8_lossy(&buf).into_owned()
 }
 
-pub(crate) fn kill_process_tree(pid: u32) {
+pub fn kill_process_tree(pid: u32) {
     #[cfg(unix)]
     {
         let _ = Command::new("kill")

@@ -1,10 +1,14 @@
 //! Full-Rust `eframe`/`egui` desktop companion UI for PARADOX.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use egui::{Align, Color32, CornerRadius, Frame, Key, Layout, Margin, RichText, ScrollArea, Stroke};
+use paradox_node::agent::{
+    default_model_vault_path, validate_model_url, BloodToolchain, CommandPolicyMode,
+    ModelEndpointConfig, ModelVaultConfig, ProviderKind, ToolManifest,
+};
 use paradox_node::{
     default_vault_path, ApprovalRequest, NodeEvent, NodeProfile, PairedDevice, ServerKeyInfo,
     TotpSetupResponse,
@@ -42,6 +46,8 @@ enum AuthTab {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DeckTab {
     Deck,
+    Models,
+    Forge,
     Devices,
     Security,
 }
@@ -113,6 +119,21 @@ pub struct ParadoxAppState {
     pending_approval: Option<ApprovalRequest>,
     approval_focus_set: bool,
     last_escape_at: Option<Instant>,
+
+    // Local-first native Rust AI engine state
+    model_vault_cfg: ModelVaultConfig,
+    model_vault_path: PathBuf,
+    model_vault_passphrase: String,
+    model_vault_unlocked: bool,
+    model_vault_status: Option<(bool, String)>,
+    model_test_status: HashMap<String, String>,
+    policy_mode: CommandPolicyMode,
+    remote_plugin_enabled: bool,
+    pending_local_cmd: Option<(String, String)>,
+    forge_blood: Option<BloodToolchain>,
+    forge_tools: Vec<ToolManifest>,
+    forge_run_inputs: HashMap<String, String>,
+    forge_status: Option<String>,
 
     // Fluid spring animation state (critically damped, zero idle CPU)
     nav_indicator_idx: SpringValue,
@@ -189,6 +210,20 @@ impl ParadoxAppState {
             approval_focus_set: false,
             last_escape_at: None,
 
+            model_vault_cfg: ModelVaultConfig::default(),
+            model_vault_path: default_model_vault_path(),
+            model_vault_passphrase: String::new(),
+            model_vault_unlocked: false,
+            model_vault_status: None,
+            model_test_status: HashMap::new(),
+            policy_mode: CommandPolicyMode::AutonomousSafe,
+            remote_plugin_enabled: false,
+            pending_local_cmd: None,
+            forge_blood: None,
+            forge_tools: Vec::new(),
+            forge_run_inputs: HashMap::new(),
+            forge_status: None,
+
             nav_indicator_idx: SpringValue::ui_default(0.0),
             approval_anim: SpringValue::new(0.0, 1.0, 0.24),
             orb_anim: SpringValue::new(0.0, 1.0, 0.26),
@@ -225,6 +260,17 @@ impl ParadoxAppState {
         self.totp_code.zeroize();
         self.vault_passphrase.zeroize();
         self.totp_enable_code.zeroize();
+        self.model_vault_passphrase.zeroize();
+    }
+
+    /// Toggle the optional Remote Cloud VM plugin without mutating local models or policy.
+    pub fn set_remote_plugin_enabled_local(&mut self, enabled: bool) {
+        self.remote_plugin_enabled = enabled;
+    }
+
+    /// Validate configured model endpoint URLs and required keys before saving encrypted vault.
+    pub fn validate_models_before_save(&self) -> Result<(), String> {
+        self.model_vault_cfg.validate().map_err(|e| e.to_string())
     }
 }
 
@@ -247,6 +293,7 @@ impl ParadoxApp {
         theme::apply_theme(&cc.egui_ctx);
         let overlay = CursorOverlayHandle::new();
         let worker = WorkerHandle::spawn(cc.egui_ctx.clone(), overlay.clone());
+        worker.send(UiCommand::ForgeListTools);
         Self {
             state: ParadoxAppState::new_default(),
             overlay,
@@ -717,6 +764,73 @@ impl ParadoxApp {
                         self.state.totp_status = Some(format!("TOTP verification failed: {e}"));
                     }
                 },
+                UiEvent::ModelVaultLoaded(cfg) => {
+                    self.state.policy_mode = cfg.policy_mode;
+                    self.state.remote_plugin_enabled = cfg.remote_plugin_enabled;
+                    self.state.model_vault_cfg = cfg;
+                    self.state.model_vault_unlocked = true;
+                    self.state.model_vault_status = Some((
+                        false,
+                        "Local model vault unlocked — Two-Brain native engine active.".into(),
+                    ));
+                    self.state
+                        .push_log(LogLevel::Success, "MODELS", "Encrypted model vault loaded.".into());
+                }
+                UiEvent::ModelVaultSaved => {
+                    self.state.model_vault_status =
+                        Some((false, "Saved encrypted vault (Argon2id + ChaCha20-Poly1305).".into()));
+                    self.state.model_vault_passphrase.zeroize();
+                }
+                UiEvent::ModelVaultError(err) => {
+                    self.state.model_vault_status = Some((true, err.clone()));
+                    self.state.push_log(LogLevel::Error, "MODELS", err);
+                }
+                UiEvent::ModelTestResult { id, result } => match result {
+                    Ok(ms) => {
+                        self.state
+                            .model_test_status
+                            .insert(id, format!("OK · {ms} ms"));
+                    }
+                    Err(err) => {
+                        self.state
+                            .model_test_status
+                            .insert(id, format!("ERR · {err}"));
+                    }
+                },
+                UiEvent::RemotePluginStateChanged(enabled) => {
+                    self.state.remote_plugin_enabled = enabled;
+                    if !enabled {
+                        self.state.conn_state = ConnState::Disconnected;
+                    }
+                    self.state.push_log(
+                        LogLevel::Info,
+                        "REMOTE",
+                        if enabled {
+                            "Optional Remote Cloud VM plugin enabled.".into()
+                        } else {
+                            "Remote Cloud VM plugin disabled (running local-first).".into()
+                        },
+                    );
+                }
+                UiEvent::LocalCommandApproval { command, reason } => {
+                    self.state.pending_local_cmd = Some((command, reason));
+                }
+                UiEvent::ForgeToolsLoaded { blood, tools } => {
+                    self.state.forge_blood = blood;
+                    self.state.forge_tools = tools;
+                }
+                UiEvent::ForgeToolOutput { name, result } => match result {
+                    Ok(out) => {
+                        let msg = format!("{name} OK:\n{out}");
+                        self.state.forge_status = Some(msg.clone());
+                        self.state.push_log(LogLevel::Success, "FORGE", format!("{name} executed OK"));
+                    }
+                    Err(err) => {
+                        let msg = format!("{name} error: {err}");
+                        self.state.forge_status = Some(msg.clone());
+                        self.state.push_log(LogLevel::Error, "FORGE", msg);
+                    }
+                },
                 UiEvent::LoggedOut => {
                     if self.state.orb_mode {
                         self.set_orb_mode(ctx, false);
@@ -778,6 +892,7 @@ impl ParadoxApp {
         }
     }
 
+    #[allow(dead_code)]
     fn render_login(&mut self, ctx: &egui::Context) {
         egui::CentralPanel::default()
             .frame(Frame::central_panel(&ctx.style()).fill(BG_OBSIDIAN))
@@ -890,13 +1005,27 @@ impl ParadoxApp {
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    // E2EE pnp/1 status pill
-                    let (badge_bg, badge_fg, badge_text) = match self.state.conn_state {
-                        ConnState::Connected => (BG_EMERALD_TINT, ACCENT_EMERALD, "Protected · pnp/1"),
-                        ConnState::Connecting => (BG_AMBER_TINT, ACCENT_AMBER, "Connecting…"),
-                        ConnState::Disconnected => (BG_RED_TINT, ACCENT_RED, "Disconnected"),
+                    // Status pill: Local-First by default, or Remote Cloud VM pnp/1 status when enabled.
+                    let (badge_bg, badge_fg, badge_text) = if !self.state.remote_plugin_enabled {
+                        if self.state.model_vault_unlocked {
+                            (BG_EMERALD_TINT, ACCENT_EMERALD, "Local-First · Ready")
+                        } else {
+                            (BG_CYAN_TINT, ACCENT_CYAN, "Local-First · Setup Models")
+                        }
+                    } else {
+                        match self.state.conn_state {
+                            ConnState::Connected => (BG_EMERALD_TINT, ACCENT_EMERALD, "Remote · pnp/1"),
+                            ConnState::Connecting => (BG_AMBER_TINT, ACCENT_AMBER, "Remote · Connecting…"),
+                            ConnState::Disconnected => (BG_RED_TINT, ACCENT_RED, "Remote · Disconnected"),
+                        }
                     };
                     pill(ui, badge_bg, badge_fg, badge_text);
+                    pill(
+                        ui,
+                        BG_ELEVATED,
+                        TEXT_MUTED,
+                        self.state.policy_mode.label(),
+                    );
 
                     if let Some(rtt) = self.state.rtt_ms {
                         ui.label(
@@ -961,6 +1090,8 @@ impl ParadoxApp {
 
                 let tab_items = [
                     (DeckTab::Deck, "Deck"),
+                    (DeckTab::Models, "Models"),
+                    (DeckTab::Forge, "Forge"),
                     (DeckTab::Devices, "Devices"),
                     (DeckTab::Security, "Security"),
                 ];
@@ -1017,6 +1148,8 @@ impl ParadoxApp {
                             self.state.deck_tab = tab;
                             if tab == DeckTab::Devices {
                                 self.worker.send(UiCommand::RefreshDevices);
+                            } else if tab == DeckTab::Forge {
+                                self.worker.send(UiCommand::ForgeListTools);
                             }
                         }
                     }
@@ -1028,6 +1161,8 @@ impl ParadoxApp {
             .frame(Frame::central_panel(&ctx.style()).fill(BG_OBSIDIAN))
             .show(ctx, |ui| match self.state.deck_tab {
                 DeckTab::Deck => self.render_deck_tab(ui),
+                DeckTab::Models => self.render_models_tab(ui),
+                DeckTab::Forge => self.render_forge_tab(ui),
                 DeckTab::Devices => self.render_devices_tab(ui),
                 DeckTab::Security => self.render_security_tab(ui),
             });
@@ -1352,87 +1487,532 @@ impl ParadoxApp {
         }
     }
 
-    fn render_security_tab(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Security & Identity");
-        ui.add_space(6.0);
+    fn render_models_tab(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Models & Encrypted Vault");
+        ui.label(
+            RichText::new("API keys are masked in UI, zeroized in memory, and stored solely via Argon2id + ChaCha20-Poly1305.")
+                .small()
+                .color(TEXT_MUTED),
+        );
+        ui.add_space(8.0);
 
-        if let Some(p) = &self.state.profile {
+        Frame::new()
+            .fill(BG_SURFACE)
+            .stroke(Stroke::new(1.0_f32, BORDER_SLATE))
+            .corner_radius(CornerRadius::same(12))
+            .inner_margin(Margin::same(12))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Vault Passphrase").small().strong());
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.state.model_vault_passphrase)
+                            .password(true)
+                            .desired_width(220.0)
+                            .hint_text("Passphrase"),
+                    );
+                    let has_pass = !self.state.model_vault_passphrase.is_empty();
+                    if ui.add_enabled(has_pass, egui::Button::new("Unlock Vault")).clicked() {
+                        self.worker.send(UiCommand::UnlockModelVault {
+                            path: self.state.model_vault_path.clone(),
+                            passphrase: self.state.model_vault_passphrase.clone(),
+                        });
+                    }
+                    let save_btn = egui::Button::new(
+                        RichText::new("Save Encrypted Vault").strong().color(Color32::WHITE),
+                    )
+                    .fill(ACCENT_CYAN);
+                    if ui.add_enabled(has_pass, save_btn).clicked() {
+                        match self.state.validate_models_before_save() {
+                            Ok(()) => {
+                                self.worker.send(UiCommand::SaveModelVault {
+                                    path: self.state.model_vault_path.clone(),
+                                    passphrase: self.state.model_vault_passphrase.clone(),
+                                    config: self.state.model_vault_cfg.clone(),
+                                });
+                            }
+                            Err(err) => {
+                                self.state.model_vault_status = Some((true, err));
+                            }
+                        }
+                    }
+                });
+                ui.label(
+                    RichText::new(format!(
+                        "Vault path: {}",
+                        self.state.model_vault_path.display()
+                    ))
+                    .small()
+                    .monospace()
+                    .color(TEXT_MUTED),
+                );
+                if let Some((is_err, msg)) = &self.state.model_vault_status {
+                    ui.add_space(4.0);
+                    if *is_err {
+                        banner(ui, BG_RED_TINT, ACCENT_RED, msg);
+                    } else {
+                        banner(ui, BG_EMERALD_TINT, ACCENT_EMERALD, msg);
+                    }
+                }
+            });
+
+        ui.add_space(10.0);
+
+        ScrollArea::vertical().show(ui, |ui| {
+            let mut test_req: Option<(String, ModelEndpointConfig)> = None;
+            if let Some(req) = render_model_endpoint_card(
+                ui,
+                "System-1 Fast (Cursor Grounder)",
+                &mut self.state.model_vault_cfg.fast,
+                self.state.model_test_status.get("fast"),
+            ) {
+                test_req = Some(req);
+            }
+            ui.add_space(8.0);
+
+            if self.state.model_vault_cfg.expert.is_none() {
+                self.state.model_vault_cfg.expert = Some(ModelEndpointConfig::default_expert());
+            }
+            if let Some(exp) = self.state.model_vault_cfg.expert.as_mut() {
+                if let Some(req) = render_model_endpoint_card(
+                    ui,
+                    "System-2 Expert (Planner & QA Auditor)",
+                    exp,
+                    self.state.model_test_status.get("expert"),
+                ) {
+                    test_req = Some(req);
+                }
+            }
+            ui.add_space(8.0);
+
+            if self.state.model_vault_cfg.fallback.is_none() {
+                self.state.model_vault_cfg.fallback = Some(ModelEndpointConfig::default_fallback());
+            }
+            if let Some(fb) = self.state.model_vault_cfg.fallback.as_mut() {
+                if let Some(req) = render_model_endpoint_card(
+                    ui,
+                    "Fallback Model",
+                    fb,
+                    self.state.model_test_status.get("fallback"),
+                ) {
+                    test_req = Some(req);
+                }
+            }
+
+            if let Some((id, cfg)) = test_req {
+                self.state
+                    .model_test_status
+                    .insert(id.clone(), "Testing…".into());
+                self.worker.send(UiCommand::TestModelEndpoint { id, config: cfg });
+            }
+        });
+    }
+
+    fn render_forge_tab(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.heading("Tool Forge (Blood + Sandbox)");
+            if ui.button("Refresh").clicked() {
+                self.worker.send(UiCommand::ForgeListTools);
+            }
+        });
+        ui.add_space(4.0);
+        if let Some(tc) = &self.state.forge_blood {
+            pill(
+                ui,
+                BG_EMERALD_TINT,
+                ACCENT_EMERALD,
+                &format!("Blood CLI Detected · {} ({})", tc.mode, tc.version),
+            );
+        } else {
+            pill(
+                ui,
+                BG_AMBER_TINT,
+                ACCENT_AMBER,
+                "Fallback Script Mode (Python / PowerShell / Node) — install Blood for native verification",
+            );
+        }
+
+        if let Some(status) = &self.state.forge_status {
+            ui.add_space(8.0);
+            Frame::new()
+                .fill(BG_OBSIDIAN)
+                .stroke(Stroke::new(1.0_f32, BORDER_SLATE))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::same(10))
+                .show(ui, |ui| {
+                    ui.label(RichText::new(status).monospace().small().color(TEXT_PRIMARY));
+                });
+        }
+
+        ui.add_space(10.0);
+        ScrollArea::vertical().show(ui, |ui| {
+            if self.state.forge_tools.is_empty() {
+                Frame::new()
+                    .fill(BG_SURFACE)
+                    .stroke(Stroke::new(1.0_f32, BORDER_SLATE))
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(Margin::same(14))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new("No forged tools registered yet. Paradox saves verified Blood/Python/PowerShell/Node tools here with explicit capability badges.")
+                                .color(TEXT_MUTED),
+                        );
+                    });
+                return;
+            }
+
+            let mut run_req: Option<(String, String)> = None;
+            let mut del_req: Option<String> = None;
+            for tool in &self.state.forge_tools {
+                let input_buf = self
+                    .state
+                    .forge_run_inputs
+                    .entry(tool.name.clone())
+                    .or_insert_with(|| "{}".to_string());
+                Frame::new()
+                    .fill(BG_SURFACE)
+                    .stroke(Stroke::new(1.0_f32, BORDER_SLATE))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::same(12))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(&tool.name).strong().size(14.5));
+                            pill(ui, BG_CYAN_TINT, ACCENT_CYAN, tool.runtime.label());
+                            ui.label(
+                                RichText::new(format!("{} ms timeout", tool.timeout_ms))
+                                    .small()
+                                    .monospace()
+                                    .color(TEXT_MUTED),
+                            );
+                        });
+                        if !tool.description.is_empty() {
+                            ui.label(RichText::new(&tool.description).small().color(TEXT_MUTED));
+                        }
+                        if !tool.capabilities.is_empty() {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new("needs {").small().monospace().color(TEXT_MUTED));
+                                for cap in &tool.capabilities {
+                                    pill(ui, BG_AMBER_TINT, ACCENT_AMBER, cap.badge());
+                                }
+                                ui.label(RichText::new("}").small().monospace().color(TEXT_MUTED));
+                            });
+                        }
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(input_buf)
+                                    .desired_width(240.0)
+                                    .hint_text("{\"key\": \"value\"}"),
+                            );
+                            if ui.button("Run").clicked() {
+                                run_req = Some((tool.name.clone(), input_buf.clone()));
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new(RichText::new("Delete").color(Color32::WHITE))
+                                        .fill(ACCENT_RED),
+                                )
+                                .clicked()
+                            {
+                                del_req = Some(tool.name.clone());
+                            }
+                        });
+                    });
+                ui.add_space(6.0);
+            }
+            if let Some((name, input_json)) = run_req {
+                self.worker
+                    .send(UiCommand::ForgeRunTool { name, input_json });
+            }
+            if let Some(name) = del_req {
+                self.worker.send(UiCommand::ForgeDeleteTool { name });
+            }
+        });
+    }
+
+    fn render_security_tab(&mut self, ui: &mut egui::Ui) {
+        ScrollArea::vertical().show(ui, |ui| {
+            ui.heading("Security, Autonomy & Remote Plugin");
+            ui.add_space(6.0);
+
+            // 1. 3-tier Command Policy selector (stops approval fatigue while keeping hard-blocks)
             Frame::new()
                 .fill(BG_SURFACE)
                 .stroke(Stroke::new(1.0_f32, BORDER_SLATE))
                 .corner_radius(CornerRadius::same(12))
                 .inner_margin(Margin::same(14))
                 .show(ui, |ui| {
-                    egui::Grid::new("security_kv_grid")
-                        .num_columns(2)
-                        .spacing([18.0, 8.0])
-                        .show(ui, |ui| {
-                            kv_row(ui, "Server URL", &p.server_url);
-                            kv_row(ui, "Username", &p.username);
-                            kv_row(ui, "Device ID", &p.device_id);
-                            kv_row(ui, "Device name", &p.device_name);
-                            kv_row(ui, "Pinned server FP", &p.server_fingerprint);
-                            kv_row(
-                                ui,
-                                "Vault path",
-                                &self.state.vault_path.display().to_string(),
-                            );
-                            kv_row(ui, "Protocol", "pnp/1 (Ed25519 + X25519 + ChaCha20-Poly1305)");
-                            kv_row(ui, "Heartbeat", &format!("{} ms", self.state.heartbeat_ms));
-                        });
+                    ui.label(RichText::new("Command Policy").strong().size(14.5));
+                    ui.label(
+                        RichText::new("Catastrophic disk/boot/root-delete & pipe-to-shell commands stay hard-blocked in every mode.")
+                            .small()
+                            .color(TEXT_MUTED),
+                    );
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        for mode in [
+                            CommandPolicyMode::AutonomousSafe,
+                            CommandPolicyMode::ConfirmMutating,
+                            CommandPolicyMode::TrustedSession,
+                        ] {
+                            let active = self.state.policy_mode == mode;
+                            let btn = egui::Button::new(RichText::new(mode.label()).strong().color(
+                                if active {
+                                    Color32::WHITE
+                                } else {
+                                    TEXT_MUTED
+                                },
+                            ))
+                            .fill(if active { ACCENT_CYAN } else { BG_ELEVATED })
+                            .corner_radius(CornerRadius::same(8));
+                            if ui.add(btn).clicked() {
+                                self.state.policy_mode = mode;
+                                self.worker.send(UiCommand::SetCommandPolicyMode(mode));
+                            }
+                        }
+                    });
                 });
+
+            ui.add_space(10.0);
+
+            // 2. Optional Remote Cloud VM Plugin (InstaBox) — OFF by default
+            Frame::new()
+                .fill(BG_SURFACE)
+                .stroke(Stroke::new(1.0_f32, BORDER_SLATE))
+                .corner_radius(CornerRadius::same(12))
+                .inner_margin(Margin::same(14))
+                .show(ui, |ui| {
+                    let mut enabled = self.state.remote_plugin_enabled;
+                    if ui
+                        .checkbox(
+                            &mut enabled,
+                            RichText::new("Enable Remote Cloud VM Plugin (InstaBox · Sleep/Mobile Relay)")
+                                .strong(),
+                        )
+                        .changed()
+                    {
+                        self.state.remote_plugin_enabled = enabled;
+                        self.worker.send(UiCommand::SetRemotePluginEnabled(enabled));
+                    }
+                    if !self.state.remote_plugin_enabled {
+                        ui.label(
+                            RichText::new("Local-first mode active — no cloud VM required. Toggle ON only when you want remote sleep-mode or future phone relay.")
+                                .small()
+                                .color(TEXT_MUTED),
+                        );
+                    } else if let Some(p) = &self.state.profile {
+                        ui.add_space(8.0);
+                        egui::Grid::new("security_kv_grid")
+                            .num_columns(2)
+                            .spacing([18.0, 8.0])
+                            .show(ui, |ui| {
+                                kv_row(ui, "Server URL", &p.server_url);
+                                kv_row(ui, "Username", &p.username);
+                                kv_row(ui, "Device ID", &p.device_id);
+                                kv_row(ui, "Device name", &p.device_name);
+                                kv_row(ui, "Pinned server FP", &p.server_fingerprint);
+                                kv_row(
+                                    ui,
+                                    "Vault path",
+                                    &self.state.vault_path.display().to_string(),
+                                );
+                                kv_row(ui, "Protocol", "pnp/1 (Ed25519 + X25519 + ChaCha20-Poly1305)");
+                                kv_row(ui, "Heartbeat", &format!("{} ms", self.state.heartbeat_ms));
+                            });
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            if self.state.conn_state != ConnState::Disconnected
+                                && ui.button("Disconnect Node").clicked()
+                            {
+                                self.worker.send(UiCommand::DisconnectNode);
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new(RichText::new("Logout").strong().color(Color32::WHITE))
+                                        .fill(ACCENT_RED),
+                                )
+                                .clicked()
+                            {
+                                self.worker.send(UiCommand::Logout);
+                            }
+                        });
+                    } else {
+                        ui.add_space(8.0);
+                        ui.label(RichText::new("Sign in to optional InstaBox Cloud VM:").small().color(TEXT_MUTED));
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.state.username)
+                                    .desired_width(140.0)
+                                    .hint_text("Username"),
+                            );
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.state.password)
+                                    .password(true)
+                                    .desired_width(160.0)
+                                    .hint_text("Password"),
+                            );
+                            let can_submit = !self.state.auth_busy
+                                && !self.state.username.trim().is_empty()
+                                && !self.state.password.is_empty();
+                            if ui
+                                .add_enabled(
+                                    can_submit,
+                                    egui::Button::new(if self.state.auth_busy {
+                                        "Signing in…"
+                                    } else {
+                                        "Connect VM"
+                                    })
+                                    .fill(ACCENT_CYAN),
+                                )
+                                .clicked()
+                            {
+                                self.state.auth_busy = true;
+                                self.state.auth_error = None;
+                                self.worker.send(UiCommand::Authenticate {
+                                    url: self.state.server_url.trim().to_string(),
+                                    username: self.state.username.trim().to_string(),
+                                    password: self.state.password.clone(),
+                                    totp_code: String::new(),
+                                    vault_passphrase: self.state.password.clone(),
+                                    vault_path: self.state.vault_path.clone(),
+                                    bootstrap: false,
+                                    pinned_pub_b64: String::new(),
+                                    expected_fingerprint: String::new(),
+                                    device_name: self.state.device_name.trim().to_string(),
+                                });
+                            }
+                        });
+                        if let Some(err) = &self.state.auth_error {
+                            ui.add_space(4.0);
+                            banner(ui, BG_RED_TINT, ACCENT_RED, err);
+                        }
+                    }
+                });
+
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                let ov_label = if self.state.cursor_overlay_enabled {
+                    "Cursor Overlay: ON"
+                } else {
+                    "Cursor Overlay: OFF"
+                };
+                if ui.button(ov_label).clicked() {
+                    self.toggle_cursor_overlay();
+                }
+                let speak_label = if self.state.auto_speak {
+                    "Auto-Speak: ON"
+                } else {
+                    "Auto-Speak: OFF"
+                };
+                if ui.button(speak_label).clicked() {
+                    self.toggle_auto_speak();
+                }
+                let mic_auto_label = if self.state.always_on_mic {
+                    "Auto-Mic: ON"
+                } else {
+                    "Auto-Mic: OFF"
+                };
+                if ui.button(mic_auto_label).clicked() {
+                    self.toggle_always_on_mic();
+                }
+            });
+        });
+    }
+
+    fn render_local_cmd_approval_modal(&mut self, ctx: &egui::Context) {
+        let Some((cmd, reason)) = self.state.pending_local_cmd.clone() else {
+            return;
+        };
+        let mut choice: Option<(bool, bool)> = None; // (approved, allow_prefix)
+        egui::Window::new("Confirm local command")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .fixed_size(egui::vec2(480.0, 220.0))
+            .frame(
+                Frame::window(&ctx.style())
+                    .fill(BG_SURFACE)
+                    .stroke(Stroke::new(1.5_f32, ACCENT_AMBER))
+                    .corner_radius(CornerRadius::same(14))
+                    .inner_margin(Margin::same(16)),
+            )
+            .show(ctx, |ui| {
+                pill(ui, BG_AMBER_TINT, ACCENT_AMBER, "Mutating Command");
+                ui.add_space(6.0);
+                ui.label(RichText::new(&reason).small().color(TEXT_MUTED));
+                ui.add_space(6.0);
+                Frame::new()
+                    .fill(BG_OBSIDIAN)
+                    .stroke(Stroke::new(1.0_f32, BORDER_SLATE))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(&cmd).monospace().size(12.5).color(TEXT_PRIMARY));
+                    });
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("Deny").strong().color(Color32::WHITE))
+                                .fill(ACCENT_RED),
+                        )
+                        .clicked()
+                    {
+                        choice = Some((false, false));
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Allow Prefix (Session)")
+                                        .strong()
+                                        .color(BG_OBSIDIAN),
+                                )
+                                .fill(ACCENT_EMERALD),
+                            )
+                            .clicked()
+                        {
+                            choice = Some((true, true));
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Allow Once").strong().color(BG_OBSIDIAN),
+                                )
+                                .fill(ACCENT_AMBER),
+                            )
+                            .clicked()
+                        {
+                            choice = Some((true, false));
+                        }
+                    });
+                });
+            });
+        if let Some((approved, allow_prefix)) = choice {
+            self.state.pending_local_cmd = None;
+            if approved {
+                self.worker.send(UiCommand::ApprovePendingLocalCommand {
+                    command: cmd,
+                    allow_prefix,
+                });
+            } else {
+                self.state
+                    .push_log(LogLevel::Warn, "POLICY", format!("Denied command: {cmd}"));
+            }
         }
-
-        ui.add_space(10.0);
-        ui.horizontal(|ui| {
-            let ov_label = if self.state.cursor_overlay_enabled {
-                "Cursor Overlay: ON"
-            } else {
-                "Cursor Overlay: OFF"
-            };
-            if ui.button(ov_label).clicked() {
-                self.toggle_cursor_overlay();
-            }
-            let speak_label = if self.state.auto_speak {
-                "Auto-Speak: ON"
-            } else {
-                "Auto-Speak: OFF"
-            };
-            if ui.button(speak_label).clicked() {
-                self.toggle_auto_speak();
-            }
-            let mic_auto_label = if self.state.always_on_mic {
-                "Auto-Mic: ON"
-            } else {
-                "Auto-Mic: OFF"
-            };
-            if ui.button(mic_auto_label).clicked() {
-                self.toggle_always_on_mic();
-            }
-        });
-
-        ui.add_space(12.0);
-        ui.horizontal(|ui| {
-            if self.state.conn_state != ConnState::Disconnected
-                && ui.button("Disconnect Node").clicked()
-            {
-                self.worker.send(UiCommand::DisconnectNode);
-            }
-            if ui
-                .add(
-                    egui::Button::new(RichText::new("Logout").strong().color(Color32::WHITE))
-                        .fill(ACCENT_RED),
-                )
-                .clicked()
-            {
-                self.worker.send(UiCommand::Logout);
-            }
-        });
     }
 
     fn render_orb(&mut self, ctx: &egui::Context) {
         let time_s = ctx.input(|i| i.time);
         ctx.request_repaint_after(Duration::from_millis(16));
+        let visual_conn = if !self.state.remote_plugin_enabled {
+            if self.state.model_vault_unlocked {
+                ConnState::Connected
+            } else {
+                ConnState::Connecting
+            }
+        } else {
+            self.state.conn_state
+        };
 
         // Mode A: Compact bottom-right Siri / Gemini / GPT animated glowing circle.
         if !self.state.orb_chat_open {
@@ -1450,7 +2030,7 @@ impl ParadoxApp {
                         time_s,
                         self.state.chat_busy,
                         self.state.voice_state,
-                        self.state.conn_state,
+                        visual_conn,
                         hovered,
                     );
 
@@ -1477,7 +2057,7 @@ impl ParadoxApp {
         }
 
         // Mode B: Compact bottom-right frosted mini-chat popover (max 440x420, never stretches full screen).
-        let border_color = match self.state.conn_state {
+        let border_color = match visual_conn {
             ConnState::Connected => Color32::from_rgba_unmultiplied(0x5B, 0x8C, 0xFF, 130),
             ConnState::Connecting => ACCENT_AMBER.gamma_multiply(0.65),
             ConnState::Disconnected => ACCENT_RED.gamma_multiply(0.65),
@@ -1502,7 +2082,7 @@ impl ParadoxApp {
                         time_s,
                         self.state.chat_busy,
                         self.state.voice_state,
-                        self.state.conn_state,
+                        visual_conn,
                         orb_resp.hovered(),
                     );
                     if orb_resp.clicked() {
@@ -1869,8 +2449,10 @@ impl eframe::App for ParadoxApp {
 
         let nav_target = match self.state.deck_tab {
             DeckTab::Deck => 0.0,
-            DeckTab::Devices => 1.0,
-            DeckTab::Security => 2.0,
+            DeckTab::Models => 1.0,
+            DeckTab::Forge => 2.0,
+            DeckTab::Devices => 3.0,
+            DeckTab::Security => 4.0,
         };
         self.state.nav_indicator_idx.set_target(nav_target);
         self.state.nav_indicator_idx.step(dt);
@@ -1892,13 +2474,13 @@ impl eframe::App for ParadoxApp {
             ctx.request_repaint_after(Duration::from_millis(if animating { 16 } else { 60 }));
         }
 
-        if self.state.profile.is_none() {
-            self.render_login(ctx);
-        } else if self.state.orb_mode {
+        // Boot directly into local-first Control Deck or Orb without forcing cloud login.
+        if self.state.orb_mode {
             self.render_orb(ctx);
         } else {
             self.render_control_deck(ctx);
         }
+        self.render_local_cmd_approval_modal(ctx);
         self.render_approval_modal(ctx);
     }
 }
@@ -2090,6 +2672,113 @@ fn nav_pill_y(top: f32, index: f32, row_h: f32, row_gap: f32) -> f32 {
     top + index * (row_h + row_gap)
 }
 
+fn render_model_endpoint_card(
+    ui: &mut egui::Ui,
+    title: &str,
+    cfg: &mut ModelEndpointConfig,
+    test_status: Option<&String>,
+) -> Option<(String, ModelEndpointConfig)> {
+    let mut trigger_test = None;
+    Frame::new()
+        .fill(BG_SURFACE)
+        .stroke(Stroke::new(1.0_f32, BORDER_SLATE))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::same(12))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(title).strong().size(14.0));
+                if let Some(status) = test_status {
+                    let is_err = status.starts_with("ERR");
+                    pill(
+                        ui,
+                        if is_err { BG_RED_TINT } else { BG_EMERALD_TINT },
+                        if is_err { ACCENT_RED } else { ACCENT_EMERALD },
+                        status,
+                    );
+                }
+            });
+            ui.add_space(6.0);
+            egui::Grid::new(format!("model_grid_{}", cfg.id))
+                .num_columns(2)
+                .spacing([12.0, 6.0])
+                .show(ui, |ui| {
+                    ui.label(RichText::new("Provider").small().color(TEXT_MUTED));
+                    egui::ComboBox::from_id_salt(format!("prov_{}", cfg.id))
+                        .selected_text(cfg.kind.label())
+                        .show_ui(ui, |ui| {
+                            for kind in [
+                                ProviderKind::ModalQwen,
+                                ProviderKind::Gemini,
+                                ProviderKind::OpenAiCompat,
+                            ] {
+                                if ui.selectable_value(&mut cfg.kind, kind, kind.label()).changed()
+                                    && cfg.base_url.trim().is_empty()
+                                {
+                                    cfg.base_url = kind.default_base_url().to_string();
+                                }
+                            }
+                        });
+                    ui.end_row();
+
+                    ui.label(RichText::new("Base URL").small().color(TEXT_MUTED));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut cfg.base_url)
+                            .desired_width(360.0)
+                            .hint_text("https://... (or http://localhost:...)"),
+                    );
+                    ui.end_row();
+
+                    ui.label(RichText::new("Model ID").small().color(TEXT_MUTED));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut cfg.model)
+                            .desired_width(360.0)
+                            .hint_text("e.g. qwen4-35b-a3b / gemini-3-flash-preview"),
+                    );
+                    ui.end_row();
+
+                    ui.label(RichText::new("API Key").small().color(TEXT_MUTED));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut cfg.api_key)
+                            .password(true)
+                            .desired_width(360.0)
+                            .hint_text("Masked & encrypted in vault"),
+                    );
+                    ui.end_row();
+
+                    if cfg.kind == ProviderKind::ModalQwen {
+                        ui.label(RichText::new("Modal Key ID").small().color(TEXT_MUTED));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut cfg.proxy_token_id)
+                                .password(true)
+                                .desired_width(360.0)
+                                .hint_text("Optional Modal-Key"),
+                        );
+                        ui.end_row();
+
+                        ui.label(RichText::new("Modal Secret").small().color(TEXT_MUTED));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut cfg.proxy_token_secret)
+                                .password(true)
+                                .desired_width(360.0)
+                                .hint_text("Optional Modal-Secret"),
+                        );
+                        ui.end_row();
+                    }
+                });
+            if !cfg.base_url.trim().is_empty() {
+                if let Err(err) = validate_model_url(&cfg.base_url) {
+                    ui.add_space(4.0);
+                    banner(ui, BG_RED_TINT, ACCENT_RED, &err.to_string());
+                }
+            }
+            ui.add_space(6.0);
+            if ui.button("Test Connection").clicked() {
+                trigger_test = Some((cfg.id.clone(), cfg.clone()));
+            }
+        });
+    trigger_test
+}
+
 fn kv_row(ui: &mut egui::Ui, key: &str, val: &str) {
     ui.label(RichText::new(key).small().strong().color(TEXT_MUTED));
     ui.label(RichText::new(val).small().monospace().color(TEXT_PRIMARY));
@@ -2140,5 +2829,30 @@ mod tests {
         ] {
             let _ = voice_mic_button(state, 1.25);
         }
+    }
+
+    #[test]
+    fn local_first_defaults_remote_toggle_and_url_validation() {
+        let mut st = ParadoxAppState::new_default();
+        assert!(!st.remote_plugin_enabled);
+        assert_eq!(st.policy_mode, CommandPolicyMode::AutonomousSafe);
+        assert!(!st.model_vault_unlocked);
+
+        // Configure local state, toggle remote ON then OFF, verify local state stays untouched.
+        st.model_vault_cfg.fast.base_url = "https://example.modal.direct".into();
+        st.model_vault_cfg.fast.model = "qwen4-35b-a3b".into();
+        st.model_vault_unlocked = true;
+        st.policy_mode = CommandPolicyMode::ConfirmMutating;
+        st.set_remote_plugin_enabled_local(true);
+        assert!(st.remote_plugin_enabled);
+        st.set_remote_plugin_enabled_local(false);
+        assert!(!st.remote_plugin_enabled);
+        assert!(st.model_vault_unlocked);
+        assert_eq!(st.policy_mode, CommandPolicyMode::ConfirmMutating);
+        assert_eq!(st.model_vault_cfg.fast.model, "qwen4-35b-a3b");
+
+        // Invalid non-HTTPS remote URL must be refused before save.
+        st.model_vault_cfg.fast.base_url = "http://evil.example/v1".into();
+        assert!(st.validate_models_before_save().is_err());
     }
 }

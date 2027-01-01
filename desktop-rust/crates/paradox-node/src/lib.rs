@@ -1,5 +1,6 @@
-//! PARADOX encrypted node client library (`pnp/1`).
+//! PARADOX encrypted node client library (`pnp/1`) & local-first native Rust agent.
 
+pub mod agent;
 pub mod api;
 pub mod client;
 pub mod config;
