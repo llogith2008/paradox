@@ -296,6 +296,12 @@ fn detect_settings_uri(low: &str) -> Option<&'static str> {
     if ["battery", "power saver", "power"].iter().any(|k| low.contains(k)) {
         return Some("ms-settings:batterysaver");
     }
+    if ["wallpaper", "wallerpaper", "background", "personaliz", "personlaztion", "personalzation"]
+        .iter()
+        .any(|k| low.contains(k))
+    {
+        return Some("ms-settings:personalization-background");
+    }
     if ["theme", "color", "colour", "dark", "light", "appearance"].iter().any(|k| low.contains(k)) {
         return Some("ms-settings:colors");
     }
@@ -318,6 +324,25 @@ fn detect_settings_uri(low: &str) -> Option<&'static str> {
 }
 
 fn detect_system_command(raw_trimmed: &str, clean_low: &str) -> Option<SystemCommand> {
+    // Normalize common spaced/transposed typos seen in real user logs first.
+    let norm_owned = clean_low
+        .replace("bright ness", "brightness")
+        .replace("wallerpaper", "wallpaper")
+        .replace("wall paper", "wallpaper")
+        .replace("personlaztion", "personalization")
+        .replace("personalzation", "personalization");
+    let clean_low = norm_owned.as_str();
+
+    // Wallpaper / background changes with an explicit verb run natively even if the user
+    // also says "open setting and change the wallpaper...".
+    let mentions_wp = clean_low.contains("wallpaper") || clean_low.contains("background");
+    let wp_verb = ["change", "set", "switch", "apply", "update"]
+        .iter()
+        .any(|v| clean_low.contains(v));
+    if mentions_wp && wp_verb {
+        return Some(SystemCommand::SetWallpaper(raw_trimmed.to_string()));
+    }
+
     // Let explicit settings phrases route to `OpenSettings` instead of toggling hardware directly.
     if ["setting", "settings", "seeting", "seetings", "seting", "setings"]
         .iter()
@@ -406,8 +431,11 @@ fn detect_system_command(raw_trimmed: &str, clean_low: &str) -> Option<SystemCom
         _ => {}
     }
 
-    // Brightness controls.
+    // Brightness controls (also handle "check brightness" and typos like "bright ness").
     if clean_low.contains("brightness") || clean_low == "dim screen" || clean_low == "brighter screen" {
+        if clean_low.contains("check") || clean_low.contains("what is") || clean_low.contains("current") {
+            return Some(SystemCommand::GetBrightness);
+        }
         if let Some(pct) = extract_percent(clean_low) {
             return Some(SystemCommand::BrightnessSet(pct));
         }
@@ -650,10 +678,13 @@ pub fn route_host_intent(input: &str, recent_user_msgs: &[String]) -> HostAction
     // Direct Settings URI shortcut (e.g. "open sound settings", "open seeting").
     if ["open ", "launch ", "start "].iter().any(|p| low.starts_with(p)) {
         if let Some(uri) = detect_settings_uri(clean_low) {
-            // If they only want settings open (no extra compound verb other than sound/display/etc.), open URI natively.
-            let extra_action = ["draw", "paint", "search", "type", "click", "install"]
-                .iter()
-                .any(|v| clean_low.contains(v));
+            // Never swallow compound tasks like "open setting and change the wallpaper...".
+            let extra_action = [
+                "draw", "paint", "search", "type", "click", "install", "change", "set ",
+                "apply", "switch", "wallpaper", "wallerpaper", "background",
+            ]
+            .iter()
+            .any(|v| clean_low.contains(v));
             if !extra_action {
                 return HostAction::OpenSettings(uri.to_string());
             }
@@ -883,6 +914,18 @@ mod tests {
         assert_eq!(
             route_host_intent("open storage settings", &[]),
             HostAction::OpenSettings("ms-settings:storage".into())
+        );
+        assert_eq!(
+            route_host_intent("reduce the bright ness to 15", &[]),
+            HostAction::SystemControl(SystemCommand::BrightnessSet(15))
+        );
+        assert!(matches!(
+            route_host_intent("open setting and change the wallerpaper to tuf wallpaper in personlaztion", &[]),
+            HostAction::SystemControl(SystemCommand::SetWallpaper(_))
+        ));
+        assert_eq!(
+            route_host_intent("open wallpaper settings", &[]),
+            HostAction::OpenSettings("ms-settings:personalization-background".into())
         );
     }
 }

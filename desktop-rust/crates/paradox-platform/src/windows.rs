@@ -14,6 +14,8 @@ use std::sync::{Mutex, Once, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use base64::engine::general_purpose::STANDARD as BASE64_STD;
+use base64::Engine;
 use windows_sys::Win32::Foundation::{
     BOOL, CloseHandle, GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, POINT,
 };
@@ -405,37 +407,66 @@ struct UiaWorker {
     warm: bool,
 }
 
+fn encode_ps_utf16le_b64(script: &str) -> String {
+    let mut bytes = Vec::with_capacity(script.len() * 2);
+    for u in script.encode_utf16() {
+        bytes.extend_from_slice(&u.to_le_bytes());
+    }
+    BASE64_STD.encode(&bytes)
+}
+
 impl UiaWorker {
     fn spawn() -> Option<Self> {
+        // Bounded TreeWalker BFS with per-window Stopwatch budgets so heavy WinUI3/WebView2 apps
+        // (Apple Music, Settings, WhatsApp) never stall the worker or drop taskbar boxes.
         let script = concat!(
+            "$ProgressPreference = 'SilentlyContinue'; ",
             "Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes; ",
             "if(-not ('ParadoxUia.Native' -as [type])){ ",
             "  try { Add-Type -Namespace ParadoxUia -Name Native -MemberDefinition '[DllImport(\"user32.dll\", CharSet=CharSet.Unicode)] public static extern IntPtr FindWindowW(string cls, string title);' } catch {} ",
             "}; ",
-            "$vis = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::IsOffscreenProperty, $false); ",
-            "$cts = @('Button','SplitButton','Edit','Document','ComboBox','MenuItem','TabItem','ListItem','CheckBox','RadioButton','Slider','Hyperlink'); ",
-            "[System.Windows.Automation.Condition[]]$typeConds = @($cts | ForEach-Object { New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::$_ ) }); ",
-            "$orCond = New-Object System.Windows.Automation.OrCondition($typeConds); ",
-            "$cond = New-Object System.Windows.Automation.AndCondition($vis, $orCond); ",
-            "function Collect-Uia($h, $cap, $vx, $vy, $sw, $sh, $out, $seen){ ",
+            "$walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker; ",
+            "$want = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase); ",
+            "@('Button','SplitButton','Edit','Document','ComboBox','MenuItem','TabItem','ListItem','CheckBox','RadioButton','Slider','Hyperlink') | ForEach-Object { [void]$want.Add($_) }; ",
+            "function Collect-UiaBfs($h, $cap, $budgetMs, $vx, $vy, $sw, $sh, $out, $seen){ ",
             "  if($h -eq [IntPtr]::Zero -or $out.Count -ge $cap){ return }; ",
+            "  $timer = [System.Diagnostics.Stopwatch]::StartNew(); ",
             "  try{ ",
-            "    $root=[System.Windows.Automation.AutomationElement]::FromHandle($h); ",
+            "    $root = [System.Windows.Automation.AutomationElement]::FromHandle($h); ",
             "    if(-not $root){ return }; ",
-            "    $nodes=$root.FindAll([System.Windows.Automation.TreeScope]::Descendants,$cond); ",
-            "    foreach($n in $nodes){ ",
-            "      if($out.Count -ge $cap){ break }; ",
+            "    $q = New-Object 'System.Collections.Generic.Queue[System.Windows.Automation.AutomationElement]'; ",
+            "    $q.Enqueue($root); ",
+            "    $visited = 0; ",
+            "    while($q.Count -gt 0 -and $out.Count -lt $cap -and $visited -lt 320 -and $timer.ElapsedMilliseconds -lt $budgetMs){ ",
+            "      $el = $q.Dequeue(); $visited++; ",
             "      try{ ",
-            "        $name=$n.Current.Name; if([string]::IsNullOrWhiteSpace($name)){ continue }; ",
-            "        $ct=$n.Current.ControlType.ProgrammaticName -replace '^ControlType\\.',''; ",
-            "        $r=$n.Current.BoundingRectangle; if($r.IsEmpty -or $r.Width -lt 4 -or $r.Height -lt 4){ continue }; ",
-            "        $x0=[math]::Max(0,[math]::Min(1000,[int][math]::Round((($r.Left-$vx)/$sw)*1000))); ",
-            "        $y0=[math]::Max(0,[math]::Min(1000,[int][math]::Round((($r.Top-$vy)/$sh)*1000))); ",
-            "        $x1=[math]::Max(0,[math]::Min(1000,[int][math]::Round((($r.Right-$vx)/$sw)*1000))); ",
-            "        $y1=[math]::Max(0,[math]::Min(1000,[int][math]::Round((($r.Bottom-$vy)/$sh)*1000))); ",
-            "        $k=\"$([int](($x0+$x1)/16))_$([int](($y0+$y1)/16))\"; ",
-            "        if(-not $seen.Add($k)){ continue }; ",
-            "        $out.Add([pscustomobject]@{name=$name.Trim();control_type=$ct;norm_rect=@($x0,$y0,$x1,$y1)}) ",
+            "        $off = $el.Current.IsOffscreen; ",
+            "        if(-not $off){ ",
+            "          $ct = $el.Current.ControlType.ProgrammaticName -replace '^ControlType\\.',''; ",
+            "          if($want.Contains($ct)){ ",
+            "            $name = $el.Current.Name; ",
+            "            if(-not [string]::IsNullOrWhiteSpace($name)){ ",
+            "              $r = $el.Current.BoundingRectangle; ",
+            "              if(-not $r.IsEmpty -and $r.Width -ge 4 -and $r.Height -ge 4){ ",
+            "                $x0=[math]::Max(0,[math]::Min(1000,[int][math]::Round((($r.Left-$vx)/$sw)*1000))); ",
+            "                $y0=[math]::Max(0,[math]::Min(1000,[int][math]::Round((($r.Top-$vy)/$sh)*1000))); ",
+            "                $x1=[math]::Max(0,[math]::Min(1000,[int][math]::Round((($r.Right-$vx)/$sw)*1000))); ",
+            "                $y1=[math]::Max(0,[math]::Min(1000,[int][math]::Round((($r.Bottom-$vy)/$sh)*1000))); ",
+            "                $k = \"$([int](($x0+$x1)/16))_$([int](($y0+$y1)/16))\"; ",
+            "                if($seen.Add($k)){ ",
+            "                  $out.Add([pscustomobject]@{name=$name.Trim();control_type=$ct;norm_rect=@($x0,$y0,$x1,$y1)}) ",
+            "                } ",
+            "              } ",
+            "            } ",
+            "          } ",
+            "        } ",
+            "        if($timer.ElapsedMilliseconds -lt $budgetMs){ ",
+            "          $child = $walker.GetFirstChild($el); $dc = 0; ",
+            "          while($null -ne $child -and $dc -lt 48 -and $q.Count -lt 400){ ",
+            "            $q.Enqueue($child); $dc++; ",
+            "            $child = $walker.GetNextSibling($child) ",
+            "          } ",
+            "        } ",
             "      }catch{} ",
             "    } ",
             "  }catch{} ",
@@ -448,14 +479,14 @@ impl UiaWorker {
             "    $seen = New-Object 'System.Collections.Generic.HashSet[string]'; ",
             "    $tbReserve = 24; ",
             "    $fgLim = [math]::Max(1, $lim - $tbReserve); ",
-            "    Collect-Uia $hwnd $fgLim $vx $vy $sw $sh $out $seen; ",
+            "    Collect-UiaBfs $hwnd $fgLim 1200 $vx $vy $sw $sh $out $seen; ",
             "    $fgCount = $out.Count; ",
             "    if('ParadoxUia.Native' -as [type]){ ",
             "      $tb = [ParadoxUia.Native]::FindWindowW('Shell_TrayWnd', $null); ",
-            "      if($tb -ne [IntPtr]::Zero -and $tb -ne $hwnd){ Collect-Uia $tb ([math]::Min($lim, $out.Count + $tbReserve)) $vx $vy $sw $sh $out $seen }; ",
+            "      if($tb -ne [IntPtr]::Zero -and $tb -ne $hwnd){ Collect-UiaBfs $tb ([math]::Min($lim, $out.Count + $tbReserve)) 800 $vx $vy $sw $sh $out $seen }; ",
             "      if($fgCount -lt 6 -and $out.Count -lt $lim){ ",
             "        $pm = [ParadoxUia.Native]::FindWindowW('Progman', $null); ",
-            "        if($pm -ne [IntPtr]::Zero -and $pm -ne $hwnd){ Collect-Uia $pm $lim $vx $vy $sw $sh $out $seen } ",
+            "        if($pm -ne [IntPtr]::Zero -and $pm -ne $hwnd){ Collect-UiaBfs $pm $lim 500 $vx $vy $sw $sh $out $seen } ",
             "      } ",
             "    }; ",
             "    $json = if($out.Count -eq 0){ '[]' } elseif($out.Count -eq 1){ '[' + ($out[0] | ConvertTo-Json -Compress) + ']' } else { $out | ConvertTo-Json -Compress }; ",
@@ -463,8 +494,9 @@ impl UiaWorker {
             "  }catch{ [Console]::Out.WriteLine('[]'); [Console]::Out.Flush() } ",
             "}"
         );
-        let mut child = Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        let encoded = encode_ps_utf16le_b64(script);
+        let mut child = Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -504,9 +536,9 @@ impl UiaWorker {
             return UiaQueryOutcome::BrokenPipe;
         }
         let timeout = if self.warm {
-            Duration::from_millis(2000)
+            Duration::from_millis(3200)
         } else {
-            Duration::from_millis(5000)
+            Duration::from_millis(6000)
         };
         match self.rx.recv_timeout(timeout) {
             Ok(Some(line)) => {

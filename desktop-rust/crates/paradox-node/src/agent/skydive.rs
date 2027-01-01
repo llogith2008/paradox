@@ -22,6 +22,10 @@ use crate::agent::action_guard::{
 use crate::agent::host_router::extract_app_from_goal;
 use crate::agent::router::TwoBrainRouter;
 use crate::agent::trace_log::TraceLogger;
+use crate::agent::verifier::{
+    build_coordinator_prompt, check_goal_satisfied_by_probes, collect_goal_probes,
+    parse_coordinator_json, should_run_coordinator_vlm,
+};
 use crate::agent::vlm_client::VisionTier;
 
 const VLM_MAX_W: u32 = 1280;
@@ -173,6 +177,46 @@ impl SkydiveCursorAgent {
         out
     }
 
+    fn extract_action_bodies(text: &str) -> Vec<String> {
+        let guillemet = Self::extract_ril_bodies(text);
+        if !guillemet.is_empty() {
+            return guillemet.into_iter().map(String::from).collect();
+        }
+        // Fallback: accept bare RIL lines when a model drops `«»` guillemets.
+        let mut out = Vec::new();
+        for raw in text.lines() {
+            let line = raw
+                .trim()
+                .trim_start_matches(['-', '*', '•', '`'])
+                .trim_end_matches('`')
+                .trim();
+            if line.is_empty() {
+                continue;
+            }
+            if parse_ril_command(line).is_some() {
+                out.push(line.to_string());
+                if out.len() >= 2 {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    fn app_shortcut_hint(active_win: &str, goal: &str) -> &'static str {
+        let aw = active_win.to_ascii_lowercase();
+        let g = goal.to_ascii_lowercase();
+        if aw.contains("apple music") || aw.contains("spotify") || g.contains("song") || g.contains("music") {
+            "\nApp shortcut hint: in Apple Music/Spotify, press «key ctrl+f» to focus search, «type! \"song\"», or «key space» to play/pause."
+        } else if aw.contains("whatsapp") || g.contains("whatsapp") {
+            "\nApp shortcut hint: in WhatsApp, press «key ctrl+f» to search chats, click the contact, then «type! \"message\"» to send ONCE."
+        } else if aw.contains("settings") {
+            "\nApp shortcut hint: in Windows Settings, press «key ctrl+f» to search settings directly."
+        } else {
+            ""
+        }
+    }
+
     fn parse_audit_json(text: &str) -> Option<(bool, String, String)> {
         let start = text.find('{')?;
         let end = text.rfind('}')?;
@@ -230,6 +274,7 @@ impl SkydiveCursorAgent {
         ui_hint: &str,
         committed_summary: &str,
         last_verdict: &str,
+        context_block: &str,
         history: &[StepRecord],
         stall_note: &str,
     ) -> String {
@@ -246,11 +291,23 @@ impl SkydiveCursorAgent {
         } else {
             format!("\nActive window: {active_window}")
         };
-        let ui_line = if ui_hint.is_empty() {
+        let has_ui = !ui_hint.is_empty();
+        let ui_line = if has_ui {
+            format!("\nDetected numbered UI boxes drawn on image ([id]Name@(x,y)): {ui_hint}")
+        } else {
+            "\nNOTE: UIA detected 0 boxes on this frame — DO NOT emit «click_id N»! Use raw «click x,y», «open App», «focus \"App\"», or keyboard shortcuts.".into()
+        };
+        let click_rule = if has_ui {
+            "2. Colored numbered boxes [N] are drawn on the screenshot. PREFER «click_id N», «dclick_id N», «open App», or «focus \"App\"» over raw x,y."
+        } else {
+            "2. No [N] boxes exist on this frame — use exact visual «click x,y», «open App», «focus \"App\"», or keyboard shortcuts («key ctrl+f», «key space»)."
+        };
+        let ctx_line = if context_block.trim().is_empty() {
             String::new()
         } else {
-            format!("\nDetected numbered UI boxes drawn on image ([id]Name@(x,y)): {ui_hint}")
+            format!("\nWorking memory:\n{context_block}")
         };
+        let shortcut_line = Self::app_shortcut_hint(active_window, goal);
         let committed_line = if committed_summary.is_empty() {
             String::new()
         } else {
@@ -268,16 +325,16 @@ impl SkydiveCursorAgent {
         };
         format!(
             "You are PARADOX Skydive, a local native Rust computer-use agent on {}.\n\
-             Screen {w}x{h} | step {step_idx}/{max_steps} | axes: x=0..1000 LEFT→RIGHT, y=0..1000 TOP→BOTTOM (smaller y is HIGHER){win_line}{ui_line}{committed_line}{verdict_line}\n\
+             Screen {w}x{h} | step {step_idx}/{max_steps} | axes: x=0..1000 LEFT→RIGHT, y=0..1000 TOP→BOTTOM (smaller y is HIGHER){win_line}{ui_line}{shortcut_line}{committed_line}{verdict_line}{ctx_line}\n\
              Goal: {goal}\n\
              Recent steps:\n{}{note_line}\n\n\
              STRICT EXECUTION RULES:\n\
              1. Reply with EXACTLY 1 PARADOX-RIL action per turn (multiple strokes allowed ONLY for «draw»/«drag»).\n\
-             2. Colored numbered boxes [N] are drawn on the screenshot. PREFER «click_id N», «dclick_id N», «open App», or «focus \"App\"» over raw x,y.\n\
-             3. If LAST ACTION VERDICT is NO_EFFECT, your previous click/action DID NOT WORK — do NOT blindly repeat it; adjust target or strategy.\n\
+             {click_rule}\n\
+             3. If LAST ACTION VERDICT is NO_EFFECT or FOCUS_ONLY, the button action did NOT complete — adapt your next click/shortcut.\n\
              4. NEVER press Enter or click Send after «type!», and NEVER re-type text listed under COMMITTED EFFECTS.\n\
              Commands: «click_id 9» «dclick_id 12» «click_ui \"Name\"» «click 500,300» «dclick 420,380» «drag 300,400 600,400» \
-             «draw 300,500 500,500 500,700 300,700 300,500» «type \"text\"» «type! \"text then Enter\"» «key ctrl+l» \
+             «draw 300,500 500,500 500,700 300,700 300,500» «type \"text\"» «type! \"text then Enter\"» «key ctrl+f» \
              «scroll down 3» «focus \"Paint\"» «open App Name» «done \"what is visibly confirmed\"»\n\
              Never output «done» in the same reply as actions.",
             std::env::consts::OS,
@@ -577,6 +634,25 @@ impl SkydiveCursorAgent {
         goal: &str,
         max_steps: usize,
         cancel: Arc<AtomicBool>,
+        on_progress: F,
+        on_overlay: G,
+    ) -> SkydiveReport
+    where
+        F: FnMut(String, usize, usize),
+        G: FnMut(OverlayEvent),
+    {
+        self.run_goal_with_context(goal, max_steps, cancel, "", None, on_progress, on_overlay)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_goal_with_context<F, G>(
+        &self,
+        goal: &str,
+        max_steps: usize,
+        cancel: Arc<AtomicBool>,
+        context_block: &str,
+        preferred_app: Option<&str>,
         mut on_progress: F,
         mut on_overlay: G,
     ) -> SkydiveReport
@@ -595,7 +671,9 @@ impl SkydiveCursorAgent {
         let mut active_win = self.active_window_label();
         let mut pre_launched = false;
 
-        if let Some(app_name) = extract_app_from_goal(goal) {
+        let target_app = extract_app_from_goal(goal)
+            .or_else(|| preferred_app.map(String::from));
+        if let Some(app_name) = target_app {
             if !Self::active_window_matches(&active_win, &app_name) {
                 if self.platform.focus_window(&app_name).is_ok() {
                     on_progress(format!("Pre-focus: \"{app_name}\""), 0, clamped);
@@ -622,6 +700,8 @@ impl SkydiveCursorAgent {
                 steps: Vec::new(),
             };
         }
+
+        let before_goal_probes = collect_goal_probes(goal).await;
 
         let mut frame = match self.platform.capture_screen() {
             Ok(f) => f,
@@ -694,6 +774,7 @@ impl SkydiveCursorAgent {
                 &Self::ui_hint(&elems),
                 &ledger.render_pinned_summary(),
                 &last_verdict_str,
+                context_block,
                 &history,
                 &stall_note,
             );
@@ -743,8 +824,8 @@ impl SkydiveCursorAgent {
 
             let mut actions = Vec::new();
             let mut done_claim: Option<String> = None;
-            for body in Self::extract_ril_bodies(&resp.text) {
-                if let Some(step) = parse_ril_command(body) {
+            for body in Self::extract_action_bodies(&resp.text) {
+                if let Some(step) = parse_ril_command(&body) {
                     if step.tool == "DONE" {
                         done_claim = Some(
                             step.args["summary"]
@@ -839,6 +920,16 @@ impl SkydiveCursorAgent {
             }
 
             if actions.is_empty() {
+                let preview: String = resp.text.chars().take(160).collect();
+                self.log(
+                    "parse_error",
+                    json!({"step": step_idx, "tier": tier.as_str(), "raw_reply": preview}),
+                );
+                on_progress(
+                    format!("Step {step_idx}/{clamped}: [PARSE_ERROR] retrying with Expert"),
+                    step_idx,
+                    clamped,
+                );
                 history.push(StepRecord {
                     step: step_idx,
                     tier: tier.as_str().into(),
@@ -851,9 +942,10 @@ impl SkydiveCursorAgent {
                     roi_pct: None,
                     latency_ms: resp.latency_ms,
                 });
+                stall_note = "Reply format invalid — reply with EXACTLY one action like «click 500,300», «key ctrl+f», or «type! \"text\"».".into();
                 escalate_next = true;
                 no_change_streak += 1;
-                if no_change_streak >= 3 {
+                if no_change_streak >= 4 {
                     break;
                 }
                 continue;
@@ -945,6 +1037,38 @@ impl SkydiveCursorAgent {
             }
 
             if let Some(err) = exec_err {
+                // Recover cleanly from invalid click_id hallucinations instead of aborting the whole task!
+                if err.starts_with("invalid click_id") && step_idx < clamped {
+                    self.log(
+                        "action_error",
+                        json!({"step": step_idx, "error": err, "uia_count": elems.len()}),
+                    );
+                    on_progress(
+                        format!("Step {step_idx}/{clamped}: [RECOVER] {err} (UIA={}) — switching to visual x,y", elems.len()),
+                        step_idx,
+                        clamped,
+                    );
+                    history.push(StepRecord {
+                        step: step_idx,
+                        tier: tier.as_str().into(),
+                        detail: err.clone(),
+                        changed: false,
+                        verdict: "INVALID_ID".into(),
+                        roi_pct: None,
+                        latency_ms: resp.latency_ms,
+                    });
+                    stall_note = format!(
+                        "ERROR: {err}. Available UIA boxes: {}. DO NOT use click_id above {} — use raw «click x,y» or keyboard shortcuts!",
+                        elems.len(),
+                        elems.len()
+                    );
+                    escalate_next = true;
+                    no_change_streak += 1;
+                    if no_change_streak >= 4 {
+                        break;
+                    }
+                    continue;
+                }
                 return SkydiveReport {
                     ok: false,
                     done: false,
@@ -1012,22 +1136,24 @@ impl SkydiveCursorAgent {
                 fast_steps += 1;
             }
 
+            // Stage-A parallel verification: overlap settle capture with zero-token OS probes.
             let mut diff = paradox_platform::ActionDiffReport {
                 global_changed_ratio: 0.0,
                 local_roi_ratio: last_click_norm.map(|_| 0.0),
                 changed_bbox_norm: None,
             };
-            if let Some((next_f, d)) = self
-                .settle_capture(
+            let (settle_res, after_probes) = tokio::join!(
+                self.settle_capture(
                     before_w,
                     before_h,
                     &before_rgb,
                     last_click_norm,
                     launched_or_committing,
                     &cancel,
-                )
-                .await
-            {
+                ),
+                collect_goal_probes(goal)
+            );
+            if let Some((next_f, d)) = settle_res {
                 frame = next_f;
                 diff = d;
             } else if cancel.load(Ordering::Acquire) {
@@ -1046,6 +1172,13 @@ impl SkydiveCursorAgent {
             elems = self.platform.inspect_ui(80).unwrap_or_default();
             active_win = self.active_window_label();
 
+            // Clicking away from the PARADOX window only focused the underlying app — do NOT count
+            // it as a completed button press or waste a Coordinator VLM call on it.
+            let focus_only = before_win.to_ascii_lowercase().contains("paradox")
+                && !active_win.to_ascii_lowercase().contains("paradox")
+                && !active_win.is_empty()
+                && diff.local_roi_ratio.unwrap_or(0.0) < 0.01;
+
             let verdict = verify_action_outcome(
                 &before_win,
                 &active_win,
@@ -1054,8 +1187,12 @@ impl SkydiveCursorAgent {
                 &diff,
                 last_click_norm.is_some(),
             );
-            let changed = verdict.succeeded();
-            let verdict_str = verdict.summary();
+            let changed = !focus_only && verdict.succeeded();
+            let verdict_str = if focus_only {
+                format!("FOCUS_ONLY (activated {active_win}; click target button next)")
+            } else {
+                verdict.summary()
+            };
             let roi_pct = diff.local_roi_ratio.map(|r| (r * 100.0).round() as u32);
             last_verdict_str = verdict_str.clone();
             last_diff_box = diff.changed_bbox_norm;
@@ -1063,6 +1200,11 @@ impl SkydiveCursorAgent {
             if changed {
                 changed_steps += 1;
                 no_change_streak = 0;
+            } else if focus_only {
+                // Keep streak clean on focus activation, just remind next step to click the control.
+                stall_note = format!(
+                    "Window '{active_win}' is NOW focused. Execute the actual button/shortcut for '{goal}'."
+                );
             } else {
                 no_change_streak += 1;
                 escalate_next = true;
@@ -1090,6 +1232,7 @@ impl SkydiveCursorAgent {
                     "raw_reply": resp.text.chars().take(240).collect::<String>(),
                     "executed": detail,
                     "verdict": verdict_str,
+                    "focus_only": focus_only,
                     "roi_pct": roi_pct,
                     "global_pct": (diff.global_changed_ratio * 100.0).round(),
                     "uia_count": elems.len(),
@@ -1102,46 +1245,93 @@ impl SkydiveCursorAgent {
                 tier: tier.as_str().into(),
                 detail: detail.clone(),
                 changed,
-                verdict: verdict_str,
+                verdict: verdict_str.clone(),
                 roi_pct,
                 latency_ms: resp.latency_ms,
             });
 
-            // Immediately verify irreversible commits (e.g. `type! "hi"` in WhatsApp) with Expert
-            // so the task finishes cleanly on send #1 instead of looping and sending 2-3x!
-            if committed_this_step {
-                if let Some((sent, obs, miss)) = self
-                    .verify_commit_on_screen(
-                        goal,
-                        &ledger.render_pinned_summary(),
-                        &frame,
-                        &active_win,
-                    )
+            // Zero-token OS goal completion check (e.g., SMTC Playing, wallpaper changed).
+            if let Some(done_msg) =
+                check_goal_satisfied_by_probes(goal, &before_goal_probes, &after_probes)
+            {
+                self.log(
+                    "probe_verified_done",
+                    json!({"step": step_idx, "summary": done_msg}),
+                );
+                return SkydiveReport {
+                    ok: true,
+                    done: true,
+                    cancelled: false,
+                    summary: done_msg,
+                    fast_steps,
+                    expert_steps,
+                    audit_passed: Some(true),
+                    steps: history,
+                };
+            }
+
+            // Stage-B Smart Coordinator VLM check: runs ONLY on commits or big visual changes
+            // on milestone goals (never wastes tokens on NO_EFFECT, FOCUS_ONLY, or routine clicks!).
+            if should_run_coordinator_vlm(goal, &verdict, &diff, committed_this_step, focus_only) {
+                let coord_prompt = build_coordinator_prompt(
+                    goal,
+                    &detail,
+                    &verdict_str,
+                    &active_win,
+                    &ledger.render_pinned_summary(),
+                );
+                let coord_jpeg = prepare_vlm_frame_with_diff_rgb(
+                    frame.width,
+                    frame.height,
+                    &frame.raw_rgb,
+                    &[],
+                    last_diff_box,
+                    VLM_MAX_W,
+                    VLM_MAX_H,
+                    VLM_JPEG_QUALITY,
+                )
+                .map(|(b, _, _)| b)
+                .unwrap_or_else(|_| frame.jpeg_bytes.clone());
+                if let Ok(c_resp) = self
+                    .router
+                    .analyze_image(&coord_prompt, &coord_jpeg, VisionTier::Expert)
                     .await
                 {
                     expert_steps += 1;
-                    self.log(
-                        "commit_check",
-                        json!({"step": step_idx, "sent": sent, "observed": obs, "missing": miss}),
-                    );
-                    if sent {
-                        return SkydiveReport {
-                            ok: true,
-                            done: true,
-                            cancelled: false,
-                            summary: if obs.is_empty() {
-                                format!("Verified committed: {detail}")
-                            } else {
-                                obs
-                            },
-                            fast_steps,
-                            expert_steps,
-                            audit_passed: Some(true),
-                            steps: history,
-                        };
+                    if let Some(cv) = parse_coordinator_json(&c_resp.text) {
+                        self.log(
+                            "coordinator_check",
+                            json!({
+                                "step": step_idx,
+                                "done": cv.done,
+                                "progressed": cv.progressed,
+                                "observed": cv.observed,
+                                "next_hint": cv.next_hint,
+                            }),
+                        );
+                        if cv.done {
+                            return SkydiveReport {
+                                ok: true,
+                                done: true,
+                                cancelled: false,
+                                summary: if cv.observed.is_empty() {
+                                    format!("Verified completed: {detail}")
+                                } else {
+                                    cv.observed
+                                },
+                                fast_steps,
+                                expert_steps,
+                                audit_passed: Some(true),
+                                steps: history,
+                            };
+                        }
+                        if !cv.next_hint.is_empty() {
+                            stall_note = format!(
+                                "COORDINATOR HINT: {} ({})",
+                                cv.next_hint, cv.observed
+                            );
+                        }
                     }
-                    stall_note = format!("COMMIT NOT CONFIRMED: {obs} {miss}");
-                    escalate_next = true;
                 }
             }
 
@@ -1513,5 +1703,45 @@ mod tests {
         assert!(report.cancelled);
         assert!(!report.done);
         assert!(report.steps.is_empty());
+    }
+
+    #[tokio::test]
+    async fn skydive_recovers_from_invalid_click_id_accepts_bare_ril_and_coordinates_done() {
+        let mock = Arc::new(ChangingFramePlatform {
+            inner: MockPlatform::new(100, 100),
+            click_count: Mutex::new(0),
+        });
+        let vlm = Arc::new(ScriptedVlm::new(vec![
+            // Step 1: hallucinates click_id [7] even though UIA returned 0 boxes -> must RECOVER, not abort!
+            "«click_id 7»",
+            // Step 2: drops guillemets (`click 499,39`) -> fallback bare-RIL parser executes it!
+            "click 499,39",
+            // Stage-B Coordinator sees big ROI change on a "play tamil song" goal -> confirms DONE!
+            "{\"done\":true,\"progressed\":true,\"observed\":\"One Name song playing with Pause icon\",\"next_hint\":\"\"}",
+        ]));
+        let router = Arc::new(TwoBrainRouter::new(
+            Arc::clone(&vlm) as Arc<dyn VlmBackend>,
+            None,
+            None,
+        ));
+        let agent = SkydiveCursorAgent::new(mock, router);
+        let report = agent
+            .run_goal_with_context(
+                "play tamil song",
+                6,
+                Arc::new(AtomicBool::new(false)),
+                "Last active app: Apple Music",
+                Some("Apple Music"),
+                |_, _, _| {},
+                |_| {},
+            )
+            .await;
+        assert!(report.done, "expected recovered run to finish done: {report:?}");
+        assert!(report.summary.contains("One Name"));
+        let p0 = &vlm.prompts.lock().unwrap()[0];
+        assert!(p0.contains("DO NOT emit «click_id N»"), "missing 0-UIA warning: {p0}");
+        assert!(p0.contains("Last active app: Apple Music"), "missing memory block: {p0}");
+        let p1 = &vlm.prompts.lock().unwrap()[1];
+        assert!(p1.contains("invalid click_id [7]"), "missing recovery error note: {p1}");
     }
 }

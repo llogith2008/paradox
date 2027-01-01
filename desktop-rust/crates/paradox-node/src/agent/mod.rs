@@ -12,6 +12,7 @@
 pub mod action_guard;
 pub mod forge;
 pub mod host_router;
+pub mod memory;
 pub mod model_vault;
 pub mod policy;
 pub mod router;
@@ -20,6 +21,7 @@ pub mod sys_control;
 pub mod task_planner;
 pub mod tinyasr;
 pub mod trace_log;
+pub mod verifier;
 pub mod vlm_client;
 pub mod voice;
 
@@ -39,6 +41,7 @@ pub use host_router::{
     extract_app_from_goal, looks_actionable, resolve_retry_goal, route_host_intent,
     strip_conversational_prefix, HostAction, MediaAction, VolumeAction,
 };
+pub use memory::{default_memory_path, ContextualRewrite, MemoryStore, TaskDomain, TurnMemory};
 pub use model_vault::{
     default_model_vault_path, validate_model_url, ModelEndpointConfig, ModelVaultConfig,
     ProviderKind,
@@ -55,6 +58,11 @@ pub use tinyasr::{
     parse_tinyasr_output, transcribe_wav_local, TinyAsrPack, TinyAsrStatus,
 };
 pub use trace_log::{default_log_dir, redact_secrets, TraceLogger};
+pub use verifier::{
+    build_coordinator_prompt, check_goal_satisfied_by_probes, collect_goal_probes,
+    goal_wants_coordinator, parse_coordinator_json, probe_brightness_pct, probe_media_state,
+    probe_wallpaper_path, should_run_coordinator_vlm, CoordinatorVerdict, OsProbeSnapshot,
+};
 pub use vlm_client::{HttpVlmClient, VisionTier, VlmBackend, VlmResponse};
 pub use voice::{
     clean_text_for_tts, contains_tamil_script, detect_local_tts, is_voice_stop_phrase, LocalTts,
@@ -91,6 +99,12 @@ pub fn looks_like_hallucinated_action(text: &str) -> bool {
         "saved to the desktop as",
         "the volume has been increased",
         "volume has been set to",
+        "brightness set to",
+        "brightness has been",
+        "wallpaper changed",
+        "wallpaper has been",
+        "wmisetbrightness",
+        "set-wallpaper",
         "i've clicked on",
         "i have clicked on",
         "i have successfully completed the task",
@@ -212,6 +226,7 @@ pub struct LocalAgent {
     policy: Mutex<CommandPolicy>,
     forge: Arc<ToolForge>,
     logger: Arc<TraceLogger>,
+    memory: Mutex<MemoryStore>,
     cancel_flag: Arc<AtomicBool>,
     forge_dirty: AtomicBool,
     history: Mutex<Vec<(String, String)>>,
@@ -231,11 +246,17 @@ impl LocalAgent {
             policy: Mutex::new(CommandPolicy::new(policy_mode)),
             forge,
             logger: Arc::new(TraceLogger::new(default_log_dir())),
+            memory: Mutex::new(MemoryStore::load_default()),
             cancel_flag: Arc::new(AtomicBool::new(false)),
             forge_dirty: AtomicBool::new(false),
             history: Mutex::new(Vec::new()),
             recent_user_msgs: Mutex::new(Vec::new()),
         }
+    }
+
+    pub fn with_memory(mut self, store: MemoryStore) -> Self {
+        self.memory = Mutex::new(store);
+        self
     }
 
     pub fn with_logger(mut self, logger: Arc<TraceLogger>) -> Self {
@@ -528,22 +549,101 @@ impl LocalAgent {
         F: FnMut(String, usize, usize),
         G: FnMut(OverlayEvent),
     {
-        let recent_users = self
+        // 1. Direct local memory commands ("remember that ...", "what did you just do", "forget ...").
+        if let Some(mem_reply) = self
+            .memory
+            .lock()
+            .ok()
+            .and_then(|mut m| m.handle_memory_command(message))
+        {
+            return LocalTurnOutcome::Reply(mem_reply);
+        }
+
+        // 2. Context-aware follow-up resolution ("to full", "reduce to 15", "still not reduced", "play tamil song").
+        let (rewrite, mem_context, mem_recent) = self
+            .memory
+            .lock()
+            .map(|m| {
+                (
+                    m.resolve_follow_up(message),
+                    m.render_context_block(),
+                    m.recent_user_messages(),
+                )
+            })
+            .unwrap_or_else(|_| {
+                (
+                    ContextualRewrite {
+                        prompt: message.trim().to_string(),
+                        injected_app: None,
+                        recheck_domain: None,
+                    },
+                    String::new(),
+                    Vec::new(),
+                )
+            });
+
+        // Handle "still now it is not reduced" / "not changed" complaints with real OS readback!
+        if let Some(domain) = rewrite.recheck_domain {
+            let reply = match domain {
+                TaskDomain::Brightness => {
+                    let target = self
+                        .memory
+                        .lock()
+                        .ok()
+                        .and_then(|m| m.last_brightness_target());
+                    let actual = probe_brightness_pct();
+                    match (target, actual) {
+                        (Some(t), Some(a)) if (t as i32 - a as i32).abs() > 5 => {
+                            let fix = execute_system_command(
+                                &SystemCommand::BrightnessSet(t),
+                                &self.platform,
+                            );
+                            format!("Hardware readback showed {a}% (expected {t}%). Retried: {fix}")
+                        }
+                        (Some(t), Some(a)) => format!(
+                            "Verified from Windows WMI hardware readback: brightness IS currently {a}% (last requested {t}%). If it still looks bright, check adaptive brightness / GPU Vari-Bright or external monitor OSD."
+                        ),
+                        (_, Some(a)) => format!("Current hardware brightness readback: {a}%."),
+                        _ => "Could not read hardware brightness (external monitor or unsupported driver).".into(),
+                    }
+                }
+                TaskDomain::Wallpaper => match probe_wallpaper_path() {
+                    Some(wp) => format!("Current wallpaper readback: '{wp}'."),
+                    None => "Could not read active wallpaper path.".into(),
+                },
+                _ => "Rechecked latest state — please specify the exact value you want (e.g. 'set volume to 50%').".into(),
+            };
+            if let Ok(mut m) = self.memory.lock() {
+                m.record_turn(message, "RecheckReadback", domain, None, true, &reply);
+            }
+            return LocalTurnOutcome::Reply(reply);
+        }
+
+        let effective_msg = rewrite.prompt.as_str();
+        let injected_app = rewrite.injected_app;
+
+        let mut recent_users = self
             .recent_user_msgs
             .lock()
             .map(|v| v.clone())
             .unwrap_or_default();
-        let mut action = route_host_intent(message, &recent_users);
-        if matches!(action, HostAction::Chat) && looks_actionable(message) {
-            if let Some(routed) = self.classify_intent_llm(message).await {
+        if recent_users.is_empty() {
+            recent_users = mem_recent;
+        }
+        let mut action = route_host_intent(effective_msg, &recent_users);
+        if matches!(action, HostAction::Chat) && looks_actionable(effective_msg) {
+            if let Some(routed) = self.classify_intent_llm(effective_msg).await {
                 action = routed;
             }
         }
+        let route_str = format!("{action:?}");
         self.logger.record(
             "chat_turn",
             json!({
                 "message": message.chars().take(400).collect::<String>(),
-                "route": format!("{action:?}"),
+                "effective": effective_msg.chars().take(400).collect::<String>(),
+                "injected_app": injected_app,
+                "route": route_str,
             }),
         );
         if let Ok(mut u) = self.recent_user_msgs.lock() {
@@ -555,26 +655,96 @@ impl LocalAgent {
         }
 
         let mut store_in_history = true;
+        let mut mem_domain = TaskDomain::Chat;
+        let mut mem_app: Option<String> = None;
+        let mut mem_ok = true;
+
         let reply = match action {
-            HostAction::SwitchWindow(title) => match self.platform.focus_window(&title) {
-                Ok(win) => format!("Switched to '{}' ({}).", win.title, win.app),
-                Err(e) => format!("Could not switch to '{title}': {e}"),
-            },
-            HostAction::OpenUrl(url) => match self.platform.open_app(&url) {
-                Ok(_) => format!("Opened {url} directly in your browser."),
-                Err(e) => format!("Could not open {url}: {e}"),
-            },
-            HostAction::OpenApp(app) => match self.platform.open_app(&app) {
-                Ok(launched) => format!("Opened '{launched}' natively."),
-                Err(e) => format!("Could not open '{app}': {e}"),
-            },
-            HostAction::OpenSettings(uri) => match self.platform.open_app(&uri) {
-                Ok(_) => format!("Opened {uri}."),
-                Err(e) => format!("Could not open Settings ({uri}): {e}"),
-            },
-            HostAction::SystemVolume(vol) => self.apply_volume_action(vol),
-            HostAction::MediaKey(media) => self.apply_media_action(media),
+            HostAction::SwitchWindow(title) => {
+                mem_domain = TaskDomain::App;
+                mem_app = Some(title.clone());
+                match self.platform.focus_window(&title) {
+                    Ok(win) => {
+                        mem_app = Some(win.title.clone());
+                        format!("Switched to '{}' ({}).", win.title, win.app)
+                    }
+                    Err(e) => {
+                        mem_ok = false;
+                        format!("Could not switch to '{title}': {e}")
+                    }
+                }
+            }
+            HostAction::OpenUrl(url) => {
+                mem_domain = TaskDomain::App;
+                match self.platform.open_app(&url) {
+                    Ok(_) => format!("Opened {url} directly in your browser."),
+                    Err(e) => {
+                        mem_ok = false;
+                        format!("Could not open {url}: {e}")
+                    }
+                }
+            }
+            HostAction::OpenApp(app) => {
+                mem_domain = TaskDomain::App;
+                mem_app = Some(app.clone());
+                match self.platform.open_app(&app) {
+                    Ok(launched) => format!("Opened '{launched}' natively."),
+                    Err(e) => {
+                        mem_ok = false;
+                        format!("Could not open '{app}': {e}")
+                    }
+                }
+            }
+            HostAction::OpenSettings(uri) => {
+                mem_domain = TaskDomain::Settings;
+                mem_app = Some("Settings".into());
+                if let Ok(mut m) = self.memory.lock() {
+                    m.set_last_settings_pane(&uri);
+                }
+                match self.platform.open_app(&uri) {
+                    Ok(_) => format!("Opened {uri}."),
+                    Err(e) => {
+                        mem_ok = false;
+                        format!("Could not open Settings ({uri}): {e}")
+                    }
+                }
+            }
+            HostAction::SystemVolume(vol) => {
+                mem_domain = TaskDomain::Volume;
+                if let Ok(mut m) = self.memory.lock() {
+                    let pct = match vol {
+                        VolumeAction::Max => Some(100),
+                        VolumeAction::Mute => Some(0),
+                        VolumeAction::SetPercent(p) => Some(p),
+                        _ => None,
+                    };
+                    if let Some(p) = pct {
+                        m.set_volume_target(p);
+                    }
+                }
+                self.apply_volume_action(vol)
+            }
+            HostAction::MediaKey(media) => {
+                mem_domain = TaskDomain::Media;
+                self.apply_media_action(media)
+            }
             HostAction::SystemControl(cmd) => {
+                mem_domain = match &cmd {
+                    SystemCommand::BrightnessUp
+                    | SystemCommand::BrightnessDown
+                    | SystemCommand::BrightnessSet(_)
+                    | SystemCommand::GetBrightness => TaskDomain::Brightness,
+                    SystemCommand::SetWallpaper(_) => {
+                        mem_app = Some("Settings".into());
+                        TaskDomain::Wallpaper
+                    }
+                    _ => TaskDomain::Settings,
+                };
+                if let SystemCommand::BrightnessSet(pct) = &cmd {
+                    if let Ok(mut m) = self.memory.lock() {
+                        m.set_brightness_target(*pct);
+                    }
+                }
                 if let Some((confirm_cmd, reason)) = cmd.requires_confirmation() {
                     if self.policy_mode() != CommandPolicyMode::TrustedSession {
                         return LocalTurnOutcome::NeedsCommandApproval {
@@ -584,10 +754,32 @@ impl LocalAgent {
                     }
                     self.run_terminal_confirmed(confirm_cmd)
                 } else {
-                    execute_system_command(&cmd, &self.platform)
+                    let out = execute_system_command(&cmd, &self.platform);
+                    if out.starts_with("Could not ") || out.contains("failed") || out.contains("unsupported") {
+                        mem_ok = false;
+                    }
+                    if matches!(cmd, SystemCommand::BrightnessUp | SystemCommand::BrightnessDown) {
+                        if let Some(idx) = out.find('%') {
+                            let digits: String = out[..idx]
+                                .chars()
+                                .rev()
+                                .take_while(|c| c.is_ascii_digit())
+                                .collect::<String>()
+                                .chars()
+                                .rev()
+                                .collect();
+                            if let Ok(p) = digits.parse::<u8>() {
+                                if let Ok(mut m) = self.memory.lock() {
+                                    m.set_brightness_target(p);
+                                }
+                            }
+                        }
+                    }
+                    out
                 }
             }
             HostAction::RunTerminal(cmd) => {
+                mem_domain = TaskDomain::Terminal;
                 let decision = self
                     .policy
                     .lock()
@@ -598,7 +790,10 @@ impl LocalAgent {
                     });
                 match decision {
                     PolicyDecision::Allow { .. } => self.run_terminal_confirmed(&cmd),
-                    PolicyDecision::Block { reason, .. } => format!("Blocked: {reason}"),
+                    PolicyDecision::Block { reason, .. } => {
+                        mem_ok = false;
+                        format!("Blocked: {reason}")
+                    }
                     PolicyDecision::Confirm { reason, .. } => {
                         return LocalTurnOutcome::NeedsCommandApproval {
                             command: cmd,
@@ -607,24 +802,35 @@ impl LocalAgent {
                     }
                 }
             }
-            HostAction::ForgeCreate(spec) => self.run_forge_create(&spec).await,
-            HostAction::ForgeRun { name, input_json } => self.run_forge_exec(&name, &input_json),
+            HostAction::ForgeCreate(spec) => {
+                mem_domain = TaskDomain::Forge;
+                self.run_forge_create(&spec).await
+            }
+            HostAction::ForgeRun { name, input_json } => {
+                mem_domain = TaskDomain::Forge;
+                self.run_forge_exec(&name, &input_json)
+            }
             HostAction::GuiCursor(goal) => {
                 store_in_history = false;
+                mem_domain = TaskDomain::App;
+                mem_app = extract_app_from_goal(&goal).or_else(|| injected_app.clone());
                 let skydive = SkydiveCursorAgent::new(
                     Arc::clone(&self.platform),
                     Arc::clone(&self.router),
                 )
                 .with_logger(Arc::clone(&self.logger));
                 let report = skydive
-                    .run_goal_with_hooks(
+                    .run_goal_with_context(
                         &goal,
                         16,
                         Arc::clone(&self.cancel_flag),
+                        &mem_context,
+                        injected_app.as_deref(),
                         &mut *on_progress,
                         &mut *on_overlay,
                     )
                     .await;
+                mem_ok = report.ok && report.done;
                 self.logger.record(
                     "skydive_finish",
                     json!({
@@ -654,12 +860,17 @@ impl LocalAgent {
                     let drop_n = hist.len() - 16;
                     hist.drain(0..drop_n);
                 }
+                let ctx_section = if mem_context.trim().is_empty() {
+                    String::new()
+                } else {
+                    format!("\n\nVERIFIED WORKING MEMORY:\n{mem_context}")
+                };
                 let sys = format!(
                     "You are PARADOX, a local desktop assistant running on {} ({}).\n\
                      STRICT RULES:\n\
-                     1. This is a TEXT-ONLY reply — NO screen capture, cursor, click, draw, file-save, or volume tool ran in this turn.\n\
-                     2. NEVER pretend you see the screen, NEVER narrate fake steps, NEVER say a drawing/file/volume change succeeded, NEVER output `(fast=...` or recommend Siri/macOS shortcuts on Windows.\n\
-                     3. Keep answers concise (<= 4 sentences).",
+                     1. This is a TEXT-ONLY reply — NO screen capture, cursor, click, draw, file-save, brightness, wallpaper, or volume tool ran in this turn.\n\
+                     2. NEVER pretend you see the screen, NEVER narrate fake steps, NEVER say a drawing/file/volume/brightness/wallpaper change succeeded, NEVER output `(fast=...` or recommend Siri/macOS shortcuts on Windows.\n\
+                     3. Keep answers concise (<= 4 sentences).{ctx_section}",
                     friendly_os_name(),
                     std::env::consts::ARCH
                 );
@@ -671,22 +882,35 @@ impl LocalAgent {
                     Ok(r) => {
                         if looks_like_hallucinated_action(&r.text) {
                             store_in_history = false;
+                            mem_ok = false;
                             self.logger.record(
                                 "hallucination_blocked",
                                 json!({"raw_reply": r.text.chars().take(400).collect::<String>()}),
                             );
-                            "No desktop action ran for that message (it entered text chat). Try phrasing it directly like 'open ms paint and draw a smiley emoji' or 'volume max' so PARADOX executes it natively.".into()
+                            "No desktop action ran for that message (it entered text chat). Try phrasing it directly like 'set brightness to 15%' or 'open ms paint and draw a smiley emoji' so PARADOX executes it natively.".into()
                         } else {
                             r.text
                         }
                     }
                     Err(e) => {
                         store_in_history = false;
+                        mem_ok = false;
                         format!("Local model error: {e}")
                     }
                 }
             }
         };
+
+        if let Ok(mut m) = self.memory.lock() {
+            m.record_turn(
+                message,
+                &route_str,
+                mem_domain,
+                mem_app,
+                mem_ok,
+                &sanitize_history_reply(&reply),
+            );
+        }
 
         if store_in_history {
             let clean_reply = sanitize_history_reply(&reply);
@@ -765,7 +989,13 @@ impl LocalAgent {
                     let failed = msg.starts_with("Could not ")
                         || msg.starts_with("Blocked: ")
                         || msg.starts_with("Terminal error:")
-                        || msg.starts_with("Local model error:");
+                        || msg.starts_with("Local model error:")
+                        || msg.starts_with("invalid click_id")
+                        || msg.starts_with("vision error:")
+                        || msg.starts_with("capture failed:")
+                        || msg.starts_with("[INCOMPLETE]")
+                        || msg.starts_with("Stopped repeat-click loop")
+                        || msg.contains("without confirmed completion");
                     let outcome = if self.cancel_flag.load(Ordering::Acquire) && msg.contains("Stopped") {
                         SubTaskOutcome::Cancelled
                     } else if failed {
@@ -894,7 +1124,13 @@ mod tests {
         let router = Arc::new(TwoBrainRouter::new(backend, None, None));
         let dir = std::env::temp_dir().join(format!("paradox-agent-test-{}", uuid::Uuid::new_v4()));
         let forge = Arc::new(ToolForge::new(dir.clone(), vec![ToolCapability::FsRead]));
-        let agent = LocalAgent::new(Arc::clone(&mock) as Arc<dyn PlatformBackend>, router, CommandPolicyMode::AutonomousSafe, forge);
+        let agent = LocalAgent::new(
+            Arc::clone(&mock) as Arc<dyn PlatformBackend>,
+            router,
+            CommandPolicyMode::AutonomousSafe,
+            forge,
+        )
+        .with_memory(MemoryStore::load(dir.join("memory.json")));
 
         // Native volume max presses volume_up without touching VLM!
         let out = agent.handle_chat("increse the volume to full", |_, _, _| {}).await;
@@ -932,7 +1168,8 @@ mod tests {
             router,
             CommandPolicyMode::AutonomousSafe,
             forge,
-        );
+        )
+        .with_memory(MemoryStore::load(dir.join("memory.json")));
 
         let mut progress = Vec::new();
         let out = agent
@@ -976,6 +1213,21 @@ mod tests {
         let p: Arc<dyn PlatformBackend> = Arc::clone(&mock) as Arc<dyn PlatformBackend>;
         assert!(execute_offline_host_action(&p, &HostAction::SystemControl(SystemCommand::WindowSnap(SnapDir::Right))).is_some());
         assert!(execute_offline_host_action(&p, &HostAction::SystemControl(SystemCommand::Sleep)).is_none());
+
+        // Regression: brightness/wallpaper hallucinations must be blocked in plain Chat.
+        assert!(looks_like_hallucinated_action("Brightness set to 100%."));
+        assert!(looks_like_hallucinated_action("Wallpaper changed to tuf.jpg"));
+        assert!(looks_like_hallucinated_action("$m.WmiSetBrightness(1, 15)"));
+
+        // Persistent memory commands work directly.
+        match agent.handle_chat("remember that music app is Apple Music", |_, _, _| {}).await {
+            LocalTurnOutcome::Reply(msg) => assert!(msg.contains("Saved to local memory")),
+            _ => panic!("expected memory confirmation"),
+        }
+        match agent.handle_chat("show memory", |_, _, _| {}).await {
+            LocalTurnOutcome::Reply(msg) => assert!(msg.contains("Apple Music")),
+            _ => panic!("expected memory listing"),
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

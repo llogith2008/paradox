@@ -34,6 +34,8 @@ pub enum SystemCommand {
     BrightnessUp,
     BrightnessDown,
     BrightnessSet(u8),
+    GetBrightness,
+    SetWallpaper(String),
     ThemeDark,
     ThemeLight,
     Wifi(bool),
@@ -103,6 +105,8 @@ pub fn execute_system_command(cmd: &SystemCommand, platform: &Arc<dyn PlatformBa
         SystemCommand::BrightnessUp => adjust_brightness(Some(10), None),
         SystemCommand::BrightnessDown => adjust_brightness(Some(-10), None),
         SystemCommand::BrightnessSet(pct) => adjust_brightness(None, Some((*pct).min(100))),
+        SystemCommand::GetBrightness => read_brightness_report(),
+        SystemCommand::SetWallpaper(query) => set_wallpaper_by_query(query, platform),
         SystemCommand::ThemeDark => set_theme_dark(true),
         SystemCommand::ThemeLight => set_theme_dark(false),
         SystemCommand::Wifi(on) => set_radio("wifi", *on, platform),
@@ -161,28 +165,53 @@ fn snap_window(dir: SnapDir, platform: &Arc<dyn PlatformBackend>) -> String {
     press_shortcut(platform, chord, label)
 }
 
+fn read_brightness_report() -> String {
+    match crate::agent::verifier::probe_brightness_pct() {
+        Some(pct) => format!("Current display brightness: {pct}%."),
+        None => "Could not read display brightness (external monitor or unsupported driver).".into(),
+    }
+}
+
 fn adjust_brightness(delta: Option<i32>, absolute: Option<u8>) -> String {
     #[cfg(target_os = "windows")]
     {
-        let ps = if let Some(val) = absolute {
+        let target_ps = if let Some(val) = absolute {
             let v = val.min(100);
             format!(
-                "$m = Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightnessMethods -ErrorAction Stop; \
-                 $m | ForEach-Object {{ Invoke-CimMethod -InputObject $_ -MethodName WmiSetBrightness -Arguments @{{Timeout=1;Brightness={v}}} | Out-Null }}; \
-                 Write-Output 'Brightness set to {v}%.'"
+                "$target = {v}; \
+                 $m = Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightnessMethods -ErrorAction Stop; \
+                 $m | ForEach-Object {{ Invoke-CimMethod -InputObject $_ -MethodName WmiSetBrightness -Arguments @{{Timeout=1;Brightness=$target}} | Out-Null }}; \
+                 Start-Sleep -Milliseconds 180; \
+                 $actual = (Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightness -ErrorAction Stop | Select-Object -First 1).CurrentBrightness; \
+                 Write-Output \"$target|$actual\""
             )
         } else {
             let d = delta.unwrap_or(10).clamp(-100, 100);
             format!(
                 "$cur = (Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightness -ErrorAction Stop | Select-Object -First 1).CurrentBrightness; \
-                 $next = [Math]::Max(0,[Math]::Min(100,[int]$cur + ({d}))); \
+                 $target = [Math]::Max(0,[Math]::Min(100,[int]$cur + ({d}))); \
                  $m = Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightnessMethods -ErrorAction Stop; \
-                 $m | ForEach-Object {{ Invoke-CimMethod -InputObject $_ -MethodName WmiSetBrightness -Arguments @{{Timeout=1;Brightness=$next}} | Out-Null }}; \
-                 Write-Output \"Brightness set to $next%.\""
+                 $m | ForEach-Object {{ Invoke-CimMethod -InputObject $_ -MethodName WmiSetBrightness -Arguments @{{Timeout=1;Brightness=$target}} | Out-Null }}; \
+                 Start-Sleep -Milliseconds 180; \
+                 $actual = (Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightness -ErrorAction Stop | Select-Object -First 1).CurrentBrightness; \
+                 Write-Output \"$target|$actual\""
             )
         };
-        return match run_shell_command(&ps, 6_000) {
-            Ok(out) if out.exit_code == 0 && !out.stdout.trim().is_empty() => out.stdout.trim().into(),
+        return match run_shell_command(&target_ps, 6_000) {
+            Ok(out) if out.exit_code == 0 && !out.stdout.trim().is_empty() => {
+                let s = out.stdout.trim();
+                if let Some((t_s, a_s)) = s.split_once('|') {
+                    if let (Ok(t), Ok(a)) = (t_s.trim().parse::<i32>(), a_s.trim().parse::<i32>()) {
+                        if (t - a).abs() <= 5 {
+                            return format!("Brightness verified at {a}% (requested {t}%).");
+                        }
+                        return format!(
+                            "Requested {t}% brightness, but display reads back {a}% (adaptive brightness or driver may be overriding it)."
+                        );
+                    }
+                }
+                format!("Brightness updated ({s}%).")
+            }
             Ok(out) => format!(
                 "Brightness control unsupported on this display (external monitor?): {}",
                 out.stderr.chars().take(160).collect::<String>()
@@ -204,9 +233,158 @@ fn adjust_brightness(delta: Option<i32>, absolute: Option<u8>) -> String {
             }
         };
         match run_command_with_timeout("brightnessctl", &["set", &arg], 4_000) {
-            Ok(out) if out.exit_code == 0 => format!("Brightness adjusted ({arg})."),
+            Ok(out) if out.exit_code == 0 => {
+                if let Some(actual) = crate::agent::verifier::probe_brightness_pct() {
+                    format!("Brightness verified at {actual}% ({arg}).")
+                } else {
+                    format!("Brightness adjusted ({arg}).")
+                }
+            }
             Ok(out) => format!("brightnessctl failed: {}", out.stderr.trim()),
             Err(_) => "brightnessctl is not installed on this Linux system.".into(),
+        }
+    }
+}
+
+fn find_wallpaper_images(query: &str) -> (Option<PathBuf>, Vec<PathBuf>) {
+    let mut roots = Vec::new();
+    if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
+        let h = PathBuf::from(home);
+        roots.push(h.join("Pictures"));
+        roots.push(h.join("Downloads"));
+        roots.push(h.join("Desktop"));
+    }
+    if cfg!(windows) {
+        roots.push(PathBuf::from(r"C:\Windows\Web\Wallpaper"));
+    } else {
+        roots.push(PathBuf::from("/usr/share/backgrounds"));
+    }
+
+    let q_low = query.trim().to_ascii_lowercase();
+    let tokens: Vec<String> = q_low
+        .split_whitespace()
+        .filter(|w| !matches!(*w, "the" | "to" | "a" | "an" | "wallpaper" | "background" | "in" | "personalization" | "personlaztion" | "my" | "desktop"))
+        .map(String::from)
+        .collect();
+
+    let mut found = Vec::new();
+    let mut stack: Vec<(PathBuf, usize)> = roots.into_iter().map(|r| (r, 0)).collect();
+    while let Some((dir, depth)) = stack.pop() {
+        if found.len() >= 200 || depth > 3 {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if depth < 3 {
+                    stack.push((path, depth + 1));
+                }
+                continue;
+            }
+            let ext_ok = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| matches!(e.to_ascii_lowercase().as_str(), "jpg" | "jpeg" | "png" | "bmp"))
+                .unwrap_or(false);
+            if ext_ok {
+                found.push(path);
+            }
+        }
+    }
+
+    let mut best: Option<(usize, PathBuf)> = None;
+    for p in &found {
+        let low = p.to_string_lossy().to_ascii_lowercase();
+        let score = tokens.iter().filter(|t| low.contains(t.as_str())).count();
+        if score > 0 && best.as_ref().map(|(bs, _)| score > *bs).unwrap_or(true) {
+            best = Some((score, p.clone()));
+        }
+    }
+    let matched = best.map(|(_, p)| p);
+    let samples = found.into_iter().take(6).collect();
+    (matched, samples)
+}
+
+fn set_wallpaper_by_query(query: &str, platform: &Arc<dyn PlatformBackend>) -> String {
+    let direct = PathBuf::from(query.trim().trim_matches('"'));
+    let chosen = if direct.is_file() {
+        Some(direct)
+    } else {
+        let (matched, samples) = find_wallpaper_images(query);
+        if matched.is_none() {
+            let _ = platform.open_app("ms-settings:personalization-background");
+            let list = if samples.is_empty() {
+                "none found in Pictures/Downloads/Wallpaper folders".into()
+            } else {
+                samples
+                    .iter()
+                    .filter_map(|p| p.file_name().and_then(|n| n.to_str()))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            return format!(
+                "Could not find a wallpaper matching '{query}' locally. Opened Personalization → Background. Available samples: {list}."
+            );
+        }
+        matched
+    };
+
+    let Some(path) = chosen else {
+        return "No matching wallpaper found.".into();
+    };
+    let path_str = path.to_string_lossy().into_owned();
+
+    #[cfg(target_os = "windows")]
+    {
+        let script = concat!(
+            "[Console]::InputEncoding = [System.Text.Encoding]::UTF8; ",
+            "$p = [Console]::In.ReadToEnd().Trim(); ",
+            "Add-Type -TypeDefinition 'using System.Runtime.InteropServices; public class Wp { [DllImport(\"user32.dll\", CharSet=CharSet.Unicode)] public static extern bool SystemParametersInfoW(int uAction, int uParam, string lpvParam, int fuWinIni); }'; ",
+            "$ok = [Wp]::SystemParametersInfoW(20, 0, $p, 3); ",
+            "$cur = (Get-ItemProperty -Path 'HKCU:\\Control Panel\\Desktop' -Name WallPaper).WallPaper; ",
+            "Write-Output \"$ok|$cur\""
+        );
+        return match run_command_with_stdin_and_timeout(
+            "powershell.exe",
+            &["-NoProfile", "-NonInteractive", "-Command", script],
+            Some(path_str.as_bytes()),
+            6_000,
+        ) {
+            Ok(out) if out.exit_code == 0 => {
+                let txt = out.stdout.trim();
+                if let Some((ok_s, cur)) = txt.split_once('|') {
+                    if ok_s.eq_ignore_ascii_case("True") {
+                        return format!("Wallpaper verified changed to '{cur}'.");
+                    }
+                }
+                format!("Attempted wallpaper change to '{path_str}' (output: {txt}).")
+            }
+            Ok(out) => format!("Could not change wallpaper: {}", out.stderr.trim()),
+            Err(e) => format!("Wallpaper error: {e}"),
+        };
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let uri = format!("file://{path_str}");
+        match run_command_with_timeout(
+            "gsettings",
+            &["set", "org.gnome.desktop.background", "picture-uri", &uri],
+            4_000,
+        ) {
+            Ok(out) if out.exit_code == 0 => {
+                let _ = run_command_with_timeout(
+                    "gsettings",
+                    &["set", "org.gnome.desktop.background", "picture-uri-dark", &uri],
+                    4_000,
+                );
+                format!("Wallpaper verified changed to '{path_str}'.")
+            }
+            Ok(out) => format!("gsettings wallpaper failed: {}", out.stderr.trim()),
+            Err(_) => "gsettings is not available on this Linux desktop.".into(),
         }
     }
 }

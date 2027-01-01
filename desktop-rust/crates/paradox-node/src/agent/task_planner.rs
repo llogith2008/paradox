@@ -79,7 +79,8 @@ fn starts_with_independent_verb(s: &str) -> bool {
 }
 
 fn is_single_app_open(s: &str) -> bool {
-    let low = s.trim().to_ascii_lowercase();
+    let stripped = crate::agent::host_router::strip_conversational_prefix(s);
+    let low = stripped.trim().to_ascii_lowercase();
     if !["open ", "launch ", "start "].iter().any(|p| low.starts_with(p)) {
         return false;
     }
@@ -204,6 +205,10 @@ mod tests {
         let tasks = decompose_prompt("open ms paint and draw a smiley emoji");
         assert_eq!(tasks.len(), 1);
         assert_eq!(tasks[0], "open ms paint and draw a smiley emoji");
+
+        // Conversational prefix ("hey ") must NOT split "hey open apple music and play a song"!
+        let tasks2 = decompose_prompt("hey open apple music and play a song");
+        assert_eq!(tasks2.len(), 1);
     }
 
     #[test]
