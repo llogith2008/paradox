@@ -1,5 +1,6 @@
 //! Role 1: Deterministic OS / API / Terminal-first host router (<1 ms, zero vision tokens).
 
+use crate::agent::conversational::ReplyLang;
 use crate::agent::sys_control::{SnapDir, SystemCommand, VDeskAction};
 
 /// Native system volume adjustment executed directly via OS media keys (0 vision tokens).
@@ -25,6 +26,9 @@ pub enum MediaAction {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostAction {
     SwitchWindow(String),
+    MaximizeWindow(Option<String>),
+    PressKey(String),
+    SetLanguage(ReplyLang),
     OpenUrl(String),
     OpenApp(String),
     OpenSettings(String),
@@ -577,6 +581,144 @@ pub fn extract_app_from_goal(goal: &str) -> Option<String> {
     None
 }
 
+fn normalize_key_chord(raw: &str) -> Option<String> {
+    let cleaned = raw
+        .trim()
+        .trim_end_matches(|c: char| matches!(c, '.' | '!' | '?' | ',' | '"'))
+        .to_ascii_lowercase()
+        .replace("control", "ctrl")
+        .replace(" + ", "+")
+        .replace(" +", "+")
+        .replace("+ ", "+");
+    let first = cleaned.split_whitespace().next()?;
+    let norm = match first {
+        "return" => "enter",
+        "esc" => "escape",
+        "spacebar" => "space",
+        other => other,
+    };
+    let valid_single = matches!(
+        norm,
+        "enter" | "escape" | "tab" | "space" | "backspace" | "delete" | "up" | "down" | "left"
+            | "right" | "home" | "end" | "pageup" | "pagedown" | "f1" | "f2" | "f3" | "f4"
+            | "f5" | "f6" | "f7" | "f8" | "f9" | "f10" | "f11" | "f12"
+    );
+    if valid_single {
+        return Some(norm.to_string());
+    }
+    let parts: Vec<&str> = norm.split('+').collect();
+    if parts.len() >= 2 && parts.len() <= 3 {
+        let mods_ok = parts[..parts.len() - 1]
+            .iter()
+            .all(|m| matches!(*m, "ctrl" | "alt" | "shift" | "win" | "meta"));
+        let key_ok = parts
+            .last()
+            .map(|k| {
+                (k.len() == 1 && k.bytes().all(|b| b.is_ascii_alphanumeric()))
+                    || matches!(
+                        *k,
+                        "enter" | "escape" | "tab" | "space" | "backspace" | "delete" | "up"
+                            | "down" | "left" | "right" | "f1" | "f2" | "f3" | "f4" | "f5"
+                            | "f6" | "f7" | "f8" | "f9" | "f10" | "f11" | "f12"
+                    )
+            })
+            .unwrap_or(false);
+        if mods_ok && key_ok {
+            return Some(norm.to_string());
+        }
+    }
+    None
+}
+
+fn detect_language_switch(raw_trimmed: &str, clean_low: &str) -> Option<ReplyLang> {
+    if ["தமிழில் பேசு", "தமிழில்", "தமிழ்ல பேசு", "தமிழ் மோடு"]
+        .iter()
+        .any(|k| raw_trimmed.contains(k))
+    {
+        return Some(ReplyLang::Ta);
+    }
+    let mentions_tamil = clean_low.contains("tamil") || clean_low.contains("intamil") || clean_low.contains("tmail");
+    let mentions_en = clean_low.contains("english");
+    let mentions_tg = clean_low.contains("tanglish");
+    let switch_cue = [
+        "speak in ", "speak ", "talk in ", "reply in ", "switch to ", "change to ", "use ",
+        "mode", "in tamil", "in english", "in tanglish",
+    ]
+    .iter()
+    .any(|k| clean_low.contains(k));
+    if switch_cue && !clean_low.contains("song") && !clean_low.contains("music") && !clean_low.contains("video") {
+        if mentions_tg {
+            return Some(ReplyLang::Tanglish);
+        }
+        if mentions_tamil {
+            return Some(ReplyLang::Ta);
+        }
+        if mentions_en {
+            return Some(ReplyLang::En);
+        }
+    }
+    None
+}
+
+fn resolve_known_site(arg: &str) -> Option<&'static str> {
+    let low = arg
+        .trim()
+        .trim_end_matches(|c: char| matches!(c, '.' | ',' | ';' | '!' | '?'))
+        .to_ascii_lowercase();
+    match low.as_str() {
+        "youtube" | "you tube" | "you two" | "yt" => Some("https://youtube.com"),
+        "google" => Some("https://google.com"),
+        "gmail" | "google mail" => Some("https://mail.google.com"),
+        "github" => Some("https://github.com"),
+        "chatgpt" | "chat gpt" => Some("https://chatgpt.com"),
+        "whatsapp web" => Some("https://web.whatsapp.com"),
+        "linkedin" => Some("https://www.linkedin.com"),
+        "reddit" => Some("https://www.reddit.com"),
+        "instagram" => Some("https://www.instagram.com"),
+        "twitter" | "x" => Some("https://x.com"),
+        "netflix" => Some("https://www.netflix.com"),
+        "spotify" | "spotify web" => Some("https://open.spotify.com"),
+        "wikipedia" => Some("https://www.wikipedia.org"),
+        "amazon" => Some("https://www.amazon.in"),
+        _ => None,
+    }
+}
+
+fn detect_maximize_target(clean_low: &str) -> Option<Option<String>> {
+    let wants_max = clean_low.contains("full screen")
+        || clean_low.contains("fullscreen")
+        || clean_low.contains("maximize")
+        || clean_low.contains("maximise");
+    if !wants_max {
+        return None;
+    }
+    if clean_low.contains("ppt") || clean_low.contains("powerpoint") || clean_low.contains("power point") {
+        return Some(Some("PowerPoint".into()));
+    }
+    if clean_low.contains("chrome") {
+        return Some(Some("Chrome".into()));
+    }
+    if clean_low.contains("edge") {
+        return Some(Some("Edge".into()));
+    }
+    if clean_low.contains("paint") {
+        return Some(Some("Paint".into()));
+    }
+    if clean_low.contains("notepad") {
+        return Some(Some("Notepad".into()));
+    }
+    if clean_low.contains("apple music") {
+        return Some(Some("Apple Music".into()));
+    }
+    if clean_low.contains("whatsapp") {
+        return Some(Some("WhatsApp".into()));
+    }
+    if clean_low.contains("code") || clean_low.contains("vscode") {
+        return Some(Some("Visual Studio Code".into()));
+    }
+    Some(None)
+}
+
 /// True when a message contains verbs/nouns that strongly suggest an OS or desktop action
 /// rather than pure Q&A chat (used to trigger the cheap LLM micro-router fallback).
 pub fn looks_actionable(input: &str) -> bool {
@@ -588,6 +730,11 @@ pub fn looks_actionable(input: &str) -> bool {
         "install", "download", "build", "create", "forge", "run ", "execute", "check ",
         "calculate", "compute", "convert", "count ", "parse ", "generate ",
         "setting", "seeting", "seting", "wifi", "bluetooth", "terminal", "screenshot",
+        "go to ", "navigate", "resize", "full screen", "fullscreen", "maximize", "maximise",
+        "minimize", "minimise", "press ", "hit ", "ctrl+", "ctrl +", "alt+", "shift+",
+        "shortcut", "new slide", "add one more", "add a slide", "youtube", "website",
+        "speak in tamil", "switch to tamil", "speak in english", "switch to english",
+        "speak in tanglish",
     ];
     CUES.iter().any(|c| low.contains(c))
 }
@@ -654,6 +801,33 @@ pub fn route_host_intent(input: &str, recent_user_msgs: &[String]) -> HostAction
         }
     }
 
+    // Native OS language switch (updates STT pack + TTS voice immediately).
+    if let Some(lang) = detect_language_switch(trimmed, clean_low) {
+        return HostAction::SetLanguage(lang);
+    }
+
+    // Native keyboard shortcut execution ("press ctrl+m", "you need to press ctrl +m", "hit enter").
+    for prefix in [
+        "you need to press ",
+        "just press ",
+        "please press ",
+        "press ",
+        "hit ",
+    ] {
+        if let Some(rest) = clean_low.strip_prefix(prefix) {
+            if let Some(chord) = normalize_key_chord(rest) {
+                return HostAction::PressKey(chord);
+            }
+        }
+    }
+
+    // Resize / fullscreen / maximize window ("resize the ppt to full screen", "maximize chrome").
+    if let Some(target) = detect_maximize_target(clean_low) {
+        if !clean_low.contains("how ") && !clean_low.contains("what ") {
+            return HostAction::MaximizeWindow(target);
+        }
+    }
+
     // Native OS volume, media transport & system controls (0 vision tokens).
     if let Some(vol) = detect_volume_intent(clean_low) {
         return HostAction::SystemVolume(vol);
@@ -696,12 +870,20 @@ pub fn route_host_intent(input: &str, recent_user_msgs: &[String]) -> HostAction
         }
     }
 
-    // Direct URL opening.
+    // Direct URL or well-known website opening (including STT "go to you two" -> YouTube).
     for prefix in ["open ", "go to ", "visit ", "navigate to "] {
         if low.starts_with(prefix) {
             let arg = trimmed[prefix.len()..]
                 .trim()
                 .trim_end_matches(|c: char| matches!(c, '.' | ',' | ';' | '!' | '?'));
+            if let Some(site_url) = resolve_known_site(arg) {
+                return HostAction::OpenUrl(site_url.to_string());
+            }
+            if let Some(rest) = arg.split(',').next() {
+                if let Some(site_url) = resolve_known_site(rest) {
+                    return HostAction::OpenUrl(site_url.to_string());
+                }
+            }
             let first_tok = arg.split_whitespace().next().unwrap_or("");
             if looks_like_url(first_tok) {
                 let full = if first_tok.starts_with("http://") || first_tok.starts_with("https://") {
@@ -997,6 +1179,34 @@ mod tests {
         assert_eq!(
             route_host_intent("Open Google Chrome browser", &[]),
             HostAction::OpenApp("Google Chrome".into())
+        );
+        assert_eq!(
+            route_host_intent("go to youtube", &[]),
+            HostAction::OpenUrl("https://youtube.com".into())
+        );
+        assert_eq!(
+            route_host_intent("Go to you two, he said.", &[]),
+            HostAction::OpenUrl("https://youtube.com".into())
+        );
+        assert_eq!(
+            route_host_intent("resize the ppt to full screen", &[]),
+            HostAction::MaximizeWindow(Some("PowerPoint".into()))
+        );
+        assert_eq!(
+            route_host_intent("you need to press ctrl +m", &[]),
+            HostAction::PressKey("ctrl+m".into())
+        );
+        assert_eq!(
+            route_host_intent("Speak in Intamil, you need to speak in Tamil.", &[]),
+            HostAction::SetLanguage(ReplyLang::Ta)
+        );
+        assert_eq!(
+            route_host_intent("தமிழில் பேசு", &[]),
+            HostAction::SetLanguage(ReplyLang::Ta)
+        );
+        assert_eq!(
+            route_host_intent("switch to english", &[]),
+            HostAction::SetLanguage(ReplyLang::En)
         );
     }
 }

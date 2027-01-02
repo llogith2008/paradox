@@ -353,6 +353,20 @@ impl ParadoxApp {
                 UiEvent::AlwaysOnMicChanged(en) => {
                     self.state.prefs.always_on_mic = en;
                 }
+                UiEvent::LangPrefChanged(lang) => {
+                    let pref_str = match lang {
+                        ReplyLang::Ta => "ta",
+                        ReplyLang::Tanglish => "tanglish",
+                        ReplyLang::En => "en",
+                    };
+                    self.state.prefs.lang_pref = pref_str.to_string();
+                    self.state.tinyasr_pack = match lang {
+                        ReplyLang::Ta | ReplyLang::Tanglish => paradox_node::agent::TinyAsrPack::Ta,
+                        ReplyLang::En => paradox_node::agent::TinyAsrPack::Auto,
+                    };
+                    self.state.save_prefs();
+                    self.worker.send(UiCommand::SetLangPref(Some(lang)));
+                }
                 UiEvent::OverlayHidden(hidden) => {
                     self.state.overlay_hidden_since = if hidden { Some(Instant::now()) } else { None };
                 }

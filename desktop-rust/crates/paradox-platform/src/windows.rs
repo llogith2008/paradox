@@ -1195,6 +1195,11 @@ impl PlatformBackend for WindowsPlatform {
             "ms paint" | "microsoft paint" | "paint" => "mspaint",
             "ms edge" | "microsoft edge" => "msedge",
             "vs code" | "visual studio code" | "vscode" => "Visual Studio Code",
+            "ppt" | "pptx" | "power point" | "ms powerpoint" | "microsoft powerpoint" => {
+                "PowerPoint"
+            }
+            "doc" | "docx" | "ms word" | "microsoft word" => "Word",
+            "xls" | "xlsx" | "ms excel" | "microsoft excel" => "Excel",
             "solitaire" => "Solitaire",
             "linkedin" => "LinkedIn",
             "file explorer" | "explorer" => "explorer.exe",

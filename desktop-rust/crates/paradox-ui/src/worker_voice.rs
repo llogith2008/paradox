@@ -384,6 +384,9 @@ pub fn dispatch_local_voice_clip(
                 )
                 .await;
 
+            if let Some(new_lang) = agent.take_lang_pref_update() {
+                emit(&tx, &ctx, UiEvent::LangPrefChanged(new_lang));
+            }
             if agent.take_forge_updated() {
                 let blood = agent.forge().blood_status().cloned();
                 let tools = agent.forge().list_tools();

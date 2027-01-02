@@ -114,6 +114,7 @@ pub enum UiEvent {
     AgentProgress { text: String, step: u32, max_steps: u32 },
     AudioStatus(String),
     AlwaysOnMicChanged(bool),
+    LangPrefChanged(ReplyLang),
     OverlayHidden(bool),
     DevicesLoaded(Result<Vec<PairedDevice>, String>),
     DeviceRevoked(Result<String, String>),
@@ -321,7 +322,10 @@ async fn worker_loop(
         ],
     ));
     let mut local_agent: Option<Arc<LocalAgent>> = None;
-    let mut tinyasr_pack = TinyAsrPack::Auto;
+    let mut tinyasr_pack = match init_lang_pref {
+        Some(ReplyLang::Ta | ReplyLang::Tanglish) => TinyAsrPack::Ta,
+        _ => TinyAsrPack::Auto,
+    };
     let mut policy_mode = CommandPolicyMode::AutonomousSafe;
     let mut remote_plugin_enabled = false;
     let mut echo_cooldown_until: Option<Instant> = None;
@@ -423,6 +427,10 @@ async fn worker_loop(
             UiCommand::SetLangPref(pref) => {
                 cur_lang_pref = pref;
                 voice_lang = pref.map(|l| l.as_hint().to_string()).unwrap_or_else(|| DEFAULT_VOICE_LANG.to_string());
+                tinyasr_pack = match pref {
+                    Some(ReplyLang::Ta | ReplyLang::Tanglish) => TinyAsrPack::Ta,
+                    _ => TinyAsrPack::Auto,
+                };
                 if let Ok(mut l) = voice.lang_pref.lock() { *l = pref; }
                 if let Some(a) = local_agent.as_ref() { a.set_lang_pref(pref); }
             }
@@ -497,6 +505,9 @@ async fn worker_loop(
                                 },
                             )
                             .await;
+                        if let Some(new_lang) = agent.take_lang_pref_update() {
+                            emit(&tx, &ctx, UiEvent::LangPrefChanged(new_lang));
+                        }
                         if agent.take_forge_updated() {
                             emit(&tx, &ctx, UiEvent::ForgeToolsLoaded { blood: agent.forge().blood_status().cloned(), tools: agent.forge().list_tools() });
                         }

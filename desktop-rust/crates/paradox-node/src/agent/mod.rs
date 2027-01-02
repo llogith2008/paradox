@@ -216,6 +216,21 @@ pub fn execute_offline_host_action(
             Ok(win) => format!("Switched to '{}' ({}).", win.title, win.app),
             Err(e) => format!("Could not switch to '{title}': {e}"),
         }),
+        HostAction::MaximizeWindow(maybe_app) => {
+            if let Some(app) = maybe_app {
+                let _ = platform.focus_window(app);
+                std::thread::sleep(std::time::Duration::from_millis(80));
+            }
+            Some(execute_system_command(
+                &SystemCommand::WindowSnap(crate::agent::sys_control::SnapDir::Maximize),
+                platform,
+            ))
+        }
+        HostAction::PressKey(chord) => Some(match platform.press_key(chord) {
+            Ok(()) => format!("Pressed {chord}."),
+            Err(e) => format!("Could not press {chord}: {e}"),
+        }),
+        HostAction::SetLanguage(_) => None,
         HostAction::OpenUrl(url) => Some(match platform.open_app(url) {
             Ok(_) => format!("Opened {url} directly in your browser."),
             Err(e) => format!("Could not open {url}: {e}"),
@@ -258,7 +273,9 @@ pub struct LocalAgent {
     tone: Mutex<ToneMode>,
     lang_pref: Mutex<Option<ReplyLang>>,
     cancel_flag: Arc<AtomicBool>,
+    run_lock: tokio::sync::Mutex<()>,
     forge_dirty: AtomicBool,
+    lang_dirty: Mutex<Option<ReplyLang>>,
     history: Mutex<Vec<(String, String)>>,
     recent_user_msgs: Mutex<Vec<String>>,
 }
@@ -281,7 +298,9 @@ impl LocalAgent {
             tone: Mutex::new(ToneMode::Friend),
             lang_pref: Mutex::new(None),
             cancel_flag: Arc::new(AtomicBool::new(false)),
+            run_lock: tokio::sync::Mutex::new(()),
             forge_dirty: AtomicBool::new(false),
+            lang_dirty: Mutex::new(None),
             history: Mutex::new(Vec::new()),
             recent_user_msgs: Mutex::new(Vec::new()),
         }
@@ -308,6 +327,11 @@ impl LocalAgent {
         if let Ok(mut si) = self.self_improver.lock() {
             si.set_preferred_language(pref);
         }
+    }
+
+    /// Consume a pending voice/chat language switch triggered inside `LocalAgent`.
+    pub fn take_lang_pref_update(&self) -> Option<ReplyLang> {
+        self.lang_dirty.lock().ok().and_then(|mut s| s.take())
     }
 
     pub fn self_improver_snapshot(&self) -> UserProfile {
@@ -453,9 +477,13 @@ impl LocalAgent {
         };
         let sys = format!(
             "Classify the user's message on Windows/Linux desktop into ONE JSON object.\n\
+             Use the recent conversation to resolve pronouns like 'it' or 'that app'.\n\
              Valid actions:\n\
              - {{\"action\":\"gui\",\"arg\":\"<goal>\"}} for clicking, drawing, Paint, playing a song by name, navigating UI\n\
              - {{\"action\":\"open_app\",\"arg\":\"<app name>\"}} for opening a single app\n\
+             - {{\"action\":\"open_url\",\"arg\":\"<https://...>\"}} for opening a website\n\
+             - {{\"action\":\"press_key\",\"arg\":\"ctrl+m|f5|enter|ctrl+s|...\"}} for keyboard shortcuts (e.g. 'add new slide' in PowerPoint -> ctrl+m)\n\
+             - {{\"action\":\"window_snap\",\"arg\":\"<app or empty>\"}} for maximize / full screen / resize window\n\
              - {{\"action\":\"volume\",\"arg\":\"max|up|down|mute|unmute|0..100\"}} for volume control\n\
              - {{\"action\":\"settings\",\"arg\":\"ms-settings:sound|display|network-wifi|bluetooth|\"}} for OS settings\n\
              - {{\"action\":\"forge_run\",\"arg\":\"<saved_tool_name>\",\"input\":{{}}}} to reuse a saved ToolForge tool\n\
@@ -464,7 +492,15 @@ impl LocalAgent {
              - {{\"action\":\"chat\",\"arg\":\"\"}} for general Q&A only\n\
              {cat_section}{hint_section}Reply ONLY JSON."
         );
-        let hist = vec![("user".to_string(), message.trim().to_string())];
+        let mut hist = self
+            .history
+            .lock()
+            .map(|h| {
+                let start = h.len().saturating_sub(4);
+                h[start..].to_vec()
+            })
+            .unwrap_or_default();
+        hist.push(("user".to_string(), message.trim().to_string()));
         let resp = self
             .router
             .chat_text_opts(&sys, &hist, VisionTier::Fast, 0.0, 128, 0.0)
@@ -480,6 +516,15 @@ impl LocalAgent {
                 arg.to_string()
             })),
             "open_app" if !arg.is_empty() => Some(HostAction::OpenApp(arg.to_string())),
+            "open_url" if arg.starts_with("http://") || arg.starts_with("https://") => {
+                Some(HostAction::OpenUrl(arg.to_string()))
+            }
+            "press_key" if !arg.is_empty() => Some(HostAction::PressKey(arg.to_ascii_lowercase())),
+            "window_snap" => Some(HostAction::MaximizeWindow(if arg.is_empty() {
+                None
+            } else {
+                Some(arg.to_string())
+            })),
             "volume" => {
                 let va = match arg.to_ascii_lowercase().as_str() {
                     "max" | "full" | "100" | "100%" => VolumeAction::Max,
@@ -888,6 +933,44 @@ impl LocalAgent {
                     }
                 }
             }
+            HostAction::MaximizeWindow(maybe_app) => {
+                mem_domain = TaskDomain::App;
+                if let Some(app) = maybe_app.as_ref() {
+                    mem_app = Some(app.clone());
+                    let _ = self.platform.focus_window(app);
+                    std::thread::sleep(std::time::Duration::from_millis(90));
+                }
+                let out = execute_system_command(
+                    &SystemCommand::WindowSnap(crate::agent::sys_control::SnapDir::Maximize),
+                    &self.platform,
+                );
+                if let Some(app) = maybe_app {
+                    format!("Maximized {app} for you.")
+                } else {
+                    out
+                }
+            }
+            HostAction::PressKey(chord) => {
+                mem_domain = TaskDomain::App;
+                match self.platform.press_key(&chord) {
+                    Ok(()) => format!("Pressed {chord} for you."),
+                    Err(e) => {
+                        mem_ok = false;
+                        format!("Could not press {chord}: {e}")
+                    }
+                }
+            }
+            HostAction::SetLanguage(lang) => {
+                self.set_lang_pref(Some(lang));
+                if let Ok(mut d) = self.lang_dirty.lock() {
+                    *d = Some(lang);
+                }
+                match lang {
+                    ReplyLang::Ta => "சரி, இனிமேல் தமிழில் பேசுகிறேன். என்ன உதவி வேண்டும்?".into(),
+                    ReplyLang::Tanglish => "சரி, இனிமேல் தமிழில் பேசுகிறேன். என்ன உதவி வேண்டும்?".into(),
+                    ReplyLang::En => "Sure, switching back to English. What do you need?".into(),
+                }
+            }
             HostAction::OpenUrl(url) => {
                 mem_domain = TaskDomain::App;
                 match self.platform.open_app(&url) {
@@ -1132,12 +1215,12 @@ impl LocalAgent {
                     ReplyLang::En => "Reply naturally in clear, spoken-friendly English.",
                 };
                 let sys = format!(
-                    "You are PARADOX, a local desktop assistant running on {} ({}).\n\
+                    "You are PARADOX, a local desktop assistant running on {} ({}) with native OS control (apps, websites, windows, keyboard shortcuts, cursor automation, volume, brightness, wallpaper).\n\
                      STYLE: {} {}\n\
                      STRICT RULES:\n\
-                     1. This is a TEXT-ONLY reply — NO screen capture, cursor, click, draw, file-save, brightness, wallpaper, or volume tool ran in this turn.\n\
-                     2. NEVER pretend you see the screen, NEVER narrate fake steps, NEVER say a drawing/file/volume/brightness/wallpaper change succeeded, NEVER output `(fast=...`, raw paths, JSON, or Siri/macOS shortcuts on Windows.\n\
-                     3. Keep answers natural, warm, and short (1-2 sentences).\n\
+                     1. No desktop tool ran in this specific turn (it routed to text chat). NEVER falsely claim you lack the ability to launch apps, open websites, resize windows, or press shortcuts!\n\
+                     2. NEVER pretend you see the screen, NEVER claim a drawing/file/volume/brightness/wallpaper change succeeded, NEVER output `(fast=...`, raw paths, JSON, or Siri/macOS shortcuts on Windows.\n\
+                     3. Keep answers natural, warm, and short (1-2 sentences). If the user wanted a desktop action, briefly ask them to phrase it directly (e.g. 'open PowerPoint', 'maximize PowerPoint', 'press ctrl+m').\n\
                      4. NEVER include emojis, emoticons, file paths, IP/email addresses, URLs, markdown symbols, or error codes.{ctx_section}{hints_section}",
                     friendly_os_name(),
                     std::env::consts::ARCH,
@@ -1261,6 +1344,9 @@ impl LocalAgent {
         F: FnMut(String, usize, usize),
         G: FnMut(OverlayEvent),
     {
+        // Cancel any prior in-flight task and serialize execution so two Skydive loops never fight over the mouse.
+        self.cancel_flag.store(true, Ordering::Release);
+        let _run_guard = self.run_lock.lock().await;
         self.cancel_flag.store(false, Ordering::Release);
 
         let mut subtasks = decompose_prompt(message);
