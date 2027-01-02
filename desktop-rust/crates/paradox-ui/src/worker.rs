@@ -1614,6 +1614,31 @@ fn run_offline_logged(
     message: &str,
     source: &str,
 ) -> Option<String> {
+    // Pure local memory commands ("remember that ...", "show memory", "what did you just do")
+    // need ZERO API keys and should work even while the model vault is locked.
+    let mut mem = MemoryStore::load_default();
+    if let Some(mem_reply) = mem.handle_memory_command(message) {
+        let logger = TraceLogger::new(default_log_dir());
+        let route = format!("{source}:MemoryCommand");
+        logger.record(
+            "chat_turn",
+            serde_json::json!({
+                "message": message.chars().take(400).collect::<String>(),
+                "effective": message.chars().take(400).collect::<String>(),
+                "route": route,
+                "offline": true,
+            }),
+        );
+        logger.record(
+            "chat_reply",
+            serde_json::json!({
+                "reply": mem_reply.chars().take(500).collect::<String>(),
+                "offline": true,
+            }),
+        );
+        return Some(mem_reply);
+    }
+
     let action = route_host_intent(message, &[]);
     let route = format!("{source}:{action:?}");
     let reply = execute_offline_host_action(platform, &action)?;
@@ -1634,22 +1659,19 @@ fn run_offline_logged(
             "offline": true,
         }),
     );
-    let mut mem = MemoryStore::load_default();
-    let domain = if route.contains("Brightness") {
-        TaskDomain::Brightness
-    } else if route.contains("SystemVolume") {
-        TaskDomain::Volume
-    } else if route.contains("Wallpaper") {
-        TaskDomain::Wallpaper
-    } else if route.contains("OpenSettings") {
-        TaskDomain::Settings
-    } else if route.contains("OpenApp") || route.contains("SwitchWindow") {
-        TaskDomain::App
-    } else {
-        TaskDomain::Settings
+    let (domain, app) = match &action {
+        paradox_node::agent::HostAction::OpenApp(a)
+        | paradox_node::agent::HostAction::SwitchWindow(a) => (TaskDomain::App, Some(a.clone())),
+        paradox_node::agent::HostAction::OpenSettings(_) => {
+            (TaskDomain::Settings, Some("Settings".into()))
+        }
+        paradox_node::agent::HostAction::SystemVolume(_) => (TaskDomain::Volume, None),
+        _ if route.contains("Brightness") => (TaskDomain::Brightness, None),
+        _ if route.contains("Wallpaper") => (TaskDomain::Wallpaper, None),
+        _ => (TaskDomain::Settings, None),
     };
     let ok = !reply.starts_with("Could not ") && !reply.contains("failed");
-    mem.record_turn(message, &route, domain, None, ok, &reply);
+    mem.record_turn(message, &route, domain, app, ok, &reply);
     Some(reply)
 }
 
@@ -1761,7 +1783,8 @@ fn handle_control_request(
                         match run_offline_logged(&plat, &message, "offline_mcp") {
                             Some(r) => {
                                 emit(&tx, &ctx, UiEvent::ChatReplyResult(Ok(r.clone())));
-                                (true, "offline".into(), r)
+                                let ok = !r.starts_with("Could not ") && !r.contains("failed");
+                                (ok, "offline".into(), r)
                             }
                             None => (
                                 false,

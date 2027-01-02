@@ -450,7 +450,7 @@ fn detect_system_command(raw_trimmed: &str, clean_low: &str) -> Option<SystemCom
         "check ip" | "show ip" | "ip address" | "my ip" | "network info" => {
             return Some(SystemCommand::NetworkInfo)
         }
-        "disk space" | "check disk space" | "show disk space" | "disk info" => {
+        "disk" | "check disk" | "disk space" | "check disk space" | "show disk space" | "disk info" | "disk usage" | "free space" => {
             return Some(SystemCommand::DiskInfo)
         }
         "list processes" | "show processes" | "running processes" | "top processes" => {
@@ -960,5 +960,9 @@ mod tests {
         assert!(is_wallpaper_undo_request("change back to that well pepper?"));
         assert!(is_wallpaper_undo_request("Change my laptop's valve pepper previously I had that valve pepper"));
         assert!(!is_wallpaper_undo_request("change my wallpaper to sunset"));
+        assert_eq!(
+            route_host_intent("check disk", &[]),
+            HostAction::SystemControl(SystemCommand::DiskInfo)
+        );
     }
 }

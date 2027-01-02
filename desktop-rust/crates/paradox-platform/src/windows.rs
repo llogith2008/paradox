@@ -1183,6 +1183,11 @@ impl PlatformBackend for WindowsPlatform {
         let low = trimmed.to_ascii_lowercase();
         let aliased: &str = match low.as_str() {
             "settings" | "setting" | "windows settings" | "system settings" => "ms-settings:",
+            "ms paint" | "microsoft paint" | "paint" => "mspaint",
+            "ms edge" | "microsoft edge" => "msedge",
+            "vs code" | "visual studio code" | "vscode" => "code",
+            "file explorer" | "explorer" => "explorer.exe",
+            "task manager" => "taskmgr.exe",
             _ => trimmed,
         };
         let trimmed = aliased;
