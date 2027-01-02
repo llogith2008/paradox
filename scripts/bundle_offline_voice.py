@@ -155,6 +155,28 @@ def build_piper_ta_sidecar(repo_root: Path, bundle_dir: Path, work_dir: Path) ->
     if sys.platform != "win32":
         bin_path.chmod(bin_path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
+    # Copy piper1-gpl's own espeak-ng-data next to piper-ta(.exe) so espeak_ng never looks up
+    # the wheel builder's hardcoded `/project/_skbuild/...` path at runtime.
+    espeak_probe = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import pathlib, piper; print(pathlib.Path(piper.__file__).resolve().parent / 'espeak-ng-data')",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    espeak_src = Path(espeak_probe.stdout.strip())
+    espeak_dst = out_dir / "espeak-ng-data"
+    if (espeak_src / "phontab").is_file():
+        if espeak_dst.exists():
+            shutil.rmtree(espeak_dst)
+        shutil.copytree(espeak_src, espeak_dst)
+        print(f"  copied espeak-ng-data from {espeak_src} -> {espeak_dst}")
+    else:
+        raise RuntimeError(f"Missing espeak-ng-data/phontab inside piper wheel: {espeak_src}")
+
     notices_src = repo_root / "THIRD_PARTY_NOTICES.md"
     if notices_src.is_file():
         shutil.copy2(notices_src, bundle_dir / "THIRD_PARTY_NOTICES.md")
