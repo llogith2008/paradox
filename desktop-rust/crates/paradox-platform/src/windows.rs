@@ -1185,7 +1185,9 @@ impl PlatformBackend for WindowsPlatform {
             "settings" | "setting" | "windows settings" | "system settings" => "ms-settings:",
             "ms paint" | "microsoft paint" | "paint" => "mspaint",
             "ms edge" | "microsoft edge" => "msedge",
-            "vs code" | "visual studio code" | "vscode" => "code",
+            "vs code" | "visual studio code" | "vscode" => "Visual Studio Code",
+            "solitaire" => "Solitaire",
+            "linkedin" => "LinkedIn",
             "file explorer" | "explorer" => "explorer.exe",
             "task manager" => "taskmgr.exe",
             _ => trimmed,
@@ -1221,7 +1223,7 @@ impl PlatformBackend for WindowsPlatform {
                     let ps = format!(
                         "$q = '{safe_q}'; $a = Get-StartApps | Where-Object {{ $_.Name -like \"*$q*\" }} | Select-Object -First 1; if ($a) {{ Start-Process ('shell:AppsFolder\\' + $a.AppID); Write-Output $a.Name }}"
                     );
-                    if let Ok(out) = run_shell_command(&ps, 6_000) {
+                    if let Ok(out) = run_shell_command(&ps, 12_000) {
                         let launched_name = out.stdout.trim();
                         if out.exit_code == 0 && !launched_name.is_empty() {
                             return Ok(format!("launched '{launched_name}' via shell:AppsFolder"));

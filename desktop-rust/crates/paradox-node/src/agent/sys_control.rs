@@ -51,6 +51,8 @@ pub enum SystemCommand {
     BatteryStatus,
     NetworkInfo,
     DiskInfo,
+    MemoryInfo,
+    CpuInfo,
     TopProcesses,
     TakeScreenshot,
     Notify { title: String, body: String },
@@ -125,6 +127,8 @@ pub fn execute_system_command(cmd: &SystemCommand, platform: &Arc<dyn PlatformBa
         SystemCommand::BatteryStatus => battery_status(),
         SystemCommand::NetworkInfo => network_info(),
         SystemCommand::DiskInfo => disk_info(),
+        SystemCommand::MemoryInfo => memory_info(),
+        SystemCommand::CpuInfo => cpu_info(),
         SystemCommand::TopProcesses => top_processes(),
         SystemCommand::TakeScreenshot => save_screenshot(platform),
         SystemCommand::Notify { title, body } => send_notification(title, body),
@@ -548,15 +552,51 @@ fn battery_status() -> String {
 fn network_info() -> String {
     #[cfg(target_os = "windows")]
     {
-        run_command_with_timeout("ipconfig", &[], 4_000)
-            .map(|o| o.stdout.trim().chars().take(1200).collect())
-            .unwrap_or_else(|e| format!("ipconfig failed: {e}"))
+        let ps = "$ips = (Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*' } | ForEach-Object { \"$($_.InterfaceAlias): $($_.IPAddress)\" }) -join ', '; if ($ips) { \"IPv4: $ips\" } else { 'No active IPv4 address.' }";
+        match run_shell_command(ps, 5_000) {
+            Ok(o) if o.exit_code == 0 && !o.stdout.trim().is_empty() => o.stdout.trim().to_string(),
+            _ => run_command_with_timeout("ipconfig", &[], 4_000)
+                .map(|o| o.stdout.trim().chars().take(1200).collect())
+                .unwrap_or_else(|e| format!("ipconfig failed: {e}")),
+        }
     }
     #[cfg(not(target_os = "windows"))]
     {
         run_command_with_timeout("ip", &["-brief", "addr"], 4_000)
             .map(|o| o.stdout.trim().chars().take(1200).collect())
             .unwrap_or_else(|e| format!("ip addr failed: {e}"))
+    }
+}
+
+fn memory_info() -> String {
+    #[cfg(target_os = "windows")]
+    {
+        let ps = "$o = Get-CimInstance Win32_OperatingSystem; \"RAM free $([math]::Round($o.FreePhysicalMemory/1MB,1)) / $([math]::Round($o.TotalVisibleMemorySize/1MB,1)) GB\"";
+        run_shell_command(ps, 5_000)
+            .map(|o| o.stdout.trim().to_string())
+            .unwrap_or_else(|e| format!("RAM check failed: {e}"))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        run_command_with_timeout("free", &["-h"], 3_000)
+            .map(|o| o.stdout.trim().to_string())
+            .unwrap_or_else(|e| format!("free failed: {e}"))
+    }
+}
+
+fn cpu_info() -> String {
+    #[cfg(target_os = "windows")]
+    {
+        let ps = "$c = Get-CimInstance Win32_Processor | Select-Object -First 1; \"CPU: $($c.Name.Trim()) (load $($c.LoadPercentage)%)\"";
+        run_shell_command(ps, 5_000)
+            .map(|o| o.stdout.trim().to_string())
+            .unwrap_or_else(|e| format!("CPU check failed: {e}"))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        run_command_with_timeout("uptime", &[], 3_000)
+            .map(|o| o.stdout.trim().to_string())
+            .unwrap_or_else(|e| format!("uptime failed: {e}"))
     }
 }
 
@@ -634,7 +674,7 @@ fn send_notification(title: &str, body: &str) -> String {
             "[Console]::InputEncoding = [System.Text.Encoding]::UTF8; ",
             "$lines = ([Console]::In.ReadToEnd()) -split \"`n\", 2; ",
             "$title = $lines[0]; $body = if ($lines.Count -gt 1) { $lines[1] } else { '' }; ",
-            "Add-Type -AssemblyName System.Windows.Forms; ",
+            "Add-Type -AssemblyName System.Windows.Forms,System.Drawing; ",
             "$n = New-Object System.Windows.Forms.NotifyIcon; ",
             "$n.Icon = [System.Drawing.SystemIcons]::Information; ",
             "$n.BalloonTipTitle = $title; $n.BalloonTipText = $body; ",

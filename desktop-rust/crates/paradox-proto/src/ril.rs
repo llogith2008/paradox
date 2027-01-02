@@ -35,6 +35,15 @@ fn strip_quotes(raw: &str) -> String {
 
 fn split_first_whitespace(s: &str) -> (&str, &str) {
     let trimmed = s.trim();
+    // Accept function-call style `click(879, 27)` / `click_id(8)` emitted by Qwen4-35B-A3B.
+    if let Some(paren_pos) = trimmed.find('(') {
+        let before = trimmed[..paren_pos].trim();
+        let ws_pos = trimmed.find(char::is_whitespace).unwrap_or(usize::MAX);
+        if !before.is_empty() && paren_pos < ws_pos && trimmed.ends_with(')') {
+            let inner = &trimmed[paren_pos + 1..trimmed.len() - 1];
+            return (before, inner.trim());
+        }
+    }
     if let Some(pos) = trimmed.find(char::is_whitespace) {
         let head = &trimmed[..pos];
         let rest = trimmed[pos..].trim_start();
@@ -56,7 +65,10 @@ fn parse_signed_int(s: &str) -> Option<i64> {
 }
 
 fn parse_coords(raw: &str) -> Option<(i64, i64)> {
-    let clean = raw.trim().trim_start_matches('(').trim_end_matches(')');
+    let clean = raw
+        .trim()
+        .trim_start_matches(['(', '['])
+        .trim_end_matches([')', ']']);
     let (lhs, rhs) = clean.split_once(',')?;
     let x = parse_signed_int(lhs.trim_end())?;
     let y = parse_signed_int(rhs.trim_start())?;
@@ -129,6 +141,23 @@ pub fn parse_ril_command(body: &str) -> Option<RilStep> {
 
     match verb.as_str() {
         "click" | "rclick" | "dclick" | "doubleclick" => {
+            // Also accept `«Click [8]»` / `«dclick [12]»` emitted by Qwen4-35B-A3B for SoM box IDs.
+            let id_candidate = arg_str.trim();
+            if id_candidate.starts_with('[') && id_candidate.ends_with(']') && !id_candidate.contains(',') {
+                if let Some(cid) = parse_ascii_uint(id_candidate.trim_matches(['[', ']', ' '])) {
+                    if (1..=200).contains(&cid) {
+                        let mut args = json!({ "id": cid });
+                        if verb == "dclick" || verb == "doubleclick" {
+                            args["double"] = json!(true);
+                        }
+                        return Some(RilStep {
+                            tool: "CLICK_ID".to_string(),
+                            args,
+                            reason: format!("RIL {verb} [id]"),
+                        });
+                    }
+                }
+            }
             let mut button = if verb == "rclick" { "right" } else { "left" }.to_string();
             let double = verb == "dclick" || verb == "doubleclick";
             let tokens: Vec<&str> = arg_str.split_whitespace().collect();
@@ -380,4 +409,30 @@ pub fn parse_ril_plan(text: &str) -> Option<RilPlan> {
 /// Return true when text starts with a PARADOX-RIL command after leading whitespace.
 pub fn is_ril_prefix(text: &str) -> bool {
     text.trim_start().starts_with('«')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_qwen4_observed_ril_dialects() {
+        let s1 = parse_ril_command("Click [423, 119]").unwrap();
+        assert_eq!(s1.tool, "CLICK_SCREEN");
+        assert_eq!(s1.args["x"], 423);
+        assert_eq!(s1.args["y"], 119);
+
+        let s2 = parse_ril_command("click(879, 27)").unwrap();
+        assert_eq!(s2.tool, "CLICK_SCREEN");
+        assert_eq!(s2.args["x"], 879);
+        assert_eq!(s2.args["y"], 27);
+
+        let s3 = parse_ril_command("Click [8]").unwrap();
+        assert_eq!(s3.tool, "CLICK_ID");
+        assert_eq!(s3.args["id"], 8);
+
+        let s4 = parse_ril_command("click_id(3)").unwrap();
+        assert_eq!(s4.tool, "CLICK_ID");
+        assert_eq!(s4.args["id"], 3);
+    }
 }

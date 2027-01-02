@@ -12,12 +12,14 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use paradox_crypto::{fingerprint_hex, DeviceIdentity};
 use paradox_node::agent::{
-    default_log_dir, detect_local_tts, detect_tinyasr, execute_offline_host_action,
-    install_tinyasr_offline, is_voice_stop_phrase, route_host_intent, transcribe_wav_local,
-    BloodToolchain, CommandPolicyMode, HttpVlmClient, LocalAgent, LocalTts, LocalTtsStatus,
-    LocalTurnOutcome, MemoryStore, ModelEndpointConfig, ModelVaultConfig, OverlayEvent,
-    TaskDomain, TinyAsrPack, TinyAsrStatus, ToolCapability, ToolForge, ToolManifest,
-    TraceLogger, TwoBrainRouter,
+    decompose_prompt, default_log_dir, detect_local_tts, detect_tinyasr,
+    execute_offline_host_action, execute_system_command, format_multitask_summary,
+    install_tinyasr_offline, is_voice_stop_phrase, is_wallpaper_undo_request,
+    probe_wallpaper_path, route_host_intent, transcribe_wav_local, BloodToolchain,
+    CommandPolicyMode, HttpVlmClient, LocalAgent, LocalTts, LocalTtsStatus, LocalTurnOutcome,
+    MemoryStore, ModelEndpointConfig, ModelVaultConfig, OverlayEvent, SubTaskOutcome,
+    SubTaskReceipt, SystemCommand, TaskDomain, TinyAsrPack, TinyAsrStatus, ToolCapability,
+    ToolForge, ToolManifest, TraceLogger, TwoBrainRouter,
 };
 use paradox_node::{
     decode_ed25519_pub_b64, ApprovalCallback, ApprovalRequest, AuthClient, DeviceInfo, NodeClient,
@@ -1609,40 +1611,122 @@ async fn worker_loop(
     }
 }
 
+fn run_offline_single(
+    platform: &Arc<dyn paradox_platform::PlatformBackend>,
+    mem: &mut MemoryStore,
+    message: &str,
+    source: &str,
+) -> Option<(String, String, bool)> {
+    // 1. Pure local memory commands ("remember that ...", "show memory", "forget ...", "what did you just do").
+    if let Some(mem_reply) = mem.handle_memory_command(message) {
+        return Some((format!("{source}:MemoryCommand"), mem_reply, true));
+    }
+
+    // 2. Native wallpaper undo BEFORE keyword search so "change back to previous wallpaper"
+    // never picks a random image from Downloads.
+    if is_wallpaper_undo_request(message) {
+        let (ok, reply) = match mem.previous_wallpaper().map(String::from) {
+            Some(prev_path) => {
+                let before_now = probe_wallpaper_path();
+                let out = execute_system_command(
+                    &SystemCommand::SetWallpaper(prev_path.clone()),
+                    platform,
+                );
+                let ok = out.starts_with("Wallpaper verified changed");
+                if ok {
+                    mem.record_wallpaper_change(before_now.as_deref(), &prev_path);
+                }
+                (ok, out)
+            }
+            None => (
+                false,
+                "No previous wallpaper is saved in local memory yet. Name an image file (e.g. 'set wallpaper to minato') to switch natively.".into(),
+            ),
+        };
+        mem.record_turn(
+            message,
+            &format!("{source}:RevertWallpaper"),
+            TaskDomain::Wallpaper,
+            None,
+            ok,
+            &reply,
+        );
+        return Some((format!("{source}:RevertWallpaper"), reply, ok));
+    }
+
+    let action = route_host_intent(message, &[]);
+    let route = format!("{source}:{action:?}");
+    let wp_before = if matches!(action, paradox_node::agent::HostAction::SystemControl(SystemCommand::SetWallpaper(_))) {
+        probe_wallpaper_path()
+    } else {
+        None
+    };
+    let reply = execute_offline_host_action(platform, &action)?;
+    if let Some(rest) = reply.strip_prefix("Wallpaper verified changed to '") {
+        let new_wp = rest.trim_end_matches("'.");
+        if !new_wp.is_empty() {
+            mem.record_wallpaper_change(wp_before.as_deref(), new_wp);
+        }
+    }
+    let (domain, app) = match &action {
+        paradox_node::agent::HostAction::OpenApp(a)
+        | paradox_node::agent::HostAction::SwitchWindow(a) => (TaskDomain::App, Some(a.clone())),
+        paradox_node::agent::HostAction::OpenSettings(_) => {
+            (TaskDomain::Settings, Some("Settings".into()))
+        }
+        paradox_node::agent::HostAction::SystemVolume(_) => (TaskDomain::Volume, None),
+        _ if route.contains("Brightness") => (TaskDomain::Brightness, None),
+        _ if route.contains("Wallpaper") => (TaskDomain::Wallpaper, None),
+        _ => (TaskDomain::Settings, None),
+    };
+    let ok = !reply.starts_with("Could not ") && !reply.contains("failed");
+    mem.record_turn(message, &route, domain, app, ok, &reply);
+    Some((route, reply, ok))
+}
+
 fn run_offline_logged(
     platform: &Arc<dyn paradox_platform::PlatformBackend>,
     message: &str,
     source: &str,
 ) -> Option<String> {
-    // Pure local memory commands ("remember that ...", "show memory", "what did you just do")
-    // need ZERO API keys and should work even while the model vault is locked.
     let mut mem = MemoryStore::load_default();
-    if let Some(mem_reply) = mem.handle_memory_command(message) {
-        let logger = TraceLogger::new(default_log_dir());
-        let route = format!("{source}:MemoryCommand");
-        logger.record(
-            "chat_turn",
-            serde_json::json!({
-                "message": message.chars().take(400).collect::<String>(),
-                "effective": message.chars().take(400).collect::<String>(),
-                "route": route,
-                "offline": true,
-            }),
-        );
-        logger.record(
-            "chat_reply",
-            serde_json::json!({
-                "reply": mem_reply.chars().take(500).collect::<String>(),
-                "offline": true,
-            }),
-        );
-        return Some(mem_reply);
-    }
-
-    let action = route_host_intent(message, &[]);
-    let route = format!("{source}:{action:?}");
-    let reply = execute_offline_host_action(platform, &action)?;
+    let subtasks = decompose_prompt(message);
     let logger = TraceLogger::new(default_log_dir());
+
+    let (route, reply) = if subtasks.len() > 1 {
+        let total = subtasks.len();
+        let mut ran_any = false;
+        let mut receipts = Vec::with_capacity(total);
+        for (idx, task) in subtasks.iter().enumerate() {
+            let outcome = match run_offline_single(platform, &mut mem, task, source) {
+                Some((_, r, true)) => {
+                    ran_any = true;
+                    SubTaskOutcome::Done(r)
+                }
+                Some((_, r, false)) => {
+                    ran_any = true;
+                    SubTaskOutcome::Failed(r)
+                }
+                None => SubTaskOutcome::Failed(
+                    "Requires unlocked Models tab (AI/GUI task).".into(),
+                ),
+            };
+            receipts.push(SubTaskReceipt {
+                index: idx + 1,
+                total,
+                instruction: task.clone(),
+                outcome,
+            });
+        }
+        if !ran_any {
+            return None;
+        }
+        (format!("{source}:MultiTask({total})"), format_multitask_summary(&receipts))
+    } else {
+        let (rt, rep, _ok) = run_offline_single(platform, &mut mem, message, source)?;
+        (rt, rep)
+    };
+
     logger.record(
         "chat_turn",
         serde_json::json!({
@@ -1659,19 +1743,6 @@ fn run_offline_logged(
             "offline": true,
         }),
     );
-    let (domain, app) = match &action {
-        paradox_node::agent::HostAction::OpenApp(a)
-        | paradox_node::agent::HostAction::SwitchWindow(a) => (TaskDomain::App, Some(a.clone())),
-        paradox_node::agent::HostAction::OpenSettings(_) => {
-            (TaskDomain::Settings, Some("Settings".into()))
-        }
-        paradox_node::agent::HostAction::SystemVolume(_) => (TaskDomain::Volume, None),
-        _ if route.contains("Brightness") => (TaskDomain::Brightness, None),
-        _ if route.contains("Wallpaper") => (TaskDomain::Wallpaper, None),
-        _ => (TaskDomain::Settings, None),
-    };
-    let ok = !reply.starts_with("Could not ") && !reply.contains("failed");
-    mem.record_turn(message, &route, domain, app, ok, &reply);
     Some(reply)
 }
 
@@ -1783,7 +1854,9 @@ fn handle_control_request(
                         match run_offline_logged(&plat, &message, "offline_mcp") {
                             Some(r) => {
                                 emit(&tx, &ctx, UiEvent::ChatReplyResult(Ok(r.clone())));
-                                let ok = !r.starts_with("Could not ") && !r.contains("failed");
+                                let ok = !r.starts_with("Could not ")
+                                    && !r.contains("failed")
+                                    && !r.contains('✗');
                                 (ok, "offline".into(), r)
                             }
                             None => (

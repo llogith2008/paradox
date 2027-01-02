@@ -364,12 +364,13 @@ fn detect_system_command(raw_trimmed: &str, clean_low: &str) -> Option<SystemCom
     let clean_low = norm_owned.as_str();
 
     // Wallpaper / background changes with an explicit verb run natively even if the user
-    // also says "open setting and change the wallpaper...".
+    // also says "open setting and change the wallpaper...". Never treat undo requests as a
+    // keyword search against random Downloads files.
     let mentions_wp = clean_low.contains("wallpaper") || clean_low.contains("background");
     let wp_verb = clean_low.split_whitespace().any(|w| {
         matches!(w, "change" | "changing" | "set" | "switch" | "apply" | "update")
     });
-    if mentions_wp && wp_verb {
+    if mentions_wp && wp_verb && !is_wallpaper_undo_request(raw_trimmed) {
         return Some(SystemCommand::SetWallpaper(raw_trimmed.to_string()));
     }
 
@@ -450,8 +451,14 @@ fn detect_system_command(raw_trimmed: &str, clean_low: &str) -> Option<SystemCom
         "check ip" | "show ip" | "ip address" | "my ip" | "network info" => {
             return Some(SystemCommand::NetworkInfo)
         }
-        "disk" | "check disk" | "disk space" | "check disk space" | "show disk space" | "disk info" | "disk usage" | "free space" => {
+        "disk" | "check disk" | "disk space" | "check disk space" | "show disk space" | "disk info" | "disk usage" | "free space" | "check storage" => {
             return Some(SystemCommand::DiskInfo)
+        }
+        "ram" | "check ram" | "ram usage" | "memory info" | "check memory usage" => {
+            return Some(SystemCommand::MemoryInfo)
+        }
+        "cpu" | "check cpu" | "cpu usage" | "processor load" => {
+            return Some(SystemCommand::CpuInfo)
         }
         "list processes" | "show processes" | "running processes" | "top processes" => {
             return Some(SystemCommand::TopProcesses)
@@ -964,5 +971,17 @@ mod tests {
             route_host_intent("check disk", &[]),
             HostAction::SystemControl(SystemCommand::DiskInfo)
         );
+        assert_eq!(
+            route_host_intent("check ram", &[]),
+            HostAction::SystemControl(SystemCommand::MemoryInfo)
+        );
+        assert_eq!(
+            route_host_intent("check cpu", &[]),
+            HostAction::SystemControl(SystemCommand::CpuInfo)
+        );
+        assert!(!matches!(
+            route_host_intent("change back to previous wallpaper", &[]),
+            HostAction::SystemControl(SystemCommand::SetWallpaper(_))
+        ));
     }
 }
