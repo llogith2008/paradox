@@ -1497,7 +1497,12 @@ impl LocalAgent {
         }
         // Optional Mem0-style structured fact/rule extraction ONLY on teach/preference/correction turns.
         if mem_ok && should_extract_memories_llm(message) {
-            if let Ok(prompt) = self.orchestrator.lock().map(|o| o.build_extraction_prompt(message)) {
+            let maybe_prompt = self
+                .orchestrator
+                .lock()
+                .ok()
+                .map(|o| o.build_extraction_prompt(message));
+            if let Some(prompt) = maybe_prompt {
                 let hist = vec![("user".to_string(), prompt)];
                 if let Ok(r) = self
                     .router
