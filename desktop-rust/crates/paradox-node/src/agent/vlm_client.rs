@@ -8,7 +8,9 @@ use futures_util::future::BoxFuture;
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE, USER_AGENT};
 use serde_json::{json, Value};
 
-use crate::agent::model_vault::{validate_model_url, ModelEndpointConfig, ProviderKind};
+use crate::agent::model_vault::{
+    normalize_model_id, validate_model_url, ModelEndpointConfig, ProviderKind,
+};
 use crate::error::NodeError;
 
 /// Which brain handles a vision or reasoning call.
@@ -132,7 +134,7 @@ impl HttpVlmClient {
             self.cfg.base_url.trim()
         };
         let clean = validate_model_url(base)?;
-        let model = self.cfg.model.trim().trim_start_matches("models/");
+        let model = normalize_model_id(ProviderKind::Gemini, &self.cfg.model);
         let key = self.cfg.api_key.trim();
         if key.is_empty() {
             return Err(NodeError::Config("Gemini API key is missing".into()));
@@ -352,8 +354,9 @@ impl VlmBackend for HttpVlmClient {
                     self.post_gemini(payload, tier, timeout).await
                 }
                 ProviderKind::OpenAiCompat | ProviderKind::ModalQwen => {
+                    let norm_model = normalize_model_id(self.cfg.kind, &self.cfg.model);
                     let mut payload = json!({
-                        "model": self.cfg.model,
+                        "model": norm_model,
                         "messages": [{
                             "role": "user",
                             "content": [
@@ -422,8 +425,9 @@ impl VlmBackend for HttpVlmClient {
                     for (role, text) in history {
                         msgs.push(json!({"role": role, "content": text}));
                     }
+                    let norm_model = normalize_model_id(self.cfg.kind, &self.cfg.model);
                     let mut payload = json!({
-                        "model": self.cfg.model,
+                        "model": norm_model,
                         "messages": msgs,
                         "temperature": temperature,
                         "max_tokens": max_tokens

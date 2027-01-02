@@ -58,6 +58,12 @@ pub fn run_command_with_stdin_and_timeout(
         cmd.process_group(0);
     }
 
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+
     let mut child = cmd
         .spawn()
         .map_err(|err| PlatformError::Command(format!("failed to spawn '{program}': {err}")))?;

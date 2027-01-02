@@ -10,12 +10,15 @@
 //! - Blood-powered self-building `ToolForge` wired directly into chat
 
 pub mod action_guard;
+pub mod conversational;
 pub mod forge;
 pub mod host_router;
 pub mod memory;
 pub mod model_vault;
+pub mod os_secret;
 pub mod policy;
 pub mod router;
+pub mod self_improve;
 pub mod skydive;
 pub mod sys_control;
 pub mod task_planner;
@@ -24,16 +27,22 @@ pub mod trace_log;
 pub mod verifier;
 pub mod vlm_client;
 pub mod voice;
+pub mod voice_gate;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use chrono::Utc;
 use paradox_platform::PlatformBackend;
 use serde_json::{json, Value};
 
 pub use action_guard::{
     diff_ui_elements, is_committing_action, normalize_commit_text, verify_action_outcome,
     ActionVerdict, IdempotencyLedger,
+};
+pub use conversational::{
+    format_turn_reply, strip_step_counters, to_spoken_text, ConversationalReply, ReplyLang,
+    ToneMode,
 };
 pub use forge::blood::{BloodToolchain, ToolCapability};
 pub use forge::{ToolForge, ToolManifest, ToolRuntime};
@@ -44,11 +53,19 @@ pub use host_router::{
 };
 pub use memory::{default_memory_path, ContextualRewrite, MemoryStore, TaskDomain, TurnMemory};
 pub use model_vault::{
-    default_model_vault_path, validate_model_url, ModelEndpointConfig, ModelVaultConfig,
-    ProviderKind,
+    default_model_vault_path, normalize_model_id, validate_model_url, ModelEndpointConfig,
+    ModelVaultConfig, ProviderKind,
+};
+pub use os_secret::{
+    default_os_models_path, import_from_env_file, load_os_models, migrate_legacy_vault,
+    save_os_models,
 };
 pub use policy::{CommandPolicy, CommandPolicyMode, PolicyDecision};
 pub use router::TwoBrainRouter;
+pub use self_improve::{
+    handle_self_improve_command, is_correction_phrase, ArchiveEntry, LearnedHint, SelfImprover,
+    UserProfile,
+};
 pub use skydive::{OverlayEvent, SkydiveCursorAgent, SkydiveReport, StepRecord};
 pub use sys_control::{execute_system_command, SnapDir, SystemCommand, VDeskAction};
 pub use task_planner::{
@@ -69,11 +86,19 @@ pub use voice::{
     clean_text_for_tts, contains_tamil_script, detect_local_tts, is_voice_stop_phrase, LocalTts,
     LocalTtsStatus,
 };
+pub use voice_gate::{GateDecision, GateReason, VoiceGate};
 
 /// Result of handling one local chat turn through `LocalAgent`.
 #[derive(Debug, Clone)]
 pub enum LocalTurnOutcome {
     Reply(String),
+    NeedsCommandApproval { command: String, reason: String },
+}
+
+/// Rich tri-part result keeping UI chat, spoken TTS, and diagnostic detail cleanly separated.
+#[derive(Debug, Clone)]
+pub enum LocalTurnRichOutcome {
+    Reply(ConversationalReply),
     NeedsCommandApproval { command: String, reason: String },
 }
 
@@ -214,6 +239,7 @@ pub fn execute_offline_host_action(
         }
         HostAction::RunTerminal(_)
         | HostAction::ForgeCreate(_)
+        | HostAction::AutoForgeAndRun(_)
         | HostAction::ForgeRun { .. }
         | HostAction::GuiCursor(_)
         | HostAction::Chat => None,
@@ -228,6 +254,9 @@ pub struct LocalAgent {
     forge: Arc<ToolForge>,
     logger: Arc<TraceLogger>,
     memory: Mutex<MemoryStore>,
+    self_improver: Mutex<SelfImprover>,
+    tone: Mutex<ToneMode>,
+    lang_pref: Mutex<Option<ReplyLang>>,
     cancel_flag: Arc<AtomicBool>,
     forge_dirty: AtomicBool,
     history: Mutex<Vec<(String, String)>>,
@@ -248,11 +277,78 @@ impl LocalAgent {
             forge,
             logger: Arc::new(TraceLogger::new(default_log_dir())),
             memory: Mutex::new(MemoryStore::load_default()),
+            self_improver: Mutex::new(SelfImprover::load_default()),
+            tone: Mutex::new(ToneMode::Friend),
+            lang_pref: Mutex::new(None),
             cancel_flag: Arc::new(AtomicBool::new(false)),
             forge_dirty: AtomicBool::new(false),
             history: Mutex::new(Vec::new()),
             recent_user_msgs: Mutex::new(Vec::new()),
         }
+    }
+
+    pub fn with_self_improver(mut self, si: SelfImprover) -> Self {
+        self.self_improver = Mutex::new(si);
+        self
+    }
+
+    pub fn set_tone(&self, tone: ToneMode) {
+        if let Ok(mut t) = self.tone.lock() {
+            *t = tone;
+        }
+        if let Ok(mut si) = self.self_improver.lock() {
+            si.set_preferred_tone(tone);
+        }
+    }
+
+    pub fn set_lang_pref(&self, pref: Option<ReplyLang>) {
+        if let Ok(mut l) = self.lang_pref.lock() {
+            *l = pref;
+        }
+        if let Ok(mut si) = self.self_improver.lock() {
+            si.set_preferred_language(pref);
+        }
+    }
+
+    pub fn self_improver_snapshot(&self) -> UserProfile {
+        self.self_improver
+            .lock()
+            .map(|si| si.profile().clone())
+            .unwrap_or_default()
+    }
+
+    pub fn memory_facts_snapshot(&self) -> Vec<(String, String)> {
+        self.memory
+            .lock()
+            .map(|m| m.snapshot_facts())
+            .unwrap_or_default()
+    }
+
+    pub fn delete_learned_hint(&self, id: &str) -> bool {
+        self.self_improver
+            .lock()
+            .map(|mut si| si.delete_hint(id))
+            .unwrap_or(false)
+    }
+
+    pub fn clear_learned_hints(&self) {
+        if let Ok(mut si) = self.self_improver.lock() {
+            si.clear_hints();
+        }
+    }
+
+    pub fn distill_now(&self) -> bool {
+        self.self_improver
+            .lock()
+            .map(|mut si| si.distill_deterministic())
+            .unwrap_or(false)
+    }
+
+    pub fn recent_archive_entries(&self, limit: usize) -> Vec<ArchiveEntry> {
+        self.self_improver
+            .lock()
+            .map(|si| si.read_recent_archive(limit))
+            .unwrap_or_default()
     }
 
     pub fn with_memory(mut self, store: MemoryStore) -> Self {
@@ -348,10 +444,40 @@ impl LocalAgent {
                    - {\"action\":\"forge_create\",\"arg\":\"<tool description>\"} when asked to build/create a reusable tool\n\
                    - {\"action\":\"chat\",\"arg\":\"\"} for general Q&A only\n\
                    Reply ONLY JSON.";
+    async fn classify_intent_llm(&self, message: &str) -> Option<HostAction> {
+        let catalog = self.forge.catalog_summary(16);
+        let hints = self
+            .self_improver
+            .lock()
+            .map(|si| si.render_hints_block())
+            .unwrap_or_default();
+        let cat_section = if catalog.is_empty() {
+            String::new()
+        } else {
+            format!("\nSaved reusable ToolForge tools (prefer `forge_run` when matching):\n{catalog}\n")
+        };
+        let hint_section = if hints.is_empty() {
+            String::new()
+        } else {
+            format!("\n{hints}\n")
+        };
+        let sys = format!(
+            "Classify the user's message on Windows/Linux desktop into ONE JSON object.\n\
+             Valid actions:\n\
+             - {{\"action\":\"gui\",\"arg\":\"<goal>\"}} for clicking, drawing, Paint, playing a song by name, navigating UI\n\
+             - {{\"action\":\"open_app\",\"arg\":\"<app name>\"}} for opening a single app\n\
+             - {{\"action\":\"volume\",\"arg\":\"max|up|down|mute|unmute|0..100\"}} for volume control\n\
+             - {{\"action\":\"settings\",\"arg\":\"ms-settings:sound|display|network-wifi|bluetooth|\"}} for OS settings\n\
+             - {{\"action\":\"forge_run\",\"arg\":\"<saved_tool_name>\",\"input\":{{}}}} to reuse a saved ToolForge tool\n\
+             - {{\"action\":\"auto_forge\",\"arg\":\"<goal>\"}} when a small safe script/tool solves the task faster/better than GUI clicking\n\
+             - {{\"action\":\"forge_create\",\"arg\":\"<tool description>\"}} when explicitly asked to build/create a reusable tool\n\
+             - {{\"action\":\"chat\",\"arg\":\"\"}} for general Q&A only\n\
+             {cat_section}{hint_section}Reply ONLY JSON."
+        );
         let hist = vec![("user".to_string(), message.trim().to_string())];
         let resp = self
             .router
-            .chat_text_opts(sys, &hist, VisionTier::Fast, 0.0, 96, 0.0)
+            .chat_text_opts(&sys, &hist, VisionTier::Fast, 0.0, 128, 0.0)
             .await
             .ok()?;
         let v = parse_json_object(&resp.text)?;
@@ -383,106 +509,157 @@ impl LocalAgent {
             } else {
                 "ms-settings:".to_string()
             })),
+            "forge_run" if !arg.is_empty() => {
+                let input_json = v
+                    .get("input")
+                    .map(|val| val.to_string())
+                    .unwrap_or_else(|| "{}".to_string());
+                Some(HostAction::ForgeRun {
+                    name: arg.to_string(),
+                    input_json,
+                })
+            }
+            "auto_forge" if !arg.is_empty() => Some(HostAction::AutoForgeAndRun(arg.to_string())),
             "forge_create" if !arg.is_empty() => Some(HostAction::ForgeCreate(arg.to_string())),
             _ => None,
         }
     }
 
-    async fn run_forge_create(&self, spec: &str) -> String {
+    async fn run_forge_create(&self, spec: &str, auto_mode: bool) -> String {
         let prefer_blood = self.forge.blood_status().is_some();
         let runtime_hint = if prefer_blood {
             "blood (entrypoint main.blood, include exact `needs { ... }` using only FsRead, FsWrite, Clock, Process, Env)"
         } else {
             "python (entrypoint tool.py, reads JSON object from sys.stdin and prints JSON object to stdout)"
         };
-        let sys = format!(
-            "You are PARADOX ToolForge. Generate a tiny, safe, self-contained tool matching the user's spec.\n\
-             Preferred runtime: {runtime_hint}.\n\
-             Allowed capabilities ONLY: FsRead, FsWrite, Clock, Process, Env (NO Net!).\n\
-             Reply ONLY JSON with keys:\n\
-             {{\"name\":\"snake_case_name\",\"description\":\"...\",\"runtime\":\"blood|python|powershell|node\",\
-               \"entrypoint\":\"tool.py\",\"capabilities\":[\"FsRead\"],\"source\":\"...\",\"test_input\":{{}}}}"
-        );
-        let hist = vec![("user".to_string(), spec.to_string())];
-        let resp = match self
-            .router
-            .chat_text_opts(&sys, &hist, VisionTier::Expert, 0.1, 1400, 0.0)
-            .await
-        {
-            Ok(r) => r,
-            Err(e) => return format!("ToolForge generation failed: {e}"),
-        };
-        let Some(v) = parse_json_object(&resp.text) else {
-            return "ToolForge could not parse generated tool JSON.".into();
-        };
-        let name = v.get("name").and_then(Value::as_str).unwrap_or("").trim();
-        let description = v.get("description").and_then(Value::as_str).unwrap_or(spec);
-        let runtime = match v
-            .get("runtime")
-            .and_then(Value::as_str)
-            .unwrap_or("python")
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            "blood" => ToolRuntime::Blood,
-            "powershell" | "ps1" => ToolRuntime::PowerShell,
-            "node" | "js" => ToolRuntime::Node,
-            _ => ToolRuntime::Python,
-        };
-        let entrypoint = v
-            .get("entrypoint")
-            .and_then(Value::as_str)
-            .unwrap_or(match runtime {
-                ToolRuntime::Blood => "main.blood",
-                ToolRuntime::PowerShell => "tool.ps1",
-                ToolRuntime::Node => "tool.js",
-                ToolRuntime::Python => "tool.py",
-            });
-        let source = v.get("source").and_then(Value::as_str).unwrap_or("");
-        if name.is_empty() || source.trim().is_empty() {
-            return "ToolForge generated incomplete tool name or source.".into();
-        }
-        let mut capabilities = Vec::new();
-        if let Some(arr) = v.get("capabilities").and_then(Value::as_array) {
-            for item in arr {
-                if let Some(s) = item.as_str() {
-                    if let Some(cap) = ToolCapability::from_blood_name(s) {
-                        capabilities.push(cap);
-                    } else {
-                        return format!("ToolForge blocked unknown capability '{s}'.");
+        let mut last_err: Option<String> = None;
+        for attempt in 0..2 {
+            let repair_note = match &last_err {
+                Some(err) => format!("\nPrevious attempt failed verification with stderr/error:\n{err}\nFix the issue and return valid JSON."),
+                None => String::new(),
+            };
+            let sys = format!(
+                "You are PARADOX ToolForge. Generate a tiny, safe, self-contained tool matching the user's spec.\n\
+                 Preferred runtime: {runtime_hint}.\n\
+                 Allowed capabilities ONLY: FsRead, FsWrite, Clock, Process, Env (NO Net!).\n\
+                 Reply ONLY JSON with keys:\n\
+                 {{\"name\":\"snake_case_name\",\"description\":\"...\",\"runtime\":\"blood|python|powershell|node\",\
+                   \"entrypoint\":\"tool.py\",\"capabilities\":[\"FsRead\"],\"source\":\"...\",\"test_input\":{{}}}}{repair_note}"
+            );
+            let hist = vec![("user".to_string(), spec.to_string())];
+            let resp = match self
+                .router
+                .chat_text_opts(&sys, &hist, VisionTier::Expert, 0.1, 1400, 0.0)
+                .await
+            {
+                Ok(r) => r,
+                Err(e) => return format!("ToolForge generation failed: {e}"),
+            };
+            let Some(v) = parse_json_object(&resp.text) else {
+                last_err = Some("Response was not a valid JSON object.".into());
+                continue;
+            };
+            let name = v.get("name").and_then(Value::as_str).unwrap_or("").trim();
+            let description = v.get("description").and_then(Value::as_str).unwrap_or(spec);
+            let runtime = match v
+                .get("runtime")
+                .and_then(Value::as_str)
+                .unwrap_or("python")
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "blood" => ToolRuntime::Blood,
+                "powershell" | "ps1" => ToolRuntime::PowerShell,
+                "node" | "js" => ToolRuntime::Node,
+                _ => ToolRuntime::Python,
+            };
+            let entrypoint = v
+                .get("entrypoint")
+                .and_then(Value::as_str)
+                .unwrap_or(match runtime {
+                    ToolRuntime::Blood => "main.blood",
+                    ToolRuntime::PowerShell => "tool.ps1",
+                    ToolRuntime::Node => "tool.js",
+                    ToolRuntime::Python => "tool.py",
+                });
+            let source = v.get("source").and_then(Value::as_str).unwrap_or("");
+            if name.is_empty() || source.trim().is_empty() {
+                last_err = Some("Incomplete tool name or source.".into());
+                continue;
+            }
+            // Enforce CommandPolicy hard-blocks on generated script contents before saving/running.
+            if let Ok(pol) = self.policy.lock() {
+                if let PolicyDecision::Block { reason, .. } = pol.evaluate(source) {
+                    return format!("ToolForge blocked unsafe generated code: {reason}");
+                }
+            }
+            let mut capabilities = Vec::new();
+            let mut bad_cap = None;
+            if let Some(arr) = v.get("capabilities").and_then(Value::as_array) {
+                for item in arr {
+                    if let Some(s) = item.as_str() {
+                        if let Some(cap) = ToolCapability::from_blood_name(s) {
+                            capabilities.push(cap);
+                        } else {
+                            bad_cap = Some(s.to_string());
+                            break;
+                        }
                     }
                 }
             }
-        }
-        let test_input = v.get("test_input").cloned().unwrap_or_else(|| Value::Object(Default::default()));
-        let manifest = ToolManifest {
-            name: name.to_string(),
-            description: description.to_string(),
-            runtime,
-            capabilities,
-            entrypoint: entrypoint.to_string(),
-            timeout_ms: 15_000,
-        };
-        match self
-            .forge
-            .create_and_verify_tool(manifest, source, test_input.clone())
-        {
-            Ok(saved) => {
-                self.forge_dirty.store(true, Ordering::Release);
-                let sample = self
-                    .forge
-                    .execute_tool(&saved.name, test_input)
-                    .map(|out| out.to_string())
-                    .unwrap_or_else(|e| format!("smoke error: {e}"));
-                format!(
-                    "Forged & verified '{}' ({}) — saved to Forge tab.\nTest output: {}",
-                    saved.name,
-                    saved.runtime.label(),
-                    sample.chars().take(400).collect::<String>()
-                )
+            if let Some(s) = bad_cap {
+                return format!("ToolForge blocked unknown capability '{s}'.");
             }
-            Err(e) => format!("ToolForge verification rejected '{name}': {e}"),
+            let test_input = v
+                .get("test_input")
+                .cloned()
+                .unwrap_or_else(|| Value::Object(Default::default()));
+            let manifest = ToolManifest {
+                name: name.to_string(),
+                description: description.to_string(),
+                runtime,
+                capabilities,
+                entrypoint: entrypoint.to_string(),
+                timeout_ms: 15_000,
+            };
+            match self
+                .forge
+                .create_and_verify_or_cleanup(manifest, source, test_input.clone())
+            {
+                Ok(saved) => {
+                    self.forge_dirty.store(true, Ordering::Release);
+                    let sample = self
+                        .forge
+                        .execute_tool(&saved.name, test_input)
+                        .map(|out| out.to_string())
+                        .unwrap_or_else(|e| format!("smoke error: {e}"));
+                    let clean_sample: String = sample.chars().take(300).collect();
+                    return if auto_mode {
+                        format!(
+                            "I built and ran a helper tool called '{}' and got: {}",
+                            saved.name, clean_sample
+                        )
+                    } else {
+                        format!(
+                            "Saved and verified '{}' in your Forge tab. Result: {}",
+                            saved.name, clean_sample
+                        )
+                    };
+                }
+                Err(e) => {
+                    let msg = redact_secrets(&e.to_string());
+                    if attempt == 0 && !msg.contains("not permitted") {
+                        last_err = Some(msg.chars().take(240).collect());
+                        continue;
+                    }
+                    return format!("I couldn't verify the helper tool '{name}': {msg}");
+                }
+            }
         }
+        format!(
+            "I couldn't build a verified helper tool just now ({}).",
+            last_err.unwrap_or_else(|| "unknown error".into())
+        )
     }
 
     fn run_forge_exec(&self, name: &str, input_json: &str) -> String {
@@ -550,7 +727,7 @@ impl LocalAgent {
         F: FnMut(String, usize, usize),
         G: FnMut(OverlayEvent),
     {
-        // 1. Direct local memory commands ("remember that ...", "what did you just do", "forget ...").
+        // 1. Direct local memory & self-improvement commands.
         if let Some(mem_reply) = self
             .memory
             .lock()
@@ -558,6 +735,14 @@ impl LocalAgent {
             .and_then(|mut m| m.handle_memory_command(message))
         {
             return LocalTurnOutcome::Reply(mem_reply);
+        }
+        if let Some(si_reply) = self
+            .self_improver
+            .lock()
+            .ok()
+            .and_then(|mut si| handle_self_improve_command(&mut si, message))
+        {
+            return LocalTurnOutcome::Reply(si_reply);
         }
 
         // 1b. Native wallpaper undo ("change back to that well pepper?" / "previous wallpaper").
@@ -853,11 +1038,27 @@ impl LocalAgent {
             }
             HostAction::ForgeCreate(spec) => {
                 mem_domain = TaskDomain::Forge;
-                self.run_forge_create(&spec).await
+                let r = self.run_forge_create(&spec, false).await;
+                if r.contains("couldn't") || r.contains("blocked") || r.contains("failed") {
+                    mem_ok = false;
+                }
+                r
+            }
+            HostAction::AutoForgeAndRun(spec) => {
+                mem_domain = TaskDomain::Forge;
+                let r = self.run_forge_create(&spec, true).await;
+                if r.contains("couldn't") || r.contains("blocked") || r.contains("failed") {
+                    mem_ok = false;
+                }
+                r
             }
             HostAction::ForgeRun { name, input_json } => {
                 mem_domain = TaskDomain::Forge;
-                self.run_forge_exec(&name, &input_json)
+                let r = self.run_forge_exec(&name, &input_json);
+                if r.starts_with("Tool '") && (r.contains("failed:") || r.starts_with("Invalid JSON")) {
+                    mem_ok = false;
+                }
+                r
             }
             HostAction::GuiCursor(goal) => {
                 store_in_history = false;
@@ -914,14 +1115,39 @@ impl LocalAgent {
                 } else {
                     format!("\n\nVERIFIED WORKING MEMORY:\n{mem_context}")
                 };
+                let hints_text = self
+                    .self_improver
+                    .lock()
+                    .map(|si| si.render_hints_block())
+                    .unwrap_or_default();
+                let hints_section = if hints_text.trim().is_empty() {
+                    String::new()
+                } else {
+                    format!("\n\n{hints_text}")
+                };
+                let active_tone = self.tone.lock().map(|t| *t).unwrap_or_default();
+                let lang_hint = self
+                    .lang_pref
+                    .lock()
+                    .ok()
+                    .and_then(|l| *l)
+                    .unwrap_or_else(|| ReplyLang::detect(message));
+                let lang_rule = match lang_hint {
+                    ReplyLang::Ta => "Reply naturally in conversational Tamil (தமிழ்). Do not read raw file paths or error codes.",
+                    ReplyLang::Tanglish => "Reply naturally in friendly Tanglish (Tamil written in English letters) without being robotic.",
+                    ReplyLang::En => "Reply naturally in clear, spoken-friendly English.",
+                };
                 let sys = format!(
                     "You are PARADOX, a local desktop assistant running on {} ({}).\n\
+                     STYLE: {} {}\n\
                      STRICT RULES:\n\
                      1. This is a TEXT-ONLY reply — NO screen capture, cursor, click, draw, file-save, brightness, wallpaper, or volume tool ran in this turn.\n\
-                     2. NEVER pretend you see the screen, NEVER narrate fake steps, NEVER say a drawing/file/volume/brightness/wallpaper change succeeded, NEVER output `(fast=...` or recommend Siri/macOS shortcuts on Windows.\n\
-                     3. Keep answers concise (<= 4 sentences).{ctx_section}",
+                     2. NEVER pretend you see the screen, NEVER narrate fake steps, NEVER say a drawing/file/volume/brightness/wallpaper change succeeded, NEVER output `(fast=...`, raw paths, JSON, or Siri/macOS shortcuts on Windows.\n\
+                     3. Keep answers natural and concise (<= 3 sentences).{ctx_section}{hints_section}",
                     friendly_os_name(),
-                    std::env::consts::ARCH
+                    std::env::consts::ARCH,
+                    active_tone.prompt_directive(),
+                    lang_rule
                 );
                 match self
                     .router
@@ -950,19 +1176,40 @@ impl LocalAgent {
             }
         };
 
+        let clean_chat = {
+            let tone = self.tone.lock().map(|t| *t).unwrap_or_default();
+            let pref = self.lang_pref.lock().ok().and_then(|l| *l);
+            format_turn_reply(message, &reply, pref, tone, !mem_ok)
+        };
         if let Ok(mut m) = self.memory.lock() {
             m.record_turn(
                 message,
                 &route_str,
                 mem_domain,
-                mem_app,
+                mem_app.clone(),
                 mem_ok,
-                &sanitize_history_reply(&reply),
+                &sanitize_history_reply(&clean_chat.chat_text),
             );
+        }
+        if let Ok(mut si) = self.self_improver.lock() {
+            si.record_turn(ArchiveEntry {
+                ts: Utc::now().to_rfc3339(),
+                user: message.to_string(),
+                chat_reply: clean_chat.chat_text.clone(),
+                route: route_str.clone(),
+                domain: format!("{mem_domain:?}").to_ascii_lowercase(),
+                app: mem_app,
+                ok: mem_ok,
+                language: clean_chat.language,
+                error_kind: if mem_ok { None } else { Some("turn_failed".into()) },
+            });
+            if si.should_distill(message, mem_ok) {
+                si.distill_deterministic();
+            }
         }
 
         if store_in_history {
-            let clean_reply = sanitize_history_reply(&reply);
+            let clean_reply = sanitize_history_reply(&clean_chat.chat_text);
             if let Ok(mut h) = self.history.lock() {
                 h.push(("user".to_string(), message.trim().to_string()));
                 h.push(("assistant".to_string(), clean_reply));
@@ -974,9 +1221,39 @@ impl LocalAgent {
         }
         self.logger.record(
             "chat_reply",
-            json!({"reply": reply.chars().take(500).collect::<String>()}),
+            json!({
+                "reply": clean_chat.chat_text.chars().take(500).collect::<String>(),
+                "tech": clean_chat.tech_detail.chars().take(500).collect::<String>(),
+            }),
         );
-        LocalTurnOutcome::Reply(reply)
+        LocalTurnOutcome::Reply(clean_chat.chat_text)
+    }
+
+    /// Handle a chat turn returning cleanly separated `(chat_text, spoken_text, tech_detail, language)`.
+    pub async fn handle_chat_rich_with_hooks<F, G>(
+        &self,
+        message: &str,
+        on_progress: F,
+        on_overlay: G,
+    ) -> LocalTurnRichOutcome
+    where
+        F: FnMut(String, usize, usize),
+        G: FnMut(OverlayEvent),
+    {
+        match self
+            .handle_chat_with_hooks(message, on_progress, on_overlay)
+            .await
+        {
+            LocalTurnOutcome::Reply(raw) => {
+                let tone = self.tone.lock().map(|t| *t).unwrap_or_default();
+                let pref = self.lang_pref.lock().ok().and_then(|l| *l);
+                let failed = raw.contains("couldn't") || raw.contains("temporarily busy");
+                LocalTurnRichOutcome::Reply(format_turn_reply(message, &raw, pref, tone, failed))
+            }
+            LocalTurnOutcome::NeedsCommandApproval { command, reason } => {
+                LocalTurnRichOutcome::NeedsCommandApproval { command, reason }
+            }
+        }
     }
 
     pub async fn handle_chat_with_hooks<F, G>(
@@ -1280,6 +1557,102 @@ mod tests {
             _ => panic!("expected memory listing"),
         }
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn local_agent_returns_clean_chat_and_triggers_auto_forge() {
+        struct SeqBackend {
+            calls: Mutex<usize>,
+        }
+        impl VlmBackend for SeqBackend {
+            fn id(&self) -> &str { "seq" }
+            fn model(&self) -> &str { "seq-m" }
+            fn is_configured(&self) -> bool { true }
+            fn analyze_image<'a>(
+                &'a self,
+                _p: &'a str,
+                _j: &'a [u8],
+                tier: VisionTier,
+                _t: Duration,
+            ) -> BoxFuture<'a, Result<VlmResponse, NodeError>> {
+                Box::pin(async move {
+                    Ok(VlmResponse {
+                        text: "ok".into(),
+                        provider: "seq".into(),
+                        model: "seq-m".into(),
+                        tier,
+                        latency_ms: 1,
+                        used_fallback: false,
+                    })
+                })
+            }
+            fn chat_text<'a>(
+                &'a self,
+                _s: &'a str,
+                _h: &'a [(String, String)],
+                tier: VisionTier,
+                _t: Duration,
+            ) -> BoxFuture<'a, Result<VlmResponse, NodeError>> {
+                let n = {
+                    let mut g = self.calls.lock().unwrap();
+                    let cur = *g;
+                    *g += 1;
+                    cur
+                };
+                let text = match n {
+                    0 => r#"{"action":"auto_forge","arg":"sum two numbers"}"#.to_string(),
+                    1 => r#"{"name":"quick_sum","description":"sums a and b","runtime":"python","entrypoint":"tool.py","capabilities":[],"source":"import json,sys\nd=json.load(sys.stdin)\nprint(json.dumps({'sum':d.get('a',0)+d.get('b',0)}))\n","test_input":{"a":4,"b":5}}"#.to_string(),
+                    _ => r#"{"action":"forge_run","arg":"quick_sum","input":{"a":10,"b":15}}"#.to_string(),
+                };
+                Box::pin(async move {
+                    Ok(VlmResponse {
+                        text,
+                        provider: "seq".into(),
+                        model: "seq-m".into(),
+                        tier,
+                        latency_ms: 1,
+                        used_fallback: false,
+                    })
+                })
+            }
+        }
+
+        let mock = Arc::new(MockPlatform::new(1280, 720));
+        let dir = std::env::temp_dir().join(format!("paradox-autoforge-{}", uuid::Uuid::new_v4()));
+        let forge = Arc::new(ToolForge::new(dir.join("forge"), vec![ToolCapability::FsRead]));
+        let router = Arc::new(TwoBrainRouter::new(
+            Arc::new(SeqBackend { calls: Mutex::new(0) }),
+            None,
+            None,
+        ));
+        let agent = LocalAgent::new(
+            mock as Arc<dyn PlatformBackend>,
+            router,
+            CommandPolicyMode::AutonomousSafe,
+            forge,
+        )
+        .with_memory(MemoryStore::load(dir.join("memory.json")))
+        .with_self_improver(SelfImprover::load(dir.join("si")));
+
+        // Turn 1: auto-creates, verifies, and executes quick_sum.
+        match agent.handle_chat_rich_with_hooks("calculate sum 4 and 5", |_, _, _| {}, |_| {}).await {
+            LocalTurnRichOutcome::Reply(r) => {
+                assert!(r.chat_text.contains("quick_sum"));
+                assert!(!r.chat_text.contains("(fast="));
+                assert!(!r.chat_text.contains("import json"));
+                assert!(!r.spoken_text.contains("C:\\"));
+            }
+            _ => panic!("expected rich reply"),
+        }
+        assert!(agent.take_forge_updated());
+        assert_eq!(agent.recent_archive_entries(5).len(), 1);
+
+        // Turn 2: reuses saved quick_sum directly.
+        match agent.handle_chat_rich_with_hooks("calculate sum 10 and 15", |_, _, _| {}, |_| {}).await {
+            LocalTurnRichOutcome::Reply(r) => assert!(r.chat_text.contains("25")),
+            _ => panic!("expected reused tool output"),
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

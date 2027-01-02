@@ -85,6 +85,25 @@ impl Drop for ModelEndpointConfig {
     }
 }
 
+/// Normalize known provider model ID casing/prefixes so endpoints never reject lowercase aliases.
+pub fn normalize_model_id(kind: ProviderKind, raw: &str) -> String {
+    let trimmed = raw.trim();
+    match kind {
+        ProviderKind::ModalQwen | ProviderKind::OpenAiCompat => {
+            let low = trimmed.to_ascii_lowercase();
+            if low == "qwen4-35b-a3b" || low == "qwen/qwen4-35b-a3b" {
+                "Qwen/Qwen4-35B-A3B".to_string()
+            } else {
+                trimmed.to_string()
+            }
+        }
+        ProviderKind::Gemini => trimmed
+            .trim_start_matches("models/")
+            .trim()
+            .to_string(),
+    }
+}
+
 impl ModelEndpointConfig {
     pub fn is_configured(&self) -> bool {
         let model_ok = !self.model.trim().is_empty();
@@ -101,7 +120,8 @@ impl ModelEndpointConfig {
     }
 
     pub fn validate(&self) -> Result<(), NodeError> {
-        if self.model.trim().is_empty() {
+        let normalized = normalize_model_id(self.kind, &self.model);
+        if normalized.is_empty() {
             return Err(NodeError::Config(format!("{}: model ID is required", self.label)));
         }
         let url_to_check = if self.kind == ProviderKind::Gemini && self.base_url.trim().is_empty() {
@@ -122,7 +142,7 @@ impl ModelEndpointConfig {
             label: "System-1 Fast (Cursor Grounder)".to_string(),
             kind: ProviderKind::ModalQwen,
             base_url: String::new(),
-            model: "qwen4-35b-a3b".to_string(),
+            model: "Qwen/Qwen4-35B-A3B".to_string(),
             api_key: String::new(),
             proxy_token_id: String::new(),
             proxy_token_secret: String::new(),
@@ -308,6 +328,26 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), before);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn normalize_qwen_id() {
+        assert_eq!(
+            normalize_model_id(ProviderKind::ModalQwen, "qwen4-35b-a3b"),
+            "Qwen/Qwen4-35B-A3B"
+        );
+        assert_eq!(
+            normalize_model_id(ProviderKind::ModalQwen, "QWEN/qwen4-35b-a3b"),
+            "Qwen/Qwen4-35B-A3B"
+        );
+        assert_eq!(
+            normalize_model_id(ProviderKind::Gemini, "models/gemini-3-flash-preview"),
+            "gemini-3-flash-preview"
+        );
+        assert_eq!(
+            normalize_model_id(ProviderKind::OpenAiCompat, " gpt-4o-mini "),
+            "gpt-4o-mini"
+        );
     }
 
     #[test]

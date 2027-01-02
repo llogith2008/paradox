@@ -174,6 +174,52 @@ impl ToolForge {
         Ok(manifest)
     }
 
+    /// Create, verify/smoke-test, and clean up `<root>/<name>/` if verification fails so no
+    /// broken tool ever remains registered in `list_tools()`.
+    pub fn create_and_verify_or_cleanup(
+        &self,
+        manifest: ToolManifest,
+        source: &str,
+        test_input: Value,
+    ) -> Result<ToolManifest, NodeError> {
+        let clean_name = Self::validate_tool_name(&manifest.name)?;
+        match self.create_and_verify_tool(manifest, source, test_input) {
+            Ok(saved) => Ok(saved),
+            Err(err) => {
+                let dir = self.root_dir.join(clean_name);
+                if dir.exists() {
+                    let _ = fs::remove_dir_all(&dir);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// Compact summary of saved tools injected into intent/planner prompts for automatic reuse.
+    pub fn catalog_summary(&self, max_items: usize) -> String {
+        let tools = self.list_tools();
+        if tools.is_empty() || max_items == 0 {
+            return String::new();
+        }
+        tools
+            .into_iter()
+            .take(max_items)
+            .map(|t| {
+                let caps = if t.capabilities.is_empty() {
+                    "none".to_string()
+                } else {
+                    t.capabilities
+                        .iter()
+                        .map(|c| c.badge())
+                        .collect::<Vec<_>>()
+                        .join(",")
+                };
+                format!("- {}: {} [caps: {caps}]", t.name, t.description)
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     pub fn list_tools(&self) -> Vec<ToolManifest> {
         let Ok(entries) = fs::read_dir(&self.root_dir) else {
             return Vec::new();
@@ -349,6 +395,66 @@ mod tests {
         assert!(err.contains("timed out"));
 
         assert!(forge.delete_tool("adder").unwrap());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn catalog_summary_lists_and_caps_tools() {
+        let dir = std::env::temp_dir().join(format!("paradox-forge-cat-{}", uuid::Uuid::new_v4()));
+        let forge = ToolForge::new(dir.clone(), vec![ToolCapability::FsRead, ToolCapability::Clock]);
+        for i in 0..3 {
+            let m = ToolManifest {
+                name: format!("tool_{i}"),
+                description: format!("helper {i}"),
+                runtime: ToolRuntime::Python,
+                capabilities: vec![ToolCapability::Clock],
+                entrypoint: "tool.py".into(),
+                timeout_ms: 5_000,
+            };
+            forge
+                .create_and_verify_tool(m, "import sys,json\nprint('{}')\n", json!({}))
+                .unwrap();
+        }
+        let summary = forge.catalog_summary(2);
+        assert_eq!(summary.lines().count(), 2);
+        assert!(summary.contains("tool_0"));
+        assert!(summary.contains("Clock"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_repair_cleans_up_dir_and_never_leaves_broken_tool() {
+        let dir = std::env::temp_dir().join(format!("paradox-forge-clean-{}", uuid::Uuid::new_v4()));
+        let forge = ToolForge::new(dir.clone(), vec![ToolCapability::FsRead]);
+
+        // Net cap rejected BEFORE creating tool dir.
+        let net_m = ToolManifest {
+            name: "net_probe".into(),
+            description: "disallowed net".into(),
+            runtime: ToolRuntime::Python,
+            capabilities: vec![ToolCapability::Net],
+            entrypoint: "tool.py".into(),
+            timeout_ms: 5_000,
+        };
+        assert!(forge
+            .create_and_verify_or_cleanup(net_m, "print('{}')\n", json!({}))
+            .is_err());
+        assert!(!dir.join("net_probe").exists());
+
+        // Broken syntax fails smoke test and cleans up dir cleanly.
+        let bad_m = ToolManifest {
+            name: "broken_tool".into(),
+            description: "bad python".into(),
+            runtime: ToolRuntime::Python,
+            capabilities: vec![],
+            entrypoint: "tool.py".into(),
+            timeout_ms: 5_000,
+        };
+        assert!(forge
+            .create_and_verify_or_cleanup(bad_m, "def broken(: pass\n", json!({}))
+            .is_err());
+        assert!(!dir.join("broken_tool").exists());
+        assert!(forge.list_tools().is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 }

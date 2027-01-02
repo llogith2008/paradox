@@ -33,6 +33,7 @@ pub enum HostAction {
     SystemControl(SystemCommand),
     RunTerminal(String),
     ForgeCreate(String),
+    AutoForgeAndRun(String),
     ForgeRun { name: String, input_json: String },
     GuiCursor(String),
     Chat,
@@ -585,6 +586,7 @@ pub fn looks_actionable(input: &str) -> bool {
         "sketch", "play", "pause", "skip", "song", "music", "volume", "volum", "mute",
         "sound", "bright", "type", "write", "send", "search", "scroll", "drag", "save",
         "install", "download", "build", "create", "forge", "run ", "execute", "check ",
+        "calculate", "compute", "convert", "count ", "parse ", "generate ",
         "setting", "seeting", "seting", "wifi", "bluetooth", "terminal", "screenshot",
     ];
     CUES.iter().any(|c| low.contains(c))

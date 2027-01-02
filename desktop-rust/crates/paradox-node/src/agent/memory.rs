@@ -456,6 +456,15 @@ impl MemoryStore {
     pub fn recent_user_messages(&self) -> Vec<String> {
         self.data.turns.iter().map(|t| t.user.clone()).collect()
     }
+
+    /// Snapshot of saved user facts for the `Memory` UI tab.
+    pub fn snapshot_facts(&self) -> Vec<(String, String)> {
+        self.data
+            .facts
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    }
 }
 
 fn parse_elliptical_percent(low: &str) -> Option<u8> {

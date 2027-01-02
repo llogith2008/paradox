@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::NodeError;
 
-const MAX_TTS_CHARS: usize = 420;
+const MAX_TTS_CHARS: usize = 320;
 const EN_VOICE_FILE: &str = "en_US-lessac-medium.onnx";
 const TA_VOICE_FILE: &str = "ta_IN-google-medium.onnx";
 #[cfg(target_os = "windows")]
@@ -34,6 +34,10 @@ pub struct LocalTtsStatus {
     pub runtime: String, // "piper:<path>" | "windows_sapi" | "os_speech"
     pub en_voice_ready: bool,
     pub ta_voice_ready: bool,
+    #[serde(default)]
+    pub ta_sidecar_ready: bool,
+    #[serde(default)]
+    pub ta_runtime: String,
 }
 
 struct TempWavGuard(PathBuf);
@@ -61,12 +65,24 @@ fn find_bundled_piper() -> Option<(PathBuf, PathBuf)> {
     }
 }
 
+fn find_bundled_piper_ta() -> Option<(PathBuf, PathBuf)> {
+    let dir = exe_dir()?.join("piper-ta");
+    let bin = if cfg!(windows) {
+        dir.join("piper-ta.exe")
+    } else {
+        dir.join("piper-ta")
+    };
+    if bin.is_file() {
+        Some((bin, dir))
+    } else {
+        None
+    }
+}
+
 fn find_tts_voice(want_tamil: bool) -> Option<PathBuf> {
     let tts_dir = exe_dir()?.join("models").join("tts");
     if want_tamil {
         let ta = tts_dir.join(TA_VOICE_FILE);
-        // Only use Piper for Tamil Unicode if a compatible Tamil voice is present;
-        // otherwise return None so OS speech handles Tamil instead of an English voice.
         return if ta.is_file() { Some(ta) } else { None };
     }
     let en = tts_dir.join(EN_VOICE_FILE);
@@ -82,42 +98,53 @@ pub fn contains_tamil_script(text: &str) -> bool {
     text.chars().any(|c| ('\u{0B80}'..='\u{0BFF}').contains(&c))
 }
 
-/// Inspect bundled Piper binary and English/Tamil neural voice models next to the executable.
+/// Inspect bundled Piper EN (`2023.11.14-2`, MIT) and `piper-ta` sidecar (`piper1-gpl`, GPL-3.0).
 pub fn detect_local_tts() -> LocalTtsStatus {
+    let en_ok = exe_dir()
+        .map(|d| d.join("models").join("tts").join(EN_VOICE_FILE).is_file())
+        .unwrap_or(false);
+    let ta_ok = exe_dir()
+        .map(|d| d.join("models").join("tts").join(TA_VOICE_FILE).is_file())
+        .unwrap_or(false);
+    let ta_sidecar = find_bundled_piper_ta();
+    let ta_sidecar_ready = ta_sidecar.is_some() && ta_ok;
+    let ta_runtime = ta_sidecar
+        .as_ref()
+        .map(|(bin, _)| format!("piper-ta:{}", bin.display()))
+        .unwrap_or_default();
+
     if let Some((bin, _dir)) = find_bundled_piper() {
-        let en_ok = exe_dir()
-            .map(|d| d.join("models").join("tts").join(EN_VOICE_FILE).is_file())
-            .unwrap_or(false);
-        let ta_ok = exe_dir()
-            .map(|d| d.join("models").join("tts").join(TA_VOICE_FILE).is_file())
-            .unwrap_or(false);
-        if en_ok || ta_ok {
+        if en_ok || ta_sidecar_ready {
             return LocalTtsStatus {
                 bundled: true,
                 runtime: format!("piper:{}", bin.display()),
                 en_voice_ready: en_ok,
                 ta_voice_ready: ta_ok,
+                ta_sidecar_ready,
+                ta_runtime,
             };
         }
     }
     LocalTtsStatus {
-        bundled: false,
+        bundled: ta_sidecar_ready,
         runtime: if cfg!(windows) {
             "windows_sapi".into()
         } else {
             "os_speech".into()
         },
         en_voice_ready: false,
-        ta_voice_ready: false,
+        ta_voice_ready: ta_ok,
+        ta_sidecar_ready,
+        ta_runtime,
     }
 }
 
-/// Return true if a transcribed voice utterance is an immediate barge-in stop command.
+/// Return true if a transcribed voice utterance is an immediate barge-in stop command (EN + TA).
 pub fn is_voice_stop_phrase(text: &str) -> bool {
-    let low = text
+    let trimmed = text
         .trim()
-        .trim_matches(|c: char| matches!(c, '.' | '!' | '?' | ',' | ';' | ':' | '"' | '\''))
-        .to_ascii_lowercase();
+        .trim_matches(|c: char| matches!(c, '.' | '!' | '?' | ',' | ';' | ':' | '"' | '\'' | '।'));
+    let low = trimmed.to_ascii_lowercase();
     matches!(
         low.as_str(),
         "stop"
@@ -131,6 +158,9 @@ pub fn is_voice_stop_phrase(text: &str) -> bool {
             | "shut up"
             | "wait stop"
             | "pause stop"
+    ) || matches!(
+        trimmed,
+        "நிறுத்து" | "போதும்" | "வேண்டாம்" | "பாரடாக்ஸ் நிறுத்து"
     )
 }
 
@@ -310,6 +340,17 @@ impl LocalTts {
     }
 
     pub fn speak_async_with_lang(&self, text: &str, lang_hint: &str) -> Result<(), NodeError> {
+        self.speak_async_with_fallback(text, text, lang_hint)
+    }
+
+    /// Speak offline using `piper-ta` sidecar for Tamil, legacy `piper` for English, and falling
+    /// back to `en_fallback` on Piper EN if Tamil sidecar is absent (so users never hear silence).
+    pub fn speak_async_with_fallback(
+        &self,
+        text: &str,
+        en_fallback: &str,
+        lang_hint: &str,
+    ) -> Result<(), NodeError> {
         let cleaned = clean_text_for_tts(text);
         if cleaned.is_empty() {
             return Ok(());
@@ -319,15 +360,29 @@ impl LocalTts {
         let want_tamil =
             contains_tamil_script(&cleaned) || lang_hint.to_ascii_lowercase().starts_with("ta");
 
-        // Priority 1: Bundled Piper neural TTS (crystal-clear offline speech, zero API key!).
-        if let (Some((piper_bin, piper_dir)), Some(voice_onnx)) =
-            (find_bundled_piper(), find_tts_voice(want_tamil))
-        {
+        let selected_engine = if want_tamil {
+            if let (Some(ta_bin), Some(ta_onnx)) = (find_bundled_piper_ta(), find_tts_voice(true)) {
+                Some((ta_bin, ta_onnx, "--output-file", cleaned.clone()))
+            } else if !contains_tamil_script(en_fallback) && !en_fallback.trim().is_empty() {
+                // Dev build without piper-ta sidecar: speak clean English fallback on Piper EN.
+                find_bundled_piper()
+                    .zip(find_tts_voice(false))
+                    .map(|(en_bin, en_onnx)| (en_bin, en_onnx, "--output_file", clean_text_for_tts(en_fallback)))
+            } else {
+                None
+            }
+        } else {
+            find_bundled_piper()
+                .zip(find_tts_voice(false))
+                .map(|(en_bin, en_onnx)| (en_bin, en_onnx, "--output_file", cleaned.clone()))
+        };
+
+        // Priority 1: Bundled offline neural TTS (`piper-ta` for TA, `piper` 1.2 for EN).
+        if let Some(((piper_bin, piper_dir), voice_onnx, out_flag, text_owned)) = selected_engine {
             self.speaking.store(true, Ordering::Release);
             let slot_ref = Arc::clone(&self.active_child);
             let flag_ref = Arc::clone(&self.speaking);
             let gen_ref = Arc::clone(&self.gen);
-            let text_owned = cleaned.clone();
 
             thread::spawn(move || {
                 let tmp_wav =
@@ -338,7 +393,7 @@ impl LocalTts {
                 cmd.args([
                     "--model",
                     &voice_onnx.to_string_lossy(),
-                    "--output_file",
+                    out_flag,
                     &tmp_wav.to_string_lossy(),
                 ])
                 .current_dir(&piper_dir)
@@ -494,6 +549,8 @@ mod tests {
         assert!(is_voice_stop_phrase("Stop!"));
         assert!(is_voice_stop_phrase("paradox stop."));
         assert!(is_voice_stop_phrase("cancel"));
+        assert!(is_voice_stop_phrase("நிறுத்து"));
+        assert!(is_voice_stop_phrase("போதும்!"));
         assert!(!is_voice_stop_phrase("stop playing and open chrome"));
 
         assert!(contains_tamil_script("வணக்கம் நண்பா"));
