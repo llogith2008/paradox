@@ -582,7 +582,7 @@ impl MemoryOrchestrator {
             MemoryKind::Procedure => format!("Got it — I saved that rule for future tasks: {}", node.text),
             MemoryKind::Alias => format!("Saved alias: {}", node.text),
             MemoryKind::Preference => format!("Got it, I'll remember your preference: {}", node.text),
-            _ => format!("Saved to memory: {}", node.text),
+            _ => format!("Saved to local memory: {}", node.text),
         };
         Some(reply)
     }

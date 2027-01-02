@@ -976,9 +976,15 @@ pub fn route_host_intent(input: &str, recent_user_msgs: &[String]) -> HostAction
     }
 
     // Native graceful app close ("close chrome", "close the resolve", "exit notepad").
+    let clean_trimmed = trimmed
+        .trim_end_matches(|c: char| matches!(c, '.' | '!' | '?'))
+        .trim();
     for prefix in ["close ", "quit ", "exit "] {
-        if let Some(rest_len) = clean_low.strip_prefix(prefix).map(|r| r.len()) {
-            let mut app = trimmed[trimmed.len() - rest_len..].trim();
+        if let Some(rest) = clean_low.strip_prefix(prefix) {
+            let mut app = clean_trimmed
+                .get(prefix.len()..)
+                .unwrap_or(rest)
+                .trim();
             let app_low = app.to_ascii_lowercase();
             if matches!(
                 app_low.as_str(),
