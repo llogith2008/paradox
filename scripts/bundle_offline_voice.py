@@ -36,11 +36,12 @@ PIPER_ARCHIVES = {
 }
 
 PIPER_HF_BASE = "https://huggingface.co/rhasspy/piper-voices/resolve/main"
+RASA_TA_HF_BASE = "https://huggingface.co/tinisoft/piper-ta_IN-rasa_female-medium/resolve/main"
 PIPER_VOICES = [
-    ("en/en_US/lessac/medium/en_US-lessac-medium.onnx", "en_US-lessac-medium.onnx"),
-    ("en/en_US/lessac/medium/en_US-lessac-medium.onnx.json", "en_US-lessac-medium.onnx.json"),
-    ("ta/ta_IN/google/medium/ta_IN-google-medium.onnx", "ta_IN-google-medium.onnx"),
-    ("ta/ta_IN/google/medium/ta_IN-google-medium.onnx.json", "ta_IN-google-medium.onnx.json"),
+    (f"{PIPER_HF_BASE}/en/en_US/lessac/medium/en_US-lessac-medium.onnx", "en_US-lessac-medium.onnx"),
+    (f"{PIPER_HF_BASE}/en/en_US/lessac/medium/en_US-lessac-medium.onnx.json", "en_US-lessac-medium.onnx.json"),
+    (f"{RASA_TA_HF_BASE}/ta_IN-rasa_female-medium.onnx", "ta_IN-rasa_female-medium.onnx"),
+    (f"{RASA_TA_HF_BASE}/ta_IN-rasa_female-medium.onnx.json", "ta_IN-rasa_female-medium.onnx.json"),
 ]
 GPL3_LICENSE_URL = "https://www.gnu.org/licenses/gpl-3.0.txt"
 MIN_WAV_BYTES = 10_000
@@ -275,8 +276,8 @@ def run_smoke_tests(
         (
             piper_ta_bin,
             "--output-file",
-            "ta_IN-google-medium.onnx",
-            "வணக்கம், நான் பாரடாக்ஸ். உங்கள் உதவிக்கு தயாராக இருக்கிறேன்.",
+            "ta_IN-rasa_female-medium.onnx",
+            "வணக்கம், நான் Paradox. பேட்டரி 80% உள்ளது, உங்கள் உதவிக்கு தயாராக இருக்கிறேன்.",
             "ta",
         ),
     ]:
@@ -344,8 +345,8 @@ def main() -> int:
         # 5. Download Piper English & Tamil neural voices
         tts_dir = bundle_dir / "models" / "tts"
         tts_dir.mkdir(parents=True, exist_ok=True)
-        for rel_path, local_name in PIPER_VOICES:
-            download(f"{PIPER_HF_BASE}/{rel_path}", tts_dir / local_name)
+        for url, local_name in PIPER_VOICES:
+            download(url, tts_dir / local_name)
 
         # 6. Live end-to-end offline STT + EN & TA TTS WAV/RMS smoke verification
         run_smoke_tests(tinyasr_bin, piper_bin, piper_ta_bin, bundle_dir, work_dir)

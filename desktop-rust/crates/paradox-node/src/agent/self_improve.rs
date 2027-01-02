@@ -206,6 +206,14 @@ impl SelfImprover {
     }
 
     pub fn should_distill(&self, user_text: &str, ok: bool) -> bool {
+        let was_cancel = self
+            .recent_buffer
+            .last()
+            .map(|e| e.error_kind.as_deref() == Some("cancelled"))
+            .unwrap_or(false);
+        if was_cancel {
+            return false;
+        }
         !ok || is_correction_phrase(user_text) || self.profile.turns_since_distill >= DISTILL_EVERY_N_TURNS
     }
 
@@ -262,7 +270,8 @@ impl SelfImprover {
         let mut changed = false;
         let before_lang = self.profile.preferred_language;
 
-        // Majority language preference over last 10 turns.
+        // Only update preferred_language when there is a strong >= 70% majority across >= 4 turns,
+        // and never overwrite Tamil back to English from noisy STT-only runs.
         let mut counts = (0usize, 0usize, 0usize); // (en, ta, tanglish)
         for e in self.recent_buffer.iter().rev().take(10) {
             match e.language {
@@ -272,24 +281,32 @@ impl SelfImprover {
             }
         }
         let total = counts.0 + counts.1 + counts.2;
-        if total >= 3 {
-            let next_lang = if counts.1 >= counts.0 && counts.1 >= counts.2 {
-                ReplyLang::Ta
-            } else if counts.2 > counts.0 && counts.2 >= counts.1 {
-                ReplyLang::Tanglish
+        if total >= 4 {
+            let ta_share = (counts.1 + counts.2) as f32 / total as f32;
+            let en_share = counts.0 as f32 / total as f32;
+            let next_lang = if ta_share >= 0.4 {
+                if counts.1 >= counts.2 {
+                    Some(ReplyLang::Ta)
+                } else {
+                    Some(ReplyLang::Tanglish)
+                }
+            } else if en_share >= 0.7 && before_lang != Some(ReplyLang::Ta) {
+                Some(ReplyLang::En)
             } else {
-                ReplyLang::En
+                None
             };
-            self.profile.preferred_language = Some(next_lang);
-            if self.profile.preferred_language != before_lang {
-                changed = true;
+            if let Some(nl) = next_lang {
+                self.profile.preferred_language = Some(nl);
+                if self.profile.preferred_language != before_lang {
+                    changed = true;
+                }
             }
         }
 
-        // Detect repeated failures by (domain, app).
+        // Detect repeated REAL failures by (domain, app) — ignore user cancellations.
         let mut fail_counts: BTreeMap<(String, String), usize> = BTreeMap::new();
         for e in self.recent_buffer.iter().rev().take(20) {
-            if !e.ok {
+            if !e.ok && e.error_kind.as_deref() != Some("cancelled") {
                 let app = e.app.clone().unwrap_or_else(|| "general".into());
                 *fail_counts.entry((e.domain.clone(), app)).or_insert(0) += 1;
             }

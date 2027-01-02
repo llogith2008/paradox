@@ -1248,6 +1248,9 @@ impl PlatformBackend for WindowsPlatform {
             }
             "doc" | "docx" | "ms word" | "microsoft word" => "Word",
             "xls" | "xlsx" | "ms excel" | "microsoft excel" => "Excel",
+            "resolve" | "the resolve" | "davinci" | "davinci resolve" => "DaVinci Resolve",
+            "antigravity" | "anti-gravity" => "Antigravity",
+            "notepad++" => "Notepad++",
             "solitaire" => "Solitaire",
             "linkedin" => "LinkedIn",
             "file explorer" | "explorer" => "explorer.exe",

@@ -26,7 +26,8 @@ use serde_json::json;
 
 const MAX_TTS_CHARS: usize = 160;
 const EN_VOICE_FILE: &str = "en_US-lessac-medium.onnx";
-const TA_VOICE_FILE: &str = "ta_IN-google-medium.onnx";
+const TA_VOICE_FILE: &str = "ta_IN-rasa_female-medium.onnx";
+const TA_VOICE_FALLBACK_FILE: &str = "ta_IN-google-medium.onnx";
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -85,8 +86,12 @@ fn find_bundled_piper_ta() -> Option<(PathBuf, PathBuf)> {
 fn find_tts_voice(want_tamil: bool) -> Option<PathBuf> {
     let tts_dir = exe_dir()?.join("models").join("tts");
     if want_tamil {
-        let ta = tts_dir.join(TA_VOICE_FILE);
-        return if ta.is_file() { Some(ta) } else { None };
+        let rasa = tts_dir.join(TA_VOICE_FILE);
+        if rasa.is_file() {
+            return Some(rasa);
+        }
+        let legacy = tts_dir.join(TA_VOICE_FALLBACK_FILE);
+        return if legacy.is_file() { Some(legacy) } else { None };
     }
     let en = tts_dir.join(EN_VOICE_FILE);
     if en.is_file() {
@@ -107,7 +112,10 @@ pub fn detect_local_tts() -> LocalTtsStatus {
         .map(|d| d.join("models").join("tts").join(EN_VOICE_FILE).is_file())
         .unwrap_or(false);
     let ta_ok = exe_dir()
-        .map(|d| d.join("models").join("tts").join(TA_VOICE_FILE).is_file())
+        .map(|d| {
+            let dir = d.join("models").join("tts");
+            dir.join(TA_VOICE_FILE).is_file() || dir.join(TA_VOICE_FALLBACK_FILE).is_file()
+        })
         .unwrap_or(false);
     let ta_sidecar = find_bundled_piper_ta();
     let ta_sidecar_ready = ta_sidecar.is_some() && ta_ok;

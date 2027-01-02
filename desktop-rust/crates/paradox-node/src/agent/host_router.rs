@@ -27,6 +27,8 @@ pub enum MediaAction {
 pub enum HostAction {
     SwitchWindow(String),
     MaximizeWindow(Option<String>),
+    CloseApp(String),
+    DescribeScreen(String),
     PressKey(String),
     KeySequence(Vec<String>),
     TypeText { text: String, press_enter: bool },
@@ -853,7 +855,8 @@ pub fn looks_actionable(input: &str) -> bool {
         "speak in tamil", "switch to tamil", "speak in english", "switch to english",
         "speak in tanglish", "select all", "control plus", "ctrl plus", "save as",
         "new tab", "close tab", "reopen tab", "clear text", "clear search", "undo", "redo",
-        "copy that", "paste here", "cut that", "slideshow",
+        "copy that", "paste here", "cut that", "slideshow", "what is visible",
+        "currently visible", "on my screen", "do you see", "close ", "describe screen",
     ];
     CUES.iter().any(|c| low.contains(c))
 }
@@ -948,6 +951,57 @@ pub fn route_host_intent(input: &str, recent_user_msgs: &[String]) -> HostAction
     // Direct typing into currently focused target (leaves "type ... into ..." to GuiCursor).
     if let Some(type_act) = detect_direct_type(trimmed, &low) {
         return type_act;
+    }
+
+    // Live screen inspection ("what is currently visible?", "what's on my screen?", "what do you see?").
+    if [
+        "what is visible",
+        "what are you seeing",
+        "what do you see",
+        "what's on my screen",
+        "whats on my screen",
+        "what is on my screen",
+        "what is currently visible",
+        "what you are currently visible",
+        "can you see my screen",
+        "describe my screen",
+        "describe the screen",
+        "read my screen",
+        "look at my screen",
+    ]
+    .iter()
+    .any(|k| clean_low.contains(k))
+    {
+        return HostAction::DescribeScreen(trimmed.to_string());
+    }
+
+    // Native graceful app close ("close chrome", "close the resolve", "exit notepad").
+    for prefix in ["close ", "quit ", "exit "] {
+        if let Some(rest_len) = clean_low.strip_prefix(prefix).map(|r| r.len()) {
+            let mut app = trimmed[trimmed.len() - rest_len..].trim();
+            let app_low = app.to_ascii_lowercase();
+            if matches!(
+                app_low.as_str(),
+                "tab" | "this tab" | "window" | "active window" | "this window"
+            ) {
+                break;
+            }
+            for lead in ["the ", "to "] {
+                if app_low.starts_with(lead) && app.len() > lead.len() {
+                    app = app[lead.len()..].trim();
+                    break;
+                }
+            }
+            for tail in [" also", " app", " application", " window"] {
+                let l2 = app.to_ascii_lowercase();
+                if l2.ends_with(tail) && app.len() > tail.len() {
+                    app = app[..app.len() - tail.len()].trim();
+                }
+            }
+            if !app.is_empty() && app.len() <= 36 {
+                return HostAction::CloseApp(app.to_string());
+            }
+        }
     }
 
     // Resize / fullscreen / maximize window ("resize the ppt to full screen", "maximize chrome").
@@ -1364,5 +1418,17 @@ mod tests {
             route_host_intent("type hello into search box", &[]),
             HostAction::GuiCursor(_)
         ));
+        assert!(matches!(
+            route_host_intent("Okay, what you are currently visible?", &[]),
+            HostAction::DescribeScreen(_)
+        ));
+        assert_eq!(
+            route_host_intent("Close the resolve", &[]),
+            HostAction::CloseApp("resolve".into())
+        );
+        assert_eq!(
+            route_host_intent("Close the chrome also.", &[]),
+            HostAction::CloseApp("chrome".into())
+        );
     }
 }

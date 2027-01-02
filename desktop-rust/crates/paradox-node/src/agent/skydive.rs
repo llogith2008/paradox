@@ -216,6 +216,8 @@ impl SkydiveCursorAgent {
             "\nApp shortcut hint: in Calculator, DO NOT click 'Keep on top' or 'Maximize' — prefer «type! \"25+17\"» directly (or «click_id N» on keypad buttons)."
         } else if aw.contains("powerpoint") || g.contains("slide") || g.contains("presentation") {
             "\nApp shortcut hint: in PowerPoint, use «key ctrl+m» for a new slide, «key f5» for slideshow, «key ctrl+s» to save, or «key ctrl+a» then «type ...»."
+        } else if g.contains("alt+space") || g.contains("alt +space") || g.contains("alt space") || g.contains("launcher") {
+            "\nApp shortcut hint: when using Alt+Space launcher (PowerToys Run/Search), type the app name and press «key enter» immediately — do NOT repeatedly click the result row."
         } else if aw.contains("chrome") || aw.contains("edge") || aw.contains("firefox") {
             "\nApp shortcut hint: in browsers, press «key ctrl+l» for the address bar, «key ctrl+t» for a new tab, «key ctrl+w» to close a tab, or «key ctrl+r» to refresh."
         } else if aw.contains("notepad") || aw.contains("word") {

@@ -14,6 +14,7 @@ pub mod conversational;
 pub mod forge;
 pub mod host_router;
 pub mod memory;
+pub mod memory_orchestrator;
 pub mod model_vault;
 pub mod os_secret;
 pub mod policy;
@@ -52,6 +53,10 @@ pub use host_router::{
     VolumeAction,
 };
 pub use memory::{default_memory_path, ContextualRewrite, MemoryStore, TaskDomain, TurnMemory};
+pub use memory_orchestrator::{
+    default_memory_graph_path, should_extract_memories_llm, MemoryKind, MemoryNode, MemoryOp,
+    MemoryOrchestrator, RecallHit,
+};
 pub use model_vault::{
     default_model_vault_path, normalize_model_id, validate_model_url, ModelEndpointConfig,
     ModelVaultConfig, ProviderKind,
@@ -136,6 +141,13 @@ pub fn looks_like_hallucinated_action(text: &str) -> bool {
         "i have successfully completed the task",
         "the ellipse tool is now selected",
         "the curve tool is now selected",
+        "i'll close ",
+        "let me close ",
+        "i searched for ",
+        "let me search for ",
+        "i'm not able to see your screen",
+        "no visual access",
+        "blind to what's on screen",
     ];
     if PATTERNS.iter().any(|p| low.contains(p)) {
         return true;
@@ -257,6 +269,17 @@ pub fn execute_offline_host_action(
                 format!("Typed '{text}'.")
             })
         }
+        HostAction::CloseApp(app) => Some(match platform.focus_window(app) {
+            Ok(win) => {
+                std::thread::sleep(std::time::Duration::from_millis(80));
+                match platform.press_key("alt+f4") {
+                    Ok(()) => format!("Closed '{}'.", win.title),
+                    Err(e) => format!("Could not close '{}': {e}", win.title),
+                }
+            }
+            Err(e) => format!("Could not find open window for '{app}': {e}"),
+        }),
+        HostAction::DescribeScreen(_) => None,
         HostAction::SetLanguage(_) => None,
         HostAction::OpenUrl(url) => Some(match platform.open_app(url) {
             Ok(_) => format!("Opened {url} directly in your browser."),
@@ -296,6 +319,7 @@ pub struct LocalAgent {
     forge: Arc<ToolForge>,
     logger: Arc<TraceLogger>,
     memory: Mutex<MemoryStore>,
+    orchestrator: Mutex<MemoryOrchestrator>,
     self_improver: Mutex<SelfImprover>,
     tone: Mutex<ToneMode>,
     lang_pref: Mutex<Option<ReplyLang>>,
@@ -314,14 +338,21 @@ impl LocalAgent {
         policy_mode: CommandPolicyMode,
         forge: Arc<ToolForge>,
     ) -> Self {
+        let memory_store = MemoryStore::load_default();
+        let si_store = SelfImprover::load_default();
+        let orch = MemoryOrchestrator::load_default(
+            &memory_store.snapshot_facts(),
+            &si_store.profile().aliases,
+        );
         Self {
             platform,
             router,
             policy: Mutex::new(CommandPolicy::new(policy_mode)),
             forge,
             logger: Arc::new(TraceLogger::new(default_log_dir())),
-            memory: Mutex::new(MemoryStore::load_default()),
-            self_improver: Mutex::new(SelfImprover::load_default()),
+            memory: Mutex::new(memory_store),
+            orchestrator: Mutex::new(orch),
+            self_improver: Mutex::new(si_store),
             tone: Mutex::new(ToneMode::Friend),
             lang_pref: Mutex::new(None),
             cancel_flag: Arc::new(AtomicBool::new(false)),
@@ -400,10 +431,18 @@ impl LocalAgent {
     }
 
     pub fn memory_facts_snapshot(&self) -> Vec<(String, String)> {
-        self.memory
-            .lock()
-            .map(|m| m.snapshot_facts())
-            .unwrap_or_default()
+        let mut out = Vec::new();
+        if let Ok(orch) = self.orchestrator.lock() {
+            for n in orch.snapshot_active().into_iter().rev().take(24) {
+                out.push((format!("[{}] {}", n.kind.tag(), n.subject), n.text));
+            }
+        }
+        if out.is_empty() {
+            if let Ok(m) = self.memory.lock() {
+                out = m.snapshot_facts();
+            }
+        }
+        out
     }
 
     pub fn delete_learned_hint(&self, id: &str) -> bool {
@@ -825,7 +864,19 @@ impl LocalAgent {
         F: FnMut(String, usize, usize),
         G: FnMut(OverlayEvent),
     {
-        // 1. Direct local memory & self-improvement commands.
+        // 1. Direct local memory orchestrator (natural rules/aliases/prefs/facts) & self-improvement commands.
+        if let Some(orch_reply) = self
+            .orchestrator
+            .lock()
+            .ok()
+            .and_then(|mut o| o.capture_explicit_memory(message))
+        {
+            if let Ok(mut m) = self.memory.lock() {
+                let _ = m.handle_memory_command(message);
+                m.record_turn(message, "MemorySave", TaskDomain::Chat, None, true, &orch_reply);
+            }
+            return LocalTurnOutcome::Reply(orch_reply);
+        }
         if let Some(mem_reply) = self
             .memory
             .lock()
@@ -975,6 +1026,18 @@ impl LocalAgent {
         let mut mem_domain = TaskDomain::Chat;
         let mut mem_app: Option<String> = None;
         let mut mem_ok = true;
+        let mut was_cancelled = false;
+
+        let recent_archive = self
+            .self_improver
+            .lock()
+            .map(|si| si.read_recent_archive(60))
+            .unwrap_or_default();
+        let tiered_context = self
+            .orchestrator
+            .lock()
+            .map(|o| o.build_tiered_context(effective_msg, &mem_context, &recent_archive))
+            .unwrap_or_else(|_| mem_context.clone());
 
         let reply = match action {
             HostAction::SwitchWindow(title) => {
@@ -1085,14 +1148,72 @@ impl LocalAgent {
                     }
                 }
             }
+            HostAction::CloseApp(app) => {
+                mem_domain = TaskDomain::App;
+                let resolved_app = self
+                    .orchestrator
+                    .lock()
+                    .ok()
+                    .and_then(|o| o.resolve_alias(&app).map(String::from))
+                    .unwrap_or_else(|| app.clone());
+                mem_app = Some(resolved_app.clone());
+                match self.platform.focus_window(&resolved_app) {
+                    Ok(win) => {
+                        std::thread::sleep(std::time::Duration::from_millis(80));
+                        match self.platform.press_key("alt+f4") {
+                            Ok(()) => format!("Closed {} for you.", win.title),
+                            Err(e) => {
+                                mem_ok = false;
+                                format!("Could not close {}: {e}", win.title)
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        mem_ok = false;
+                        format!("I couldn't find an open window for {resolved_app}: {e}")
+                    }
+                }
+            }
+            HostAction::DescribeScreen(q) => {
+                mem_domain = TaskDomain::App;
+                match self.platform.capture_screen() {
+                    Ok(f) => {
+                        let jpeg = paradox_platform::prepare_vlm_frame_with_diff_rgb(
+                            f.width, f.height, &f.raw_rgb, &[], None, 1280, 720, 72,
+                        )
+                        .map(|(b, _, _)| b)
+                        .unwrap_or(f.jpeg_bytes);
+                        let p = format!(
+                            "Answer the user's question about their CURRENT live desktop screenshot honestly and concisely (1-2 sentences, no emojis/paths/markdown). Question: {q}"
+                        );
+                        match self.router.analyze_image(&p, &jpeg, VisionTier::Fast).await {
+                            Ok(r) => r.text,
+                            Err(e) => {
+                                mem_ok = false;
+                                format!("I took a screenshot, but couldn't analyze it just now: {e}")
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        mem_ok = false;
+                        format!("Couldn't capture your screen just now: {e}")
+                    }
+                }
+            }
             HostAction::OpenApp(app) => {
                 mem_domain = TaskDomain::App;
-                mem_app = Some(app.clone());
-                match self.platform.open_app(&app) {
+                let resolved_app = self
+                    .orchestrator
+                    .lock()
+                    .ok()
+                    .and_then(|o| o.resolve_alias(&app).map(String::from))
+                    .unwrap_or_else(|| app.clone());
+                mem_app = Some(resolved_app.clone());
+                match self.platform.open_app(&resolved_app) {
                     Ok(launched) => format!("Opened '{launched}' natively."),
                     Err(e) => {
                         mem_ok = false;
-                        format!("Could not open '{app}': {e}")
+                        format!("Could not open '{resolved_app}': {e}")
                     }
                 }
             }
@@ -1256,12 +1377,13 @@ impl LocalAgent {
                         &goal,
                         16,
                         Arc::clone(&self.cancel_flag),
-                        &mem_context,
+                        &tiered_context,
                         injected_app.as_deref(),
                         &mut *on_progress,
                         &mut *on_overlay,
                     )
                     .await;
+                was_cancelled = report.cancelled;
                 mem_ok = report.ok && report.done;
                 self.logger.record(
                     "skydive_finish",
@@ -1292,10 +1414,10 @@ impl LocalAgent {
                     let drop_n = hist.len() - 16;
                     hist.drain(0..drop_n);
                 }
-                let ctx_section = if mem_context.trim().is_empty() {
+                let ctx_section = if tiered_context.trim().is_empty() {
                     String::new()
                 } else {
-                    format!("\n\nVERIFIED WORKING MEMORY:\n{mem_context}")
+                    format!("\n\nTIERED MEMORY (CORE + WORKING + RECALL):\n{tiered_context}")
                 };
                 let hints_text = self
                     .self_improver
@@ -1315,16 +1437,16 @@ impl LocalAgent {
                     .and_then(|l| *l)
                     .unwrap_or_else(|| ReplyLang::detect(message));
                 let lang_rule = match lang_hint {
-                    ReplyLang::Ta | ReplyLang::Tanglish => "Reply naturally in conversational spoken Tamil script (தமிழ்), NOT romanized Tanglish in English letters, so the Tamil neural voice pronounces it natively.",
+                    ReplyLang::Ta | ReplyLang::Tanglish => "Reply naturally in everyday spoken Tamil script (பேச்சுத் தமிழ்), NOT stiff literary Tamil and NOT romanized Tanglish, keeping sentences short for clear Tamil neural voice.",
                     ReplyLang::En => "Reply naturally in clear, spoken-friendly English.",
                 };
                 let sys = format!(
-                    "You are PARADOX, a local desktop assistant running on {} ({}) with native OS control (apps, websites, windows, keyboard shortcuts, cursor automation, volume, brightness, wallpaper).\n\
+                    "You are PARADOX, a local desktop assistant running on {} ({}) with FULL live screen vision and native OS control (apps, websites, windows, keyboard shortcuts, cursor automation, volume, brightness, wallpaper).\n\
                      STYLE: {} {}\n\
                      STRICT RULES:\n\
-                     1. No desktop tool ran in this specific turn (it routed to text chat). NEVER falsely claim you lack the ability to launch apps, open websites, resize windows, or press shortcuts!\n\
-                     2. NEVER pretend you see the screen, NEVER claim a drawing/file/volume/brightness/wallpaper change succeeded, NEVER output `(fast=...`, raw paths, JSON, or Siri/macOS shortcuts on Windows.\n\
-                     3. Keep answers natural, warm, and short (1-2 sentences). If the user wanted a desktop action, briefly ask them to phrase it directly (e.g. 'open PowerPoint', 'maximize PowerPoint', 'press ctrl+m').\n\
+                     1. No desktop tool ran in this specific turn (it routed to text chat). NEVER claim you are blind, lack visual access, or lack the ability to launch apps, close windows, resize windows, open websites, or press shortcuts!\n\
+                     2. NEVER pretend an action succeeded or invent search results when no tool ran in this turn, NEVER output `(fast=...`, raw paths, JSON, or Siri/macOS shortcuts on Windows.\n\
+                     3. Keep answers natural, warm, and short (1-2 sentences). If the user wanted a desktop action, briefly ask them to phrase it directly (e.g. 'open PowerPoint', 'close Chrome', 'what is on my screen', 'press ctrl+m').\n\
                      4. NEVER include emojis, emoticons, file paths, IP/email addresses, URLs, markdown symbols, or error codes.{ctx_section}{hints_section}",
                     friendly_os_name(),
                     std::env::consts::ARCH,
@@ -1373,6 +1495,24 @@ impl LocalAgent {
                 &sanitize_history_reply(&clean_chat.chat_text),
             );
         }
+        // Optional Mem0-style structured fact/rule extraction ONLY on teach/preference/correction turns.
+        if mem_ok && should_extract_memories_llm(message) {
+            if let Ok(prompt) = self.orchestrator.lock().map(|o| o.build_extraction_prompt(message)) {
+                let hist = vec![("user".to_string(), prompt)];
+                if let Ok(r) = self
+                    .router
+                    .chat_text_opts("Extract durable memory ops as JSON only.", &hist, VisionTier::Fast, 0.0, 220, 0.0)
+                    .await
+                {
+                    let ops = MemoryOrchestrator::parse_ops_json(&r.text);
+                    if !ops.is_empty() {
+                        if let Ok(mut o) = self.orchestrator.lock() {
+                            o.apply_ops(ops, "llm_extract");
+                        }
+                    }
+                }
+            }
+        }
         if let Ok(mut si) = self.self_improver.lock() {
             si.record_turn(ArchiveEntry {
                 ts: Utc::now().to_rfc3339(),
@@ -1383,9 +1523,15 @@ impl LocalAgent {
                 app: mem_app,
                 ok: mem_ok,
                 language: clean_chat.language,
-                error_kind: if mem_ok { None } else { Some("turn_failed".into()) },
+                error_kind: if was_cancelled {
+                    Some("cancelled".into())
+                } else if mem_ok {
+                    None
+                } else {
+                    Some("turn_failed".into())
+                },
             });
-            if si.should_distill(message, mem_ok) {
+            if !was_cancelled && si.should_distill(message, mem_ok) {
                 si.distill_deterministic();
             }
         }
