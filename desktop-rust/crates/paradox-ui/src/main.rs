@@ -1,6 +1,7 @@
 //! Entrypoint for the full-Rust `paradox-ui` desktop companion.
 
 mod app;
+mod control_api;
 mod overlay;
 mod theme;
 mod worker;

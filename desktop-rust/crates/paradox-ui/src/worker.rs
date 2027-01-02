@@ -15,8 +15,9 @@ use paradox_node::agent::{
     default_log_dir, detect_local_tts, detect_tinyasr, execute_offline_host_action,
     install_tinyasr_offline, is_voice_stop_phrase, route_host_intent, transcribe_wav_local,
     BloodToolchain, CommandPolicyMode, HttpVlmClient, LocalAgent, LocalTts, LocalTtsStatus,
-    LocalTurnOutcome, ModelEndpointConfig, ModelVaultConfig, OverlayEvent, TinyAsrPack,
-    TinyAsrStatus, ToolCapability, ToolForge, ToolManifest, TwoBrainRouter,
+    LocalTurnOutcome, MemoryStore, ModelEndpointConfig, ModelVaultConfig, OverlayEvent,
+    TaskDomain, TinyAsrPack, TinyAsrStatus, ToolCapability, ToolForge, ToolManifest,
+    TraceLogger, TwoBrainRouter,
 };
 use paradox_node::{
     decode_ed25519_pub_b64, ApprovalCallback, ApprovalRequest, AuthClient, DeviceInfo, NodeClient,
@@ -29,6 +30,9 @@ use paradox_platform::{
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle as TokioJoinHandle;
 
+use crate::control_api::{
+    default_control_path, spawn_control_api, ControlPromptReply, ControlRequest, ControlShared,
+};
 use crate::overlay::CursorOverlayHandle;
 
 const WINDOW_AUTO_RESTORE_TIMEOUT: Duration = Duration::from_secs(4);
@@ -475,6 +479,21 @@ async fn worker_loop(
     let mut policy_mode = CommandPolicyMode::AutonomousSafe;
     let mut remote_plugin_enabled = false;
     let mut echo_cooldown_until: Option<Instant> = None;
+    let control_shared = Arc::new(ControlShared::new(voice.auto_speak.load(Ordering::Acquire)));
+    let (ctrl_tx, mut ctrl_rx) = tokio::sync::mpsc::unbounded_channel::<ControlRequest>();
+    let _control_guard = match spawn_control_api(
+        default_control_path(),
+        Arc::clone(&control_shared),
+        ctrl_tx,
+    )
+    .await
+    {
+        Ok(g) => Some(g),
+        Err(e) => {
+            tracing::warn!("Loopback control API unavailable: {e}");
+            None
+        }
+    };
     // Windows has built-in offline SAPI fallback; bundled TinyASR enables instant offline voice on Linux too.
     voice
         .local_voice_ready
@@ -506,6 +525,20 @@ async fn worker_loop(
                     Some(c) => c,
                     None => break,
                 }
+            }
+            maybe_ctrl = ctrl_rx.recv() => {
+                if let Some(ctrl_req) = maybe_ctrl {
+                    handle_control_request(
+                        ctrl_req,
+                        &local_agent,
+                        &local_platform,
+                        &control_shared,
+                        &voice,
+                        &ev_tx,
+                        &egui_ctx,
+                    );
+                }
+                continue;
             }
             _ = vad_tick.tick() => {
                 poll_always_on_vad(
@@ -974,14 +1007,18 @@ async fn worker_loop(
                         );
                     }
                 } else {
-                    emit(
-                        &ev_tx,
-                        &egui_ctx,
-                        UiEvent::ChatReplyResult(Err(
-                            "No local model configured yet. Open the Models tab to add/unlock your API keys, or enable Remote Cloud VM in Security."
-                                .into(),
-                        )),
-                    );
+                    if let Some(reply) = run_offline_logged(&local_platform, &message, "offline_typed") {
+                        emit(&ev_tx, &egui_ctx, UiEvent::ChatReplyResult(Ok(reply)));
+                    } else {
+                        emit(
+                            &ev_tx,
+                            &egui_ctx,
+                            UiEvent::ChatReplyResult(Err(
+                                "No local model configured yet. Open the Models tab to add/unlock your API keys, or enable Remote Cloud VM in Security."
+                                    .into(),
+                            )),
+                        );
+                    }
                 }
             }
 
@@ -998,6 +1035,7 @@ async fn worker_loop(
                                     policy_mode,
                                     Arc::clone(&forge),
                                 )));
+                                control_shared.vault_unlocked.store(true, Ordering::Release);
                                 voice.local_voice_ready.store(true, Ordering::Release);
                                 emit(
                                     &ev_tx,
@@ -1033,6 +1071,7 @@ async fn worker_loop(
                                 policy_mode,
                                 Arc::clone(&forge),
                             )));
+                            control_shared.vault_unlocked.store(true, Ordering::Release);
                             voice.local_voice_ready.store(true, Ordering::Release);
                             emit(&ev_tx, &egui_ctx, UiEvent::ModelVaultSaved);
                             emit(&ev_tx, &egui_ctx, UiEvent::ModelVaultLoaded(config));
@@ -1218,6 +1257,7 @@ async fn worker_loop(
 
             UiCommand::SetAutoSpeak(enabled) => {
                 voice.auto_speak.store(enabled, Ordering::Release);
+                control_shared.auto_speak.store(enabled, Ordering::Release);
                 if !enabled {
                     voice.audio_gen.fetch_add(1, Ordering::AcqRel);
                     voice.player.stop();
@@ -1569,6 +1609,180 @@ async fn worker_loop(
     }
 }
 
+fn run_offline_logged(
+    platform: &Arc<dyn paradox_platform::PlatformBackend>,
+    message: &str,
+    source: &str,
+) -> Option<String> {
+    let action = route_host_intent(message, &[]);
+    let route = format!("{source}:{action:?}");
+    let reply = execute_offline_host_action(platform, &action)?;
+    let logger = TraceLogger::new(default_log_dir());
+    logger.record(
+        "chat_turn",
+        serde_json::json!({
+            "message": message.chars().take(400).collect::<String>(),
+            "effective": message.chars().take(400).collect::<String>(),
+            "route": route,
+            "offline": true,
+        }),
+    );
+    logger.record(
+        "chat_reply",
+        serde_json::json!({
+            "reply": reply.chars().take(500).collect::<String>(),
+            "offline": true,
+        }),
+    );
+    let mut mem = MemoryStore::load_default();
+    let domain = if route.contains("Brightness") {
+        TaskDomain::Brightness
+    } else if route.contains("SystemVolume") {
+        TaskDomain::Volume
+    } else if route.contains("Wallpaper") {
+        TaskDomain::Wallpaper
+    } else if route.contains("OpenSettings") {
+        TaskDomain::Settings
+    } else if route.contains("OpenApp") || route.contains("SwitchWindow") {
+        TaskDomain::App
+    } else {
+        TaskDomain::Settings
+    };
+    let ok = !reply.starts_with("Could not ") && !reply.contains("failed");
+    mem.record_turn(message, &route, domain, None, ok, &reply);
+    Some(reply)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_control_request(
+    req: ControlRequest,
+    local_agent: &Option<Arc<LocalAgent>>,
+    local_platform: &Arc<dyn paradox_platform::PlatformBackend>,
+    shared: &Arc<ControlShared>,
+    voice: &VoiceRuntime,
+    ev_tx: &Sender<UiEvent>,
+    egui_ctx: &egui::Context,
+) {
+    match req {
+        ControlRequest::Stop => {
+            voice.stop_all_audio();
+            if let Some(agent) = local_agent.as_ref() {
+                agent.cancel_active();
+            }
+            voice.overlay.hide();
+            shared.busy.store(false, Ordering::Release);
+            emit(ev_tx, egui_ctx, UiEvent::VoiceState(VoiceUiState::Idle));
+            emit(
+                ev_tx,
+                egui_ctx,
+                UiEvent::Info("Stopped via loopback control API.".into()),
+            );
+        }
+        ControlRequest::Prompt { message, reply_tx } => {
+            let t0 = Instant::now();
+            if let Some(agent) = local_agent.clone() {
+                let tx = ev_tx.clone();
+                let ctx = egui_ctx.clone();
+                let overlay_h = voice.overlay.clone();
+                let shared_c = Arc::clone(shared);
+                shared_c.busy.store(true, Ordering::Release);
+                tokio::spawn(async move {
+                    struct BusyGuard(Arc<ControlShared>);
+                    impl Drop for BusyGuard {
+                        fn drop(&mut self) {
+                            self.0.busy.store(false, Ordering::Release);
+                        }
+                    }
+                    let _busy = BusyGuard(shared_c);
+                    let tx_p = tx.clone();
+                    let ctx_p = ctx.clone();
+                    let outcome = agent
+                        .handle_chat_with_hooks(
+                            &message,
+                            move |text, step, max_steps| {
+                                emit(
+                                    &tx_p,
+                                    &ctx_p,
+                                    UiEvent::AgentProgress {
+                                        text,
+                                        step: step as u32,
+                                        max_steps: max_steps as u32,
+                                    },
+                                );
+                            },
+                            move |ov_ev| match ov_ev {
+                                OverlayEvent::Move { x, y, label } => {
+                                    overlay_h.move_to(x, y, label, 900);
+                                }
+                                OverlayEvent::Click { x, y, label } => {
+                                    overlay_h.pulse_click(x, y, label);
+                                }
+                                OverlayEvent::Trail { points, label } => {
+                                    overlay_h.show_trail(points, label);
+                                }
+                            },
+                        )
+                        .await;
+                    let (ok, route, reply) = match outcome {
+                        LocalTurnOutcome::Reply(r) => {
+                            emit(&tx, &ctx, UiEvent::ChatReplyResult(Ok(r.clone())));
+                            (true, "local_agent".into(), r)
+                        }
+                        LocalTurnOutcome::NeedsCommandApproval { command, reason } => {
+                            emit(
+                                &tx,
+                                &ctx,
+                                UiEvent::LocalCommandApproval {
+                                    command: command.clone(),
+                                    reason: reason.clone(),
+                                },
+                            );
+                            (
+                                false,
+                                "needs_approval".into(),
+                                format!("Approval needed for '{command}': {reason}"),
+                            )
+                        }
+                    };
+                    let _ = reply_tx.send(ControlPromptReply {
+                        ok,
+                        unlocked: true,
+                        route,
+                        reply,
+                        elapsed_ms: t0.elapsed().as_millis() as u64,
+                    });
+                });
+            } else {
+                let plat = Arc::clone(local_platform);
+                let tx = ev_tx.clone();
+                let ctx = egui_ctx.clone();
+                tokio::task::spawn_blocking(move || {
+                    let (ok, route, reply) =
+                        match run_offline_logged(&plat, &message, "offline_mcp") {
+                            Some(r) => {
+                                emit(&tx, &ctx, UiEvent::ChatReplyResult(Ok(r.clone())));
+                                (true, "offline".into(), r)
+                            }
+                            None => (
+                                false,
+                                "locked".into(),
+                                "Model vault is locked — unlock the Models tab for AI chat/cursor tasks."
+                                    .into(),
+                            ),
+                        };
+                    let _ = reply_tx.send(ControlPromptReply {
+                        ok,
+                        unlocked: false,
+                        route,
+                        reply,
+                        elapsed_ms: t0.elapsed().as_millis() as u64,
+                    });
+                });
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn dispatch_local_voice_clip(
     wav_bytes: Vec<u8>,
@@ -1681,9 +1895,8 @@ fn dispatch_local_voice_clip(
                 }
             }
         } else {
-            // Zero-API offline OS routing when model vault is locked.
-            let action = route_host_intent(&text, &[]);
-            let reply = execute_offline_host_action(&platform, &action).unwrap_or_else(|| {
+            // Zero-API offline OS routing when model vault is locked (logged to JSONL + memory.json).
+            let reply = run_offline_logged(&platform, &text, "offline_voice").unwrap_or_else(|| {
                 format!(
                     "Offline voice heard: \"{text}\". Unlock Models in the Models tab for AI chat/cursor tasks."
                 )

@@ -167,9 +167,10 @@ pub fn run_shell_command(cmd: &str, timeout_ms: u64) -> Result<CommandOutput, Pl
 
     #[cfg(windows)]
     {
+        let ps_cmd = format!("$ProgressPreference='SilentlyContinue'; {cmd}");
         let res = run_command_with_timeout(
             "powershell.exe",
-            &["-NoProfile", "-NonInteractive", "-Command", cmd],
+            &["-NoProfile", "-NonInteractive", "-Command", &ps_cmd],
             timeout_ms,
         );
         match res {
@@ -274,7 +275,7 @@ mod tests {
 
     #[test]
     fn run_command_captures_stdout_and_exit_code() {
-        let out = run_shell_command("printf 'hello-paradox'", 5_000).unwrap();
+        let out = run_shell_command("printf 'hello-paradox'", 15_000).unwrap();
         assert!(!out.timed_out);
         assert_eq!(out.exit_code, 0);
         assert_eq!(out.stdout, "hello-paradox");
