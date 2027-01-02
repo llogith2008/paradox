@@ -28,6 +28,8 @@ pub enum HostAction {
     SwitchWindow(String),
     MaximizeWindow(Option<String>),
     PressKey(String),
+    KeySequence(Vec<String>),
+    TypeText { text: String, press_enter: bool },
     SetLanguage(ReplyLang),
     OpenUrl(String),
     OpenApp(String),
@@ -581,50 +583,165 @@ pub fn extract_app_from_goal(goal: &str) -> Option<String> {
     None
 }
 
-fn normalize_key_chord(raw: &str) -> Option<String> {
-    let cleaned = raw
-        .trim()
-        .trim_end_matches(|c: char| matches!(c, '.' | '!' | '?' | ',' | '"'))
-        .to_ascii_lowercase()
-        .replace("control", "ctrl")
-        .replace(" + ", "+")
-        .replace(" +", "+")
-        .replace("+ ", "+");
-    let first = cleaned.split_whitespace().next()?;
-    let norm = match first {
+fn normalize_single_key_token(tok: &str) -> &str {
+    match tok {
+        "control" | "cntl" => "ctrl",
+        "windows" | "command" | "cmd" | "super" => "win",
         "return" => "enter",
         "esc" => "escape",
         "spacebar" => "space",
+        "bksp" => "backspace",
+        "del" => "delete",
+        "pgup" => "pageup",
+        "pgdn" => "pagedown",
         other => other,
-    };
-    let valid_single = matches!(
-        norm,
-        "enter" | "escape" | "tab" | "space" | "backspace" | "delete" | "up" | "down" | "left"
-            | "right" | "home" | "end" | "pageup" | "pagedown" | "f1" | "f2" | "f3" | "f4"
-            | "f5" | "f6" | "f7" | "f8" | "f9" | "f10" | "f11" | "f12"
-    );
-    if valid_single {
-        return Some(norm.to_string());
     }
-    let parts: Vec<&str> = norm.split('+').collect();
-    if parts.len() >= 2 && parts.len() <= 3 {
-        let mods_ok = parts[..parts.len() - 1]
-            .iter()
-            .all(|m| matches!(*m, "ctrl" | "alt" | "shift" | "win" | "meta"));
-        let key_ok = parts
-            .last()
-            .map(|k| {
-                (k.len() == 1 && k.bytes().all(|b| b.is_ascii_alphanumeric()))
-                    || matches!(
-                        *k,
-                        "enter" | "escape" | "tab" | "space" | "backspace" | "delete" | "up"
-                            | "down" | "left" | "right" | "f1" | "f2" | "f3" | "f4" | "f5"
-                            | "f6" | "f7" | "f8" | "f9" | "f10" | "f11" | "f12"
-                    )
-            })
-            .unwrap_or(false);
-        if mods_ok && key_ok {
-            return Some(norm.to_string());
+}
+
+fn is_mod_key(k: &str) -> bool {
+    matches!(k, "ctrl" | "alt" | "shift" | "win" | "meta")
+}
+
+fn is_named_or_single_key(k: &str) -> bool {
+    (k.len() == 1 && k.bytes().all(|b| b.is_ascii_alphanumeric()))
+        || matches!(
+            k,
+            "enter" | "escape" | "tab" | "space" | "backspace" | "delete" | "insert" | "up"
+                | "down" | "left" | "right" | "home" | "end" | "pageup" | "pagedown" | "f1"
+                | "f2" | "f3" | "f4" | "f5" | "f6" | "f7" | "f8" | "f9" | "f10" | "f11" | "f12"
+                | "plus" | "equal" | "minus" | "comma" | "period" | "slash" | "backslash"
+                | "semicolon" | "quote" | "lbracket" | "rbracket" | "backtick" | "capslock"
+                | "numlock" | "printscreen"
+        )
+}
+
+fn normalize_key_chord(raw: &str) -> Option<String> {
+    let cleaned = raw
+        .trim()
+        .trim_matches(|c: char| matches!(c, '.' | '!' | '?' | ',' | '"' | '\''))
+        .to_ascii_lowercase()
+        .replace(" plus ", "+")
+        .replace(" + ", "+")
+        .replace(" +", "+")
+        .replace("+ ", "+");
+    // Support both `"ctrl+m"` and space-separated TinyASR `"control m"` / `"alt tab"`.
+    let candidate = if cleaned.contains('+') {
+        cleaned.split_whitespace().next()?.to_string()
+    } else {
+        let toks: Vec<&str> = cleaned.split_whitespace().collect();
+        if toks.len() >= 2 && toks.len() <= 3 {
+            let m: Vec<&str> = toks.iter().map(|t| normalize_single_key_token(t)).collect();
+            if m[..m.len() - 1].iter().all(|k| is_mod_key(k)) && is_named_or_single_key(m[m.len() - 1])
+            {
+                m.join("+")
+            } else {
+                toks[0].to_string()
+            }
+        } else {
+            toks.first()?.to_string()
+        }
+    };
+    let parts: Vec<&str> = candidate
+        .split('+')
+        .map(normalize_single_key_token)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.is_empty() {
+        return None;
+    }
+    if parts.len() == 1 {
+        return is_named_or_single_key(parts[0]).then(|| parts[0].to_string());
+    }
+    if parts.len() <= 3
+        && parts[..parts.len() - 1].iter().all(|k| is_mod_key(k))
+        && is_named_or_single_key(parts[parts.len() - 1])
+    {
+        return Some(parts.join("+"));
+    }
+    None
+}
+
+fn detect_shortcut_phrase(clean_low: &str) -> Option<HostAction> {
+    match clean_low {
+        "select all" | "select everything" | "highlight all" => {
+            Some(HostAction::PressKey("ctrl+a".into()))
+        }
+        "select all and delete" | "select all and clear" | "delete all text" | "clear all text"
+        | "clear text" | "clear the text" | "clear search" | "clear this" => {
+            Some(HostAction::KeySequence(vec!["ctrl+a".into(), "backspace".into()]))
+        }
+        "select all and copy" | "copy all" | "copy everything" => {
+            Some(HostAction::KeySequence(vec!["ctrl+a".into(), "ctrl+c".into()]))
+        }
+        "copy" | "copy that" | "copy this" | "copy selected" => {
+            Some(HostAction::PressKey("ctrl+c".into()))
+        }
+        "paste" | "paste here" | "paste that" | "paste it" => {
+            Some(HostAction::PressKey("ctrl+v".into()))
+        }
+        "cut" | "cut that" | "cut this" | "cut selected" => {
+            Some(HostAction::PressKey("ctrl+x".into()))
+        }
+        "undo" | "undo that" | "undo last" => Some(HostAction::PressKey("ctrl+z".into())),
+        "redo" | "redo that" => Some(HostAction::PressKey("ctrl+y".into())),
+        "save" | "save file" | "save this" | "save document" | "save presentation" => {
+            Some(HostAction::PressKey("ctrl+s".into()))
+        }
+        "save as" => Some(HostAction::PressKey("ctrl+shift+s".into())),
+        "find" | "find on page" | "search on page" => Some(HostAction::PressKey("ctrl+f".into())),
+        "new tab" | "open new tab" => Some(HostAction::PressKey("ctrl+t".into())),
+        "close tab" | "close this tab" => Some(HostAction::PressKey("ctrl+w".into())),
+        "reopen tab" | "reopen closed tab" => Some(HostAction::PressKey("ctrl+shift+t".into())),
+        "refresh" | "refresh page" | "reload" | "reload page" => {
+            Some(HostAction::PressKey("ctrl+r".into()))
+        }
+        "new slide" | "add new slide" | "add a slide" | "add one more slide"
+        | "insert new slide" | "add a new slide" | "add new slide in this ppt"
+        | "add one more slide in this ppt" => Some(HostAction::PressKey("ctrl+m".into())),
+        "start slideshow" | "present slideshow" | "play slideshow" | "run slideshow" => {
+            Some(HostAction::PressKey("f5".into()))
+        }
+        _ => None,
+    }
+}
+
+fn detect_direct_type(raw_trimmed: &str, low: &str) -> Option<HostAction> {
+    for prefix in ["type ", "write "] {
+        if let Some(rest_len) = low.strip_prefix(prefix).map(|r| r.len()) {
+            let mut body = raw_trimmed[raw_trimmed.len() - rest_len..].trim();
+            if body.is_empty() {
+                return None;
+            }
+            // Leave `"type hello into search box"` / `"type hi in notepad"` to GuiCursor so it clicks first.
+            let body_low = body.to_ascii_lowercase();
+            let quoted = (body.starts_with('"') && body.ends_with('"'))
+                || (body.starts_with('\'') && body.ends_with('\''));
+            if !quoted && [" into ", " in the ", " in search", " in chrome", " in notepad", " in whatsapp", " on the "]
+                .iter()
+                .any(|k| body_low.contains(k))
+            {
+                return None;
+            }
+            let mut press_enter = false;
+            for suffix in [" and press enter", " and hit enter", " and enter", " then enter"] {
+                if body_low.ends_with(suffix) && body.len() > suffix.len() {
+                    body = body[..body.len() - suffix.len()].trim();
+                    press_enter = true;
+                    break;
+                }
+            }
+            if ((body.starts_with('"') && body.ends_with('"'))
+                || (body.starts_with('\'') && body.ends_with('\'')))
+                && body.len() >= 2
+            {
+                body = &body[1..body.len() - 1];
+            }
+            if !body.is_empty() && body.len() <= 500 {
+                return Some(HostAction::TypeText {
+                    text: body.to_string(),
+                    press_enter,
+                });
+            }
         }
     }
     None
@@ -734,7 +851,9 @@ pub fn looks_actionable(input: &str) -> bool {
         "minimize", "minimise", "press ", "hit ", "ctrl+", "ctrl +", "alt+", "shift+",
         "shortcut", "new slide", "add one more", "add a slide", "youtube", "website",
         "speak in tamil", "switch to tamil", "speak in english", "switch to english",
-        "speak in tanglish",
+        "speak in tanglish", "select all", "control plus", "ctrl plus", "save as",
+        "new tab", "close tab", "reopen tab", "clear text", "clear search", "undo", "redo",
+        "copy that", "paste here", "cut that", "slideshow",
     ];
     CUES.iter().any(|c| low.contains(c))
 }
@@ -806,7 +925,7 @@ pub fn route_host_intent(input: &str, recent_user_msgs: &[String]) -> HostAction
         return HostAction::SetLanguage(lang);
     }
 
-    // Native keyboard shortcut execution ("press ctrl+m", "you need to press ctrl +m", "hit enter").
+    // Native keyboard shortcut execution ("press ctrl+m", "control plus m", "press ctrl m", "hit enter").
     for prefix in [
         "you need to press ",
         "just press ",
@@ -819,6 +938,16 @@ pub fn route_host_intent(input: &str, recent_user_msgs: &[String]) -> HostAction
                 return HostAction::PressKey(chord);
             }
         }
+    }
+
+    // Native selection / editing / slide / browser shortcuts (0 vision tokens).
+    if let Some(shortcut_act) = detect_shortcut_phrase(clean_low) {
+        return shortcut_act;
+    }
+
+    // Direct typing into currently focused target (leaves "type ... into ..." to GuiCursor).
+    if let Some(type_act) = detect_direct_type(trimmed, &low) {
+        return type_act;
     }
 
     // Resize / fullscreen / maximize window ("resize the ppt to full screen", "maximize chrome").
@@ -1208,5 +1337,32 @@ mod tests {
             route_host_intent("switch to english", &[]),
             HostAction::SetLanguage(ReplyLang::En)
         );
+        assert_eq!(
+            route_host_intent("press control plus m", &[]),
+            HostAction::PressKey("ctrl+m".into())
+        );
+        assert_eq!(
+            route_host_intent("press ctrl m", &[]),
+            HostAction::PressKey("ctrl+m".into())
+        );
+        assert_eq!(
+            route_host_intent("select all and delete", &[]),
+            HostAction::KeySequence(vec!["ctrl+a".into(), "backspace".into()])
+        );
+        assert_eq!(
+            route_host_intent("add one more slide in this ppt", &[]),
+            HostAction::PressKey("ctrl+m".into())
+        );
+        assert_eq!(
+            route_host_intent("type \"hello world\" and press enter", &[]),
+            HostAction::TypeText {
+                text: "hello world".into(),
+                press_enter: true,
+            }
+        );
+        assert!(matches!(
+            route_host_intent("type hello into search box", &[]),
+            HostAction::GuiCursor(_)
+        ));
     }
 }

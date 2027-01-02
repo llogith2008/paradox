@@ -205,13 +205,27 @@ pub fn parse_ril_command(body: &str) -> Option<RilStep> {
                 reason: format!("RIL {verb}"),
             })
         }
-        "key" => {
+        "key" | "hotkey" | "shortcut" | "press" => {
             if arg_str.is_empty() {
                 return None;
             }
+            let norm = strip_quotes(arg_str)
+                .to_ascii_lowercase()
+                .replace("control", "ctrl")
+                .replace("command", "win")
+                .replace("windows", "win")
+                .replace(" plus ", "+")
+                .replace(" + ", "+")
+                .replace(" +", "+")
+                .replace("+ ", "+");
+            let norm = match norm.trim() {
+                "return" => "enter".to_string(),
+                "esc" => "escape".to_string(),
+                other => other.to_string(),
+            };
             Some(RilStep {
                 tool: "PRESS_KEY".to_string(),
-                args: json!({ "key": strip_quotes(arg_str) }),
+                args: json!({ "key": norm }),
                 reason: "RIL key".to_string(),
             })
         }
@@ -434,5 +448,13 @@ mod tests {
         let s4 = parse_ril_command("click_id(3)").unwrap();
         assert_eq!(s4.tool, "CLICK_ID");
         assert_eq!(s4.args["id"], 3);
+
+        let s5 = parse_ril_command("hotkey \"Ctrl + M\"").unwrap();
+        assert_eq!(s5.tool, "PRESS_KEY");
+        assert_eq!(s5.args["key"], "ctrl+m");
+
+        let s6 = parse_ril_command("press control plus s").unwrap();
+        assert_eq!(s6.tool, "PRESS_KEY");
+        assert_eq!(s6.args["key"], "ctrl+s");
     }
 }

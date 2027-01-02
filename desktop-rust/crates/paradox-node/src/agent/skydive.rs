@@ -214,6 +214,12 @@ impl SkydiveCursorAgent {
             "\nApp shortcut hint: in Windows Settings, press «key ctrl+f» to search settings directly."
         } else if aw.contains("calculator") || g.contains("calculat") {
             "\nApp shortcut hint: in Calculator, DO NOT click 'Keep on top' or 'Maximize' — prefer «type! \"25+17\"» directly (or «click_id N» on keypad buttons)."
+        } else if aw.contains("powerpoint") || g.contains("slide") || g.contains("presentation") {
+            "\nApp shortcut hint: in PowerPoint, use «key ctrl+m» for a new slide, «key f5» for slideshow, «key ctrl+s» to save, or «key ctrl+a» then «type ...»."
+        } else if aw.contains("chrome") || aw.contains("edge") || aw.contains("firefox") {
+            "\nApp shortcut hint: in browsers, press «key ctrl+l» for the address bar, «key ctrl+t» for a new tab, «key ctrl+w» to close a tab, or «key ctrl+r» to refresh."
+        } else if aw.contains("notepad") || aw.contains("word") {
+            "\nApp shortcut hint: in editors, use «key ctrl+a» to select all, «key ctrl+c»/«key ctrl+v» to copy/paste, «key ctrl+z» to undo, and «key ctrl+s» to save."
         } else if aw.contains("paint") || g.contains("paint") || g.contains("draw") {
             "\nApp shortcut hint: in MS Paint, select a shape/color via «click_id N» first (e.g. Rectangle/Triangle/Red), then «draw x1,y1 x2,y2 ...» on the white canvas."
         } else {
@@ -497,14 +503,17 @@ impl SkydiveCursorAgent {
             }
             "TYPE_TEXT" => {
                 let text = args["text"].as_str().unwrap_or("");
+                let press_enter = args["press_enter"].as_bool().unwrap_or(false);
                 self.platform.type_text(text).map_err(|e| e.to_string())?;
-                if args["press_enter"].as_bool().unwrap_or(false) {
+                if press_enter {
+                    // Give omnibox/Search/Electron inputs a moment to register all typed characters before Enter.
+                    std::thread::sleep(Duration::from_millis(90));
                     self.platform.press_key("enter").map_err(|e| e.to_string())?;
                 }
                 Ok((
                     format!(
                         "type{} \"{}\"",
-                        if args["press_enter"].as_bool().unwrap_or(false) { "!" } else { "" },
+                        if press_enter { "!" } else { "" },
                         text.chars().take(48).collect::<String>()
                     ),
                     None,

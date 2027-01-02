@@ -230,6 +230,33 @@ pub fn execute_offline_host_action(
             Ok(()) => format!("Pressed {chord}."),
             Err(e) => format!("Could not press {chord}: {e}"),
         }),
+        HostAction::KeySequence(chords) => {
+            for (i, ch) in chords.iter().enumerate() {
+                if let Err(e) = platform.press_key(ch) {
+                    return Some(format!("Could not press {ch}: {e}"));
+                }
+                if i + 1 < chords.len() {
+                    std::thread::sleep(std::time::Duration::from_millis(45));
+                }
+            }
+            Some(format!("Pressed {}.", chords.join(" then ")))
+        }
+        HostAction::TypeText { text, press_enter } => {
+            if let Err(e) = platform.type_text(text) {
+                return Some(format!("Could not type text: {e}"));
+            }
+            if *press_enter {
+                std::thread::sleep(std::time::Duration::from_millis(90));
+                if let Err(e) = platform.press_key("enter") {
+                    return Some(format!("Typed text, but could not press enter: {e}"));
+                }
+            }
+            Some(if *press_enter {
+                format!("Typed '{text}' and pressed Enter.")
+            } else {
+                format!("Typed '{text}'.")
+            })
+        }
         HostAction::SetLanguage(_) => None,
         HostAction::OpenUrl(url) => Some(match platform.open_app(url) {
             Ok(_) => format!("Opened {url} directly in your browser."),
@@ -332,6 +359,37 @@ impl LocalAgent {
     /// Consume a pending voice/chat language switch triggered inside `LocalAgent`.
     pub fn take_lang_pref_update(&self) -> Option<ReplyLang> {
         self.lang_dirty.lock().ok().and_then(|mut s| s.take())
+    }
+
+    /// If the foreground window is PARADOX itself, focus the last target app (or explicit hint)
+    /// so keyboard shortcuts and direct typing land inside the user's app instead of our chatbox.
+    fn focus_target_if_paradox_active(&self, explicit_hint: Option<&str>) {
+        let active_is_paradox = self
+            .platform
+            .list_windows()
+            .ok()
+            .and_then(|wins| wins.into_iter().find(|w| w.is_foreground))
+            .map(|w| {
+                w.title.to_ascii_lowercase().contains("paradox")
+                    || w.app.to_ascii_lowercase().contains("paradox")
+            })
+            .unwrap_or(false);
+        if !active_is_paradox {
+            return;
+        }
+        let target = explicit_hint.map(String::from).or_else(|| {
+            self.memory
+                .lock()
+                .ok()
+                .and_then(|m| m.last_app().map(String::from))
+        });
+        if let Some(app) = target {
+            if !app.to_ascii_lowercase().contains("paradox")
+                && self.platform.focus_window(&app).is_ok()
+            {
+                std::thread::sleep(std::time::Duration::from_millis(90));
+            }
+        }
     }
 
     pub fn self_improver_snapshot(&self) -> UserProfile {
@@ -952,12 +1010,58 @@ impl LocalAgent {
             }
             HostAction::PressKey(chord) => {
                 mem_domain = TaskDomain::App;
+                let hint = if chord == "ctrl+m" {
+                    Some("PowerPoint")
+                } else {
+                    None
+                };
+                self.focus_target_if_paradox_active(hint);
                 match self.platform.press_key(&chord) {
                     Ok(()) => format!("Pressed {chord} for you."),
                     Err(e) => {
                         mem_ok = false;
                         format!("Could not press {chord}: {e}")
                     }
+                }
+            }
+            HostAction::KeySequence(chords) => {
+                mem_domain = TaskDomain::App;
+                self.focus_target_if_paradox_active(None);
+                let mut err_msg = None;
+                for (i, ch) in chords.iter().enumerate() {
+                    if let Err(e) = self.platform.press_key(ch) {
+                        err_msg = Some(format!("Could not press {ch}: {e}"));
+                        break;
+                    }
+                    if i + 1 < chords.len() {
+                        std::thread::sleep(std::time::Duration::from_millis(45));
+                    }
+                }
+                match err_msg {
+                    Some(e) => {
+                        mem_ok = false;
+                        e
+                    }
+                    None => format!("Done — ran {}.", chords.join(" then ")),
+                }
+            }
+            HostAction::TypeText { text, press_enter } => {
+                mem_domain = TaskDomain::App;
+                self.focus_target_if_paradox_active(None);
+                if let Err(e) = self.platform.type_text(&text) {
+                    mem_ok = false;
+                    format!("Could not type that: {e}")
+                } else if press_enter {
+                    std::thread::sleep(std::time::Duration::from_millis(90));
+                    match self.platform.press_key("enter") {
+                        Ok(()) => "Typed that and pressed Enter.".into(),
+                        Err(e) => {
+                            mem_ok = false;
+                            format!("Typed that, but couldn't press Enter: {e}")
+                        }
+                    }
+                } else {
+                    "Typed that for you.".into()
                 }
             }
             HostAction::SetLanguage(lang) => {

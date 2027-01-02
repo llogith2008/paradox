@@ -37,15 +37,18 @@ use windows_sys::Win32::System::Threading::{
     PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, VkKeyScanW, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
+    MapVirtualKeyW, SendInput, VkKeyScanW, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
     KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE,
     MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
     MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
-    MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, VIRTUAL_KEY, VK_BACK, VK_CONTROL,
-    VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F10, VK_F11, VK_F12, VK_F2, VK_F3, VK_F4,
-    VK_F5, VK_F6, VK_F7, VK_F8, VK_F9, VK_HOME, VK_INSERT, VK_LEFT, VK_LWIN, VK_MEDIA_NEXT_TRACK,
-    VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK, VK_MEDIA_STOP, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN,
-    VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP, VK_VOLUME_DOWN, VK_VOLUME_MUTE, VK_VOLUME_UP,
+    MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, VIRTUAL_KEY, VK_ADD, VK_APPS,
+    VK_BACK, VK_CAPITAL, VK_CONTROL, VK_DELETE, VK_DIVIDE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1,
+    VK_F10, VK_F11, VK_F12, VK_F2, VK_F3, VK_F4, VK_F5, VK_F6, VK_F7, VK_F8, VK_F9, VK_HOME,
+    VK_INSERT, VK_LEFT, VK_LWIN, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK,
+    VK_MEDIA_STOP, VK_MENU, VK_MULTIPLY, VK_NEXT, VK_NUMLOCK, VK_OEM_1, VK_OEM_2, VK_OEM_3,
+    VK_OEM_4, VK_OEM_5, VK_OEM_6, VK_OEM_7, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PERIOD,
+    VK_OEM_PLUS, VK_PAUSE, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SNAPSHOT, VK_SPACE,
+    VK_SUBTRACT, VK_TAB, VK_UP, VK_VOLUME_DOWN, VK_VOLUME_MUTE, VK_VOLUME_UP,
 };
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -74,8 +77,9 @@ const CLICK_HOVER_SETTLE: Duration = Duration::from_millis(25);
 const CLICK_DOWN_SETTLE: Duration = Duration::from_millis(25);
 const FAST_CLICK_HOVER_SETTLE: Duration = Duration::from_millis(18);
 const FAST_CLICK_DOWN_SETTLE: Duration = Duration::from_millis(18);
-const MODIFIER_SETTLE: Duration = Duration::from_millis(5);
-const TYPE_CHUNK_EVENTS: usize = 128;
+const MODIFIER_SETTLE: Duration = Duration::from_millis(20);
+const TYPE_CHUNK_EVENTS: usize = 48;
+const TYPE_CHUNK_GAP: Duration = Duration::from_millis(2);
 const DOUBLE_CLICK_GAP: Duration = Duration::from_millis(40);
 const DRAG_PRE_SETTLE: Duration = Duration::from_millis(25);
 const DRAG_STEP_DELAY: Duration = Duration::from_millis(3);
@@ -241,6 +245,13 @@ fn key_input(vk: VIRTUAL_KEY, scan: u16, flags: u32) -> INPUT {
     }
 }
 
+/// Build a VK keyboard event populated with the real hardware scan code (`MAPVK_VK_TO_VSC = 0`)
+/// so Office, Chrome/Electron, WinUI3, and Windows Search honor shortcuts identically to physical keys.
+fn vk_key_input(vk: VIRTUAL_KEY, flags: u32) -> INPUT {
+    let scan = unsafe { MapVirtualKeyW(vk as u32, 0) } as u16;
+    key_input(vk, scan, flags)
+}
+
 fn send_inputs(inputs: &[INPUT]) -> Result<(), PlatformError> {
     if inputs.is_empty() {
         return Ok(());
@@ -296,6 +307,26 @@ fn vk_for_name(name: &str) -> Option<(VIRTUAL_KEY, bool)> {
         "media_next" | "next_track" | "audio_next" => VK_MEDIA_NEXT_TRACK,
         "media_prev" | "prev_track" | "audio_prev" => VK_MEDIA_PREV_TRACK,
         "media_stop" | "audio_stop" => VK_MEDIA_STOP,
+        "plus" | "equal" | "equals" => VK_OEM_PLUS,
+        "minus" | "dash" | "hyphen" => VK_OEM_MINUS,
+        "comma" => VK_OEM_COMMA,
+        "period" | "dot" => VK_OEM_PERIOD,
+        "slash" => VK_OEM_2,
+        "backslash" => VK_OEM_5,
+        "semicolon" => VK_OEM_1,
+        "quote" | "apostrophe" => VK_OEM_7,
+        "lbracket" | "bracketleft" => VK_OEM_4,
+        "rbracket" | "bracketright" => VK_OEM_6,
+        "backtick" | "grave" => VK_OEM_3,
+        "capslock" | "caps" => VK_CAPITAL,
+        "numlock" => VK_NUMLOCK,
+        "printscreen" | "prtsc" | "snapshot" => VK_SNAPSHOT,
+        "pause" => VK_PAUSE,
+        "contextmenu" | "menu" | "apps" => VK_APPS,
+        "add" | "numpad_add" => VK_ADD,
+        "subtract" | "numpad_sub" => VK_SUBTRACT,
+        "multiply" | "numpad_mul" => VK_MULTIPLY,
+        "divide" | "numpad_div" => VK_DIVIDE,
         _ => {
             let mut chars = name.chars();
             let ch = chars.next()?;
@@ -1084,14 +1115,14 @@ impl PlatformBackend for WindowsPlatform {
                 if chars.peek() == Some(&'\n') {
                     chars.next();
                 }
-                events.push(key_input(VK_RETURN, 0, 0));
-                events.push(key_input(VK_RETURN, 0, KEYEVENTF_KEYUP));
+                events.push(vk_key_input(VK_RETURN, 0));
+                events.push(vk_key_input(VK_RETURN, KEYEVENTF_KEYUP));
             } else if ch == '\n' {
-                events.push(key_input(VK_RETURN, 0, 0));
-                events.push(key_input(VK_RETURN, 0, KEYEVENTF_KEYUP));
+                events.push(vk_key_input(VK_RETURN, 0));
+                events.push(vk_key_input(VK_RETURN, KEYEVENTF_KEYUP));
             } else if ch == '\t' {
-                events.push(key_input(VK_TAB, 0, 0));
-                events.push(key_input(VK_TAB, 0, KEYEVENTF_KEYUP));
+                events.push(vk_key_input(VK_TAB, 0));
+                events.push(vk_key_input(VK_TAB, KEYEVENTF_KEYUP));
             } else {
                 let mut buf = [0u16; 2];
                 for &mut unit in ch.encode_utf16(&mut buf) {
@@ -1102,6 +1133,7 @@ impl PlatformBackend for WindowsPlatform {
             if events.len() >= TYPE_CHUNK_EVENTS {
                 send_inputs(&events)?;
                 events.clear();
+                precise_sleep(TYPE_CHUNK_GAP);
             }
         }
         if !events.is_empty() {
@@ -1121,13 +1153,26 @@ impl PlatformBackend for WindowsPlatform {
         }
 
         let mut vks: Vec<VIRTUAL_KEY> = Vec::with_capacity(parts.len() + 1);
+        let is_chord = parts.len() > 1;
         for part in &parts {
-            let (vk, needs_shift) = vk_for_name(part)
+            // Inside a chord, lowercase single ASCII letters so `"Ctrl+M"` stays `ctrl+m`
+            // instead of `VkKeyScanW('M')` injecting a phantom `VK_SHIFT` (`Ctrl+Shift+M`).
+            let owned_low;
+            let eff_part = if is_chord && part.len() == 1 && part.as_bytes()[0].is_ascii_uppercase()
+            {
+                owned_low = part.to_ascii_lowercase();
+                owned_low.as_str()
+            } else {
+                part
+            };
+            let (vk, needs_shift) = vk_for_name(eff_part)
                 .ok_or_else(|| PlatformError::InvalidArg(format!("unknown key '{part}'")))?;
             if needs_shift && !vks.contains(&VK_SHIFT) {
                 vks.push(VK_SHIFT);
             }
-            vks.push(vk);
+            if !vks.contains(&vk) {
+                vks.push(vk);
+            }
         }
 
         let ext_flag = |vk: VIRTUAL_KEY| -> u32 {
@@ -1144,6 +1189,9 @@ impl PlatformBackend for WindowsPlatform {
                     | VK_INSERT
                     | VK_DELETE
                     | VK_LWIN
+                    | VK_APPS
+                    | VK_NUMLOCK
+                    | VK_DIVIDE
             ) {
                 KEYEVENTF_EXTENDEDKEY
             } else {
@@ -1152,30 +1200,30 @@ impl PlatformBackend for WindowsPlatform {
         };
 
         if vks.len() > 1 {
-            // Press modifiers first with a short settle so OS/terminal chords (Win+R, Alt+Tab, Ctrl+C) register reliably.
+            // Press modifiers first with scan codes + settle so Electron/Office/Chrome/Search register reliably.
             let mod_downs: Vec<INPUT> = vks[..vks.len() - 1]
                 .iter()
-                .map(|&vk| key_input(vk, 0, ext_flag(vk)))
+                .map(|&vk| vk_key_input(vk, ext_flag(vk)))
                 .collect();
             send_inputs(&mod_downs)?;
-            thread::sleep(MODIFIER_SETTLE);
+            precise_sleep(MODIFIER_SETTLE);
             let last_vk = vks[vks.len() - 1];
             send_inputs(&[
-                key_input(last_vk, 0, ext_flag(last_vk)),
-                key_input(last_vk, 0, ext_flag(last_vk) | KEYEVENTF_KEYUP),
+                vk_key_input(last_vk, ext_flag(last_vk)),
+                vk_key_input(last_vk, ext_flag(last_vk) | KEYEVENTF_KEYUP),
             ])?;
-            thread::sleep(MODIFIER_SETTLE);
+            precise_sleep(MODIFIER_SETTLE);
             let mod_ups: Vec<INPUT> = vks[..vks.len() - 1]
                 .iter()
                 .rev()
-                .map(|&vk| key_input(vk, 0, ext_flag(vk) | KEYEVENTF_KEYUP))
+                .map(|&vk| vk_key_input(vk, ext_flag(vk) | KEYEVENTF_KEYUP))
                 .collect();
             send_inputs(&mod_ups)
         } else {
             let vk = vks[0];
             send_inputs(&[
-                key_input(vk, 0, ext_flag(vk)),
-                key_input(vk, 0, ext_flag(vk) | KEYEVENTF_KEYUP),
+                vk_key_input(vk, ext_flag(vk)),
+                vk_key_input(vk, ext_flag(vk) | KEYEVENTF_KEYUP),
             ])
         }
     }

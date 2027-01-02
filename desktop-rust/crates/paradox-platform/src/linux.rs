@@ -433,6 +433,21 @@ fn keysym_for_name(name: &str) -> Option<u32> {
         "media_stop" | "audio_stop" => 0x1008_ff15,
         "media_prev" | "prev_track" | "audio_prev" => 0x1008_ff16,
         "media_next" | "next_track" | "audio_next" => 0x1008_ff17,
+        "plus" => 0x002b,
+        "equal" | "equals" => 0x003d,
+        "minus" | "dash" | "hyphen" => 0x002d,
+        "comma" => 0x002c,
+        "period" | "dot" => 0x002e,
+        "slash" => 0x002f,
+        "backslash" => 0x005c,
+        "semicolon" => 0x003b,
+        "quote" | "apostrophe" => 0x0027,
+        "lbracket" | "bracketleft" => 0x005b,
+        "rbracket" | "bracketright" => 0x005d,
+        "backtick" | "grave" => 0x0060,
+        "capslock" | "caps" => 0xffe5,
+        "numlock" => 0xff7f,
+        "printscreen" | "prtsc" => 0xff61,
         _ => {
             let mut chars = name.chars();
             let ch = chars.next()?;
@@ -476,6 +491,21 @@ fn xdotool_key_name(name: &str) -> String {
         "media_stop" | "audio_stop" => "XF86AudioStop".into(),
         "media_prev" | "prev_track" | "audio_prev" => "XF86AudioPrev".into(),
         "media_next" | "next_track" | "audio_next" => "XF86AudioNext".into(),
+        "plus" => "plus".into(),
+        "equal" | "equals" => "equal".into(),
+        "minus" | "dash" | "hyphen" => "minus".into(),
+        "comma" => "comma".into(),
+        "period" | "dot" => "period".into(),
+        "slash" => "slash".into(),
+        "backslash" => "backslash".into(),
+        "semicolon" => "semicolon".into(),
+        "quote" | "apostrophe" => "apostrophe".into(),
+        "lbracket" | "bracketleft" => "bracketleft".into(),
+        "rbracket" | "bracketright" => "bracketright".into(),
+        "backtick" | "grave" => "grave".into(),
+        "capslock" | "caps" => "Caps_Lock".into(),
+        "numlock" => "Num_Lock".into(),
+        "printscreen" | "prtsc" => "Print".into(),
         other if other.starts_with('f') && other[1..].parse::<u8>().is_ok() => other.to_uppercase(),
         _ => name.trim().to_string(),
     }
@@ -1194,9 +1224,10 @@ impl PlatformBackend for LinuxPlatform {
                     if needs_shift {
                         send_key_event(&conn, root, shift_kc, false)?;
                     }
+                    conn.flush()
+                        .map_err(|e| PlatformError::Input(format!("x11 flush failed: {e}")))?;
+                    precise_sleep(Duration::from_millis(2));
                 }
-                conn.flush()
-                    .map_err(|e| PlatformError::Input(format!("x11 flush failed: {e}")))?;
                 Ok(())
             });
             if x11_res.is_ok() {
@@ -1220,8 +1251,21 @@ impl PlatformBackend for LinuxPlatform {
             let root = conn.setup().roots[screen_num].root;
             let mut keycodes = Vec::with_capacity(parts.len() + 1);
             let shift_kc = lookup_keycode(&conn, 0xffe1)?.map(|(kc, _)| kc);
+            let is_chord = parts.len() > 1;
             for part in &parts {
-                let sym = keysym_for_name(part)
+                // Lowercase single ASCII letters inside chords so `"Ctrl+M"` stays `ctrl+m`
+                // instead of injecting a phantom Shift_L (`Ctrl+Shift+M`).
+                let owned_low;
+                let eff_part = if is_chord
+                    && part.len() == 1
+                    && part.as_bytes()[0].is_ascii_uppercase()
+                {
+                    owned_low = part.to_ascii_lowercase();
+                    owned_low.as_str()
+                } else {
+                    part
+                };
+                let sym = keysym_for_name(eff_part)
                     .ok_or_else(|| PlatformError::InvalidArg(format!("unknown key '{part}'")))?;
                 let (kc, needs_shift) = lookup_keycode(&conn, sym)?
                     .ok_or_else(|| PlatformError::Input(format!("key '{part}' not in keymap")))?;
@@ -1232,13 +1276,29 @@ impl PlatformBackend for LinuxPlatform {
                         }
                     }
                 }
-                keycodes.push(kc);
+                if !keycodes.contains(&kc) {
+                    keycodes.push(kc);
+                }
             }
-            for &kc in &keycodes {
-                send_key_event(&conn, root, kc, true)?;
-            }
-            for &kc in keycodes.iter().rev() {
-                send_key_event(&conn, root, kc, false)?;
+            if keycodes.len() > 1 {
+                for &kc in &keycodes[..keycodes.len() - 1] {
+                    send_key_event(&conn, root, kc, true)?;
+                }
+                conn.flush()
+                    .map_err(|e| PlatformError::Input(format!("x11 flush failed: {e}")))?;
+                precise_sleep(Duration::from_millis(18));
+                let last_kc = keycodes[keycodes.len() - 1];
+                send_key_event(&conn, root, last_kc, true)?;
+                send_key_event(&conn, root, last_kc, false)?;
+                conn.flush()
+                    .map_err(|e| PlatformError::Input(format!("x11 flush failed: {e}")))?;
+                precise_sleep(Duration::from_millis(18));
+                for &kc in keycodes[..keycodes.len() - 1].iter().rev() {
+                    send_key_event(&conn, root, kc, false)?;
+                }
+            } else {
+                send_key_event(&conn, root, keycodes[0], true)?;
+                send_key_event(&conn, root, keycodes[0], false)?;
             }
             conn.flush()
                 .map_err(|e| PlatformError::Input(format!("x11 flush failed: {e}")))?;
