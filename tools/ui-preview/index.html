@@ -1,0 +1,214 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Paradox v2 — V1 Fluid Graphite Spec Mirror</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body data-theme="graphite" data-mode="deck">
+  <!-- Full Desktop Deck -->
+  <div id="deckShell" class="deck-shell">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-dot" aria-hidden="true"></span>
+        <span class="brand-name">Paradox</span>
+        <span class="brand-host">Local workspace</span>
+        <span class="pill pill-ok">Ready</span>
+      </div>
+      <div class="topbar-actions">
+        <button type="button" class="btn" id="btnToggleRail">Sidebar</button>
+        <button type="button" class="btn" id="btnOpenLogs">Logs</button>
+        <button type="button" class="btn" id="btnEnterOrb">Float</button>
+        <button type="button" class="btn btn-danger" id="btnStop">Stop</button>
+      </div>
+    </header>
+
+    <div class="workspace" id="workspace">
+      <aside class="sidebar" id="sidebar">
+        <section class="side-block">
+          <div class="side-label">SYSTEM</div>
+          <div class="led-grid">
+            <div class="led-chip active"><span class="led"></span>Listening</div>
+            <div class="led-chip"><span class="led"></span>Thinking</div>
+            <div class="led-chip"><span class="led"></span>Speaking</div>
+            <div class="led-chip active"><span class="led"></span>Screen</div>
+          </div>
+          <div class="metric-row"><span>CPU</span><span class="mono">18%</span></div>
+          <div class="bar"><div class="fill" style="width:18%"></div></div>
+          <div class="metric-row"><span>Memory</span><span class="mono">7.4/16 GB</span></div>
+          <div class="bar"><div class="fill" style="width:46%"></div></div>
+          <div class="metric-row"><span>Battery</span><span class="mono">84%</span></div>
+          <div class="bar"><div class="fill" style="width:84%"></div></div>
+        </section>
+
+        <section class="side-block">
+          <div class="side-label">MODEL &amp; LOOK</div>
+          <div class="card-compact">
+            <div class="kv-row"><span class="muted">Fast</span><span class="mono">Qwen4-35B-A3B</span></div>
+            <div class="kv-row">
+              <label for="toneSel" class="muted">Tone</label>
+              <select id="toneSel" class="sel">
+                <option>Friend</option>
+                <option>Concise</option>
+                <option>Professional</option>
+                <option>Coach</option>
+              </select>
+            </div>
+            <div class="kv-row">
+              <span class="muted">Theme</span>
+              <div class="swatches" id="themeSwatches">
+                <button type="button" class="swatch active" data-theme="graphite" title="Graphite Blue" style="background:#3b82f6"></button>
+                <button type="button" class="swatch" data-theme="midnight" title="Midnight Violet" style="background:#9d8cff"></button>
+                <button type="button" class="swatch" data-theme="emerald" title="Forest Green" style="background:#30d158"></button>
+                <button type="button" class="swatch" data-theme="amber" title="Warm Amber" style="background:#ff9f0a"></button>
+                <button type="button" class="swatch" data-theme="crimson" title="Crimson" style="background:#ff453a"></button>
+                <button type="button" class="swatch" data-theme="slate" title="Slate Cyan" style="background:#5ac8fa"></button>
+                <button type="button" class="swatch" data-theme="frost" title="Frost Light" style="background:#e5e7eb"></button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="side-block">
+          <div class="side-label">VOICE</div>
+          <label class="toggle"><span>Hands-free voice</span><input type="checkbox" checked /></label>
+          <label class="toggle"><span>Spoken replies</span><input type="checkbox" checked /></label>
+          <div class="kv-row">
+            <label for="langSel" class="muted">Language</label>
+            <select id="langSel" class="sel">
+              <option value="auto">Auto / Tanglish</option>
+              <option value="en">English</option>
+              <option value="ta">Tamil (தமிழ்)</option>
+            </select>
+          </div>
+        </section>
+
+        <section class="side-block">
+          <div class="kv-row">
+            <span class="side-label">FOCUS TIMER</span>
+            <span class="pill">25:00</span>
+          </div>
+          <div class="focus-actions">
+            <button type="button" class="btn-link">Start</button>
+            <button type="button" class="btn-link">Reset</button>
+          </div>
+        </section>
+      </aside>
+
+      <main class="main-pane">
+        <div class="activity-strip">
+          <div class="core-orb" aria-hidden="true"></div>
+          <div class="activity-copy">
+            <div class="activity-title">Listening</div>
+            <div class="activity-caption">Listening hands-free — talk or type anytime.</div>
+          </div>
+          <span class="pill pill-ok">Hands-free</span>
+          <input type="search" class="search" placeholder="Filter chat..." aria-label="Filter chat" />
+        </div>
+
+        <nav class="tabs" aria-label="Deck tabs">
+          <button type="button" class="tab active" data-tab="chat">Chat</button>
+          <button type="button" class="tab" data-tab="models">Models</button>
+          <button type="button" class="tab" data-tab="forge">Forge</button>
+          <button type="button" class="tab" data-tab="memory">Memory</button>
+          <button type="button" class="tab" data-tab="settings">Settings</button>
+        </nav>
+
+        <section class="tab-panel active" id="tab-chat">
+          <div class="chat-feed" id="chatFeed">
+            <div class="bubble bubble-user">Hey Paradox, open Apple Music and play something relaxing.</div>
+            <div class="bubble bubble-ai">Opened Apple Music for you. I'm ready — just tell me the song or mood you want.</div>
+            <div class="bubble bubble-user">வால்பேப்பரை மாற்று.</div>
+            <div class="bubble bubble-ai">உங்கள் வால்பேப்பரை மாற்றிவிட்டேன். பிடித்திருக்கிறதா?</div>
+          </div>
+          <form class="composer" onsubmit="return false;">
+            <input type="text" class="composer-input" placeholder="Message Paradox..." aria-label="Message Paradox" />
+            <button type="submit" class="btn btn-primary">Send</button>
+            <button type="button" class="btn pill-ok">Hands-free</button>
+          </form>
+        </section>
+
+        <section class="tab-panel" id="tab-models">
+          <div class="panel-head">
+            <h2>Models</h2>
+            <span class="pill pill-ok">Auto-loaded (OS protected)</span>
+          </div>
+          <p class="muted small">Keys are encrypted automatically with your OS login — no vault passphrase required.</p>
+          <div class="card">
+            <div class="card-title">Offline Voice (100% local)</div>
+            <div class="chip-row">
+              <span class="pill pill-ok">TinyASR STT Ready</span>
+              <span class="pill pill-ok">Piper EN Ready</span>
+              <span class="pill pill-ok">Piper-TA Ready</span>
+            </div>
+          </div>
+          <div class="card">
+            <div class="card-title">System-1 Fast</div>
+            <div class="kv-grid">
+              <span>Model ID</span><span class="mono">Qwen/Qwen4-35B-A3B</span>
+              <span>Base URL</span><span class="mono">https://api.example.direct</span>
+            </div>
+          </div>
+        </section>
+
+        <section class="tab-panel" id="tab-forge">
+          <div class="panel-head"><h2>ToolForge</h2><span class="pill">No Net · Sandboxed</span></div>
+          <div class="card">
+            <div class="card-title">quick_sum <span class="pill pill-accent">Python</span></div>
+            <p class="muted small">Sums numeric JSON inputs inside a 15s hard timeout.</p>
+          </div>
+        </section>
+
+        <section class="tab-panel" id="tab-memory">
+          <div class="panel-head"><h2>Memory &amp; Learning</h2><span class="pill">42 archived turns</span></div>
+          <div class="card">
+            <div class="kv-row">
+              <div>
+                <div>Prefer UIA focus for media player controls.</div>
+                <div class="muted small">media · seen 2×</div>
+              </div>
+              <button type="button" class="btn btn-danger">Delete</button>
+            </div>
+          </div>
+        </section>
+
+        <section class="tab-panel" id="tab-settings">
+          <div class="panel-head"><h2>Settings &amp; Diagnostics</h2></div>
+          <div class="card">
+            <div class="card-title">Diagnostics Log (isolated from Chat)</div>
+            <div class="diag-box mono small">
+              <div>12:14:02 STEP Opened Apple Music via AppsFolder</div>
+              <div>12:14:05 GATE Accepted (Wake): wallpaper</div>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- Compact Floating Companion -->
+  <div id="orbShell" class="orb-shell hidden">
+    <div class="orb-header">
+      <div class="orb-mini" aria-hidden="true"></div>
+      <span class="orb-title">Paradox</span>
+      <span class="pill pill-ok">Hands-free</span>
+      <div class="orb-header-right">
+        <button type="button" class="btn btn-sm" id="btnBackDeck">Deck</button>
+        <button type="button" class="btn btn-sm" id="btnCollapseOrb">●</button>
+      </div>
+    </div>
+    <div class="orb-feed" id="orbChatFeed">
+      <div class="orb-line"><strong class="u">You:</strong> Open Calculator</div>
+      <div class="orb-line"><strong class="a">Paradox:</strong> Opened Calculator for you.</div>
+    </div>
+    <form class="orb-composer" onsubmit="return false;">
+      <input type="text" class="composer-input" placeholder="Message Paradox..." aria-label="Mini message" />
+      <button type="submit" class="btn btn-primary btn-sm">Send</button>
+      <button type="button" class="btn btn-danger btn-sm">Stop</button>
+    </form>
+  </div>
+
+  <script src="./app.js"></script>
+</body>
+</html>

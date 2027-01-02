@@ -39,7 +39,12 @@ PIPER_HF_BASE = "https://huggingface.co/rhasspy/piper-voices/resolve/main"
 PIPER_VOICES = [
     ("en/en_US/lessac/medium/en_US-lessac-medium.onnx", "en_US-lessac-medium.onnx"),
     ("en/en_US/lessac/medium/en_US-lessac-medium.onnx.json", "en_US-lessac-medium.onnx.json"),
+    ("ta/ta_IN/google/medium/ta_IN-google-medium.onnx", "ta_IN-google-medium.onnx"),
+    ("ta/ta_IN/google/medium/ta_IN-google-medium.onnx.json", "ta_IN-google-medium.onnx.json"),
 ]
+GPL3_LICENSE_URL = "https://www.gnu.org/licenses/gpl-3.0.txt"
+MIN_WAV_BYTES = 10_000
+MIN_WAV_RMS = 0.005
 
 
 def download(url: str, dest: Path) -> None:
@@ -106,6 +111,79 @@ def build_tinyasr_cli(repo_root: Path, bundle_dir: Path, work_dir: Path) -> Path
     return dest
 
 
+def build_piper_ta_sidecar(repo_root: Path, bundle_dir: Path, work_dir: Path) -> Path:
+    """Package OHF-Voice/piper1-gpl as an isolated GPL-3.0 subprocess sidecar (`piper-ta/`)."""
+    subprocess.run(
+        [sys.executable, "-m", "pip", "install", "--upgrade", "piper-tts>=1.3.0", "pyinstaller"],
+        check=True,
+    )
+    wrapper_script = repo_root / "scripts" / "build_piper_ta.py"
+    dist_dir = work_dir / "pyi-dist"
+    build_dir = work_dir / "pyi-build"
+    spec_dir = work_dir / "pyi-spec"
+    subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "PyInstaller",
+            "--noconfirm",
+            "--onedir",
+            "--name",
+            "piper-ta",
+            "--collect-all",
+            "piper",
+            "--console",
+            "--distpath",
+            str(dist_dir),
+            "--workpath",
+            str(build_dir),
+            "--specpath",
+            str(spec_dir),
+            str(wrapper_script),
+        ],
+        check=True,
+    )
+    built_dir = dist_dir / "piper-ta"
+    out_dir = bundle_dir / "piper-ta"
+    if out_dir.exists():
+        shutil.rmtree(out_dir)
+    shutil.copytree(built_dir, out_dir, symlinks=True)
+    exe_name = "piper-ta.exe" if sys.platform == "win32" else "piper-ta"
+    bin_path = out_dir / exe_name
+    if not bin_path.is_file():
+        raise RuntimeError(f"Missing frozen piper-ta sidecar: {bin_path}")
+    if sys.platform != "win32":
+        bin_path.chmod(bin_path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+    notices_src = repo_root / "THIRD_PARTY_NOTICES.md"
+    if notices_src.is_file():
+        shutil.copy2(notices_src, bundle_dir / "THIRD_PARTY_NOTICES.md")
+    try:
+        download(GPL3_LICENSE_URL, out_dir / "LICENSE-GPL-3.0.txt")
+    except Exception as exc:
+        (out_dir / "LICENSE-GPL-3.0.txt").write_text(
+            f"GNU GPL v3.0-or-later applies to piper-ta (OHF-Voice/piper1-gpl & espeak-ng).\n"
+            f"Source: https://github.com/OHF-Voice/piper1-gpl\nFetch note: {exc}\n",
+            encoding="utf-8",
+        )
+    return bin_path
+
+
+def compute_wav_rms(path: Path) -> float:
+    import math
+    import struct
+
+    with wave.open(str(path), "rb") as wf:
+        raw = wf.readframes(wf.getnframes())
+    if len(raw) < 2:
+        return 0.0
+    samples = struct.unpack(f"<{len(raw) // 2}h", raw[: (len(raw) // 2) * 2])
+    if not samples:
+        return 0.0
+    mean_sq = sum((s / 32768.0) ** 2 for s in samples) / len(samples)
+    return math.sqrt(mean_sq)
+
+
 def write_silent_wav(path: Path, seconds: float = 1.0, rate: int = 16000) -> None:
     frames = int(seconds * rate)
     with wave.open(str(path), "wb") as wf:
@@ -115,7 +193,9 @@ def write_silent_wav(path: Path, seconds: float = 1.0, rate: int = 16000) -> Non
         wf.writeframes(b"\x00\x00" * frames)
 
 
-def run_smoke_tests(tinyasr_bin: Path, piper_bin: Path, bundle_dir: Path, work_dir: Path) -> None:
+def run_smoke_tests(
+    tinyasr_bin: Path, piper_bin: Path, piper_ta_bin: Path, bundle_dir: Path, work_dir: Path
+) -> None:
     silent_wav = work_dir / "silent.wav"
     write_silent_wav(silent_wav)
     tinyasr_dir = bundle_dir / "models" / "tinyasr"
@@ -147,34 +227,50 @@ def run_smoke_tests(tinyasr_bin: Path, piper_bin: Path, bundle_dir: Path, work_d
         assert "text" in parsed, f"Unexpected TinyASR output for {lang}: {res.stdout}"
         print(f"TinyASR smoke [{lang}] OK:", res.stdout.strip())
 
-    # 2. Piper TTS EN & TA synthesis test
+    # 2. Fail-closed English (MIT piper 1.2) + Tamil (GPL-3.0 piper-ta) WAV + RMS smoke tests
     env = os.environ.copy()
     if sys.platform != "win32":
         prev = env.get("LD_LIBRARY_PATH", "")
         env["LD_LIBRARY_PATH"] = f"{piper_bin.parent}:{prev}" if prev else str(piper_bin.parent)
 
-    for voice_file, sample_text, label in [
-        ("en_US-lessac-medium.onnx", "PARADOX offline neural voice is ready.", "en"),
+    for exe, out_flag, voice_file, sample_text, label in [
+        (
+            piper_bin,
+            "--output_file",
+            "en_US-lessac-medium.onnx",
+            "Paradox offline English voice is ready.",
+            "en",
+        ),
+        (
+            piper_ta_bin,
+            "--output-file",
+            "ta_IN-google-medium.onnx",
+            "வணக்கம், நான் பாரடாக்ஸ். உங்கள் உதவிக்கு தயாராக இருக்கிறேன்.",
+            "ta",
+        ),
     ]:
         out_wav = work_dir / f"piper_{label}.wav"
         subprocess.run(
             [
-                str(piper_bin),
+                str(exe),
                 "--model",
                 str(tts_dir / voice_file),
-                "--output_file",
+                out_flag,
                 str(out_wav),
             ],
             input=sample_text.encode("utf-8"),
-            cwd=piper_bin.parent,
+            cwd=exe.parent,
             env=env,
-            timeout=60,
+            timeout=90,
             check=True,
         )
         size = out_wav.stat().st_size if out_wav.is_file() else 0
-        if size < 10_000:
-            raise RuntimeError(f"Piper smoke [{label}] produced tiny/empty WAV ({size} bytes)")
-        print(f"Piper smoke [{label}] OK: {size} bytes")
+        rms = compute_wav_rms(out_wav) if size > 44 else 0.0
+        if size < MIN_WAV_BYTES or rms <= MIN_WAV_RMS:
+            raise RuntimeError(
+                f"Piper smoke [{label}] FAILED: size={size} B (min {MIN_WAV_BYTES}), rms={rms:.5f} (min {MIN_WAV_RMS})"
+            )
+        print(f"Piper smoke [{label}] OK: {size} bytes, rms={rms:.4f}")
 
 
 def main() -> int:
@@ -211,14 +307,17 @@ def main() -> int:
         download(piper_url, piper_archive)
         piper_bin = extract_piper(piper_archive, bundle_dir / "piper")
 
-        # 4. Download Piper English & Tamil neural voices
+        # 4. Build isolated GPL-3.0 piper-ta sidecar (OHF-Voice/piper1-gpl)
+        piper_ta_bin = build_piper_ta_sidecar(repo_root, bundle_dir, work_dir)
+
+        # 5. Download Piper English & Tamil neural voices
         tts_dir = bundle_dir / "models" / "tts"
         tts_dir.mkdir(parents=True, exist_ok=True)
         for rel_path, local_name in PIPER_VOICES:
             download(f"{PIPER_HF_BASE}/{rel_path}", tts_dir / local_name)
 
-        # 5. Live end-to-end offline STT + TTS smoke verification
-        run_smoke_tests(tinyasr_bin, piper_bin, bundle_dir, work_dir)
+        # 6. Live end-to-end offline STT + EN & TA TTS WAV/RMS smoke verification
+        run_smoke_tests(tinyasr_bin, piper_bin, piper_ta_bin, bundle_dir, work_dir)
 
     print(f"Bundle complete at {bundle_dir}")
     return 0

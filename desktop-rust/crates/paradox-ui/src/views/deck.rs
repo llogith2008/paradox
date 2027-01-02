@@ -164,15 +164,14 @@ pub fn render_sidebar(
                             });
                         });
                         ui.add_space(6.0);
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.label(RichText::new("Theme").small().color(p.muted));
-                            ui.add_space(4.0);
                             for tid in ThemeId::all() {
-                                let (rect, resp) = ui.allocate_exact_size(egui::vec2(17.0, 17.0), egui::Sense::click());
+                                let (rect, resp) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::click());
                                 let active = state.prefs.theme == tid;
-                                ui.painter().circle_filled(rect.center(), 7.5, tid.swatch());
+                                ui.painter().circle_filled(rect.center(), 7.0, tid.swatch());
                                 if active {
-                                    ui.painter().circle_stroke(rect.center(), 8.8, Stroke::new(1.8, p.text));
+                                    ui.painter().circle_stroke(rect.center(), 8.2, Stroke::new(1.8, p.text));
                                 }
                                 if resp.on_hover_text(tid.label()).clicked() {
                                     act = DeckAction::ApplyTheme(tid);

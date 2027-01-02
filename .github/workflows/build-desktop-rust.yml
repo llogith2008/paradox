@@ -6,6 +6,8 @@ on:
       - "desktop-rust/**"
       - "tools/paradox-tinyasr/**"
       - "scripts/bundle_offline_voice.py"
+      - "scripts/build_piper_ta.py"
+      - "THIRD_PARTY_NOTICES.md"
       - "paradox/server/**"
       - "paradox/tools/node_tools.py"
       - "paradox/tools/safety_probe.py"
@@ -16,6 +18,8 @@ on:
       - "desktop-rust/**"
       - "tools/paradox-tinyasr/**"
       - "scripts/bundle_offline_voice.py"
+      - "scripts/build_piper_ta.py"
+      - "THIRD_PARTY_NOTICES.md"
       - "paradox/server/**"
       - "paradox/tools/node_tools.py"
       - "paradox/tools/safety_probe.py"
@@ -45,7 +49,7 @@ jobs:
             ui_bin: target/x86_64-pc-windows-msvc/release/paradox-ui.exe
 
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 12
+    timeout-minutes: 15
 
     steps:
       - uses: actions/checkout@v4
