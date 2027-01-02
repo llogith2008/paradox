@@ -38,8 +38,9 @@ pub use action_guard::{
 pub use forge::blood::{BloodToolchain, ToolCapability};
 pub use forge::{ToolForge, ToolManifest, ToolRuntime};
 pub use host_router::{
-    extract_app_from_goal, looks_actionable, resolve_retry_goal, route_host_intent,
-    strip_conversational_prefix, HostAction, MediaAction, VolumeAction,
+    extract_app_from_goal, is_wallpaper_undo_request, looks_actionable, normalize_os_typos,
+    resolve_retry_goal, route_host_intent, strip_conversational_prefix, HostAction, MediaAction,
+    VolumeAction,
 };
 pub use memory::{default_memory_path, ContextualRewrite, MemoryStore, TaskDomain, TurnMemory};
 pub use model_vault::{
@@ -559,6 +560,39 @@ impl LocalAgent {
             return LocalTurnOutcome::Reply(mem_reply);
         }
 
+        // 1b. Native wallpaper undo ("change back to that well pepper?" / "previous wallpaper").
+        if is_wallpaper_undo_request(message) {
+            let prev = self
+                .memory
+                .lock()
+                .ok()
+                .and_then(|m| m.previous_wallpaper().map(String::from));
+            let (ok, reply) = match prev {
+                Some(path) => {
+                    let before_now = probe_wallpaper_path();
+                    let out = execute_system_command(
+                        &SystemCommand::SetWallpaper(path.clone()),
+                        &self.platform,
+                    );
+                    let ok = out.starts_with("Wallpaper verified changed");
+                    if ok {
+                        if let Ok(mut m) = self.memory.lock() {
+                            m.record_wallpaper_change(before_now.as_deref(), &path);
+                        }
+                    }
+                    (ok, out)
+                }
+                None => (
+                    false,
+                    "No previous wallpaper is saved in local memory yet. Name an image file (e.g. 'set wallpaper to minato') to switch natively.".into(),
+                ),
+            };
+            if let Ok(mut m) = self.memory.lock() {
+                m.record_turn(message, "RevertWallpaper", TaskDomain::Wallpaper, None, ok, &reply);
+            }
+            return LocalTurnOutcome::Reply(reply);
+        }
+
         // 2. Context-aware follow-up resolution ("to full", "reduce to 15", "still not reduced", "play tamil song").
         let (rewrite, mem_context, mem_recent) = self
             .memory
@@ -754,9 +788,24 @@ impl LocalAgent {
                     }
                     self.run_terminal_confirmed(confirm_cmd)
                 } else {
+                    let wp_before = if matches!(cmd, SystemCommand::SetWallpaper(_)) {
+                        probe_wallpaper_path()
+                    } else {
+                        None
+                    };
                     let out = execute_system_command(&cmd, &self.platform);
                     if out.starts_with("Could not ") || out.contains("failed") || out.contains("unsupported") {
                         mem_ok = false;
+                    }
+                    if matches!(cmd, SystemCommand::SetWallpaper(_)) {
+                        if let Some(rest) = out.strip_prefix("Wallpaper verified changed to '") {
+                            let new_wp = rest.trim_end_matches("'.");
+                            if !new_wp.is_empty() {
+                                if let Ok(mut m) = self.memory.lock() {
+                                    m.record_wallpaper_change(wp_before.as_deref(), new_wp);
+                                }
+                            }
+                        }
                     }
                     if matches!(cmd, SystemCommand::BrightnessUp | SystemCommand::BrightnessDown) {
                         if let Some(idx) = out.find('%') {
@@ -987,9 +1036,11 @@ impl LocalAgent {
             match out {
                 LocalTurnOutcome::Reply(msg) => {
                     let failed = msg.starts_with("Could not ")
+                        || msg.starts_with("Cannot ")
                         || msg.starts_with("Blocked: ")
                         || msg.starts_with("Terminal error:")
                         || msg.starts_with("Local model error:")
+                        || msg.starts_with("app launch failed")
                         || msg.starts_with("invalid click_id")
                         || msg.starts_with("vision error:")
                         || msg.starts_with("capture failed:")

@@ -7,6 +7,8 @@ use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::ptr;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
@@ -421,6 +423,7 @@ impl UiaWorker {
         // (Apple Music, Settings, WhatsApp) never stall the worker or drop taskbar boxes.
         let script = concat!(
             "$ProgressPreference = 'SilentlyContinue'; ",
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; ",
             "Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes; ",
             "if(-not ('ParadoxUia.Native' -as [type])){ ",
             "  try { Add-Type -Namespace ParadoxUia -Name Native -MemberDefinition '[DllImport(\"user32.dll\", CharSet=CharSet.Unicode)] public static extern IntPtr FindWindowW(string cls, string title);' } catch {} ",
@@ -497,6 +500,7 @@ impl UiaWorker {
         let encoded = encode_ps_utf16le_b64(script);
         let mut child = Command::new("powershell.exe")
             .args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded])
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -507,14 +511,16 @@ impl UiaWorker {
         let (tx, rx) = mpsc::channel::<Option<String>>();
         thread::spawn(move || {
             let mut reader = stdout;
+            let mut buf = Vec::with_capacity(4096);
             loop {
-                let mut line = String::new();
-                match reader.read_line(&mut line) {
+                buf.clear();
+                match reader.read_until(b'\n', &mut buf) {
                     Ok(0) | Err(_) => {
                         let _ = tx.send(None);
                         break;
                     }
                     Ok(_) => {
+                        let line = String::from_utf8_lossy(&buf).into_owned();
                         if tx.send(Some(line)).is_err() {
                             break;
                         }
@@ -1165,7 +1171,20 @@ impl PlatformBackend for WindowsPlatform {
     }
 
     fn open_app(&self, target: &str) -> Result<String, PlatformError> {
-        let trimmed = target.trim();
+        let mut trimmed = target.trim();
+        // Strip accidental "App " prefix copied from LLM examples (e.g. "open App Settings").
+        if let Some(rest) = trimmed.strip_prefix("App ").or_else(|| trimmed.strip_prefix("app ")) {
+            let rest = rest.trim();
+            if !rest.is_empty() {
+                trimmed = rest;
+            }
+        }
+        let low = trimmed.to_ascii_lowercase();
+        let aliased: &str = match low.as_str() {
+            "settings" | "setting" | "windows settings" | "system settings" => "ms-settings:",
+            _ => trimmed,
+        };
+        let trimmed = aliased;
         validate_shell_target(trimmed)?;
         match shell_execute_open(trimmed) {
             Ok(()) => Ok(format!("launched {trimmed} via ShellExecuteW")),

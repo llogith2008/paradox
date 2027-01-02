@@ -8,8 +8,8 @@ use crate::agent::model_vault::ModelVaultConfig;
 use crate::agent::vlm_client::{HttpVlmClient, VisionTier, VlmBackend, VlmResponse};
 use crate::error::NodeError;
 
-const EXPERT_TIMEOUT: Duration = Duration::from_secs(20);
-const FAST_TIMEOUT: Duration = Duration::from_secs(25);
+const EXPERT_TIMEOUT: Duration = Duration::from_secs(25);
+const FAST_TIMEOUT: Duration = Duration::from_secs(30);
 const CIRCUIT_COOLDOWN: Duration = Duration::from_secs(30);
 
 /// Routes `VisionTier::Fast` to System-1 and `VisionTier::Expert` to System-2 with automatic fallback.
@@ -110,12 +110,18 @@ impl TwoBrainRouter {
             FAST_TIMEOUT
         };
         let candidates = self.ordered_backends(tier);
+        let active: Vec<_> = candidates
+            .iter()
+            .filter(|(b, _)| !self.is_tripped(b.id()))
+            .collect();
+        // Never leave the user stranded for 30s when EVERY (or the only) backend is on cooldown.
+        let to_try: Vec<_> = if active.is_empty() {
+            candidates.iter().collect()
+        } else {
+            active
+        };
         let mut errors = Vec::new();
-        for (backend, is_fb) in &candidates {
-            if self.is_tripped(backend.id()) {
-                errors.push(format!("{}: circuit open (cooldown)", backend.id()));
-                continue;
-            }
+        for (backend, is_fb) in to_try {
             match backend.analyze_image(prompt, jpeg_bytes, tier, timeout).await {
                 Ok(mut resp) => {
                     self.record_success(backend.id());
@@ -158,12 +164,17 @@ impl TwoBrainRouter {
             FAST_TIMEOUT
         };
         let candidates = self.ordered_backends(tier);
+        let active: Vec<_> = candidates
+            .iter()
+            .filter(|(b, _)| !self.is_tripped(b.id()))
+            .collect();
+        let to_try: Vec<_> = if active.is_empty() {
+            candidates.iter().collect()
+        } else {
+            active
+        };
         let mut errors = Vec::new();
-        for (backend, is_fb) in &candidates {
-            if self.is_tripped(backend.id()) {
-                errors.push(format!("{}: circuit open (cooldown)", backend.id()));
-                continue;
-            }
+        for (backend, is_fb) in to_try {
             match backend
                 .chat_text_opts(
                     system,

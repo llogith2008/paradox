@@ -346,6 +346,9 @@ impl ParadoxApp {
 
     fn set_orb_mode(&mut self, ctx: &egui::Context, enabled: bool) {
         self.state.orb_mode = enabled;
+        // Re-apply WDA_EXCLUDEFROMCAPTURE after resizing/switching between Deck and Orb.
+        self.state.capture_excluded = false;
+        self.state.capture_exclusion_attempts = 0;
         if enabled {
             self.state.orb_chat_open = false;
             ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(false));

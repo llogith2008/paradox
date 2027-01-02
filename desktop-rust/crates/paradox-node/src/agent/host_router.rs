@@ -323,14 +323,44 @@ fn detect_settings_uri(low: &str) -> Option<&'static str> {
     Some("ms-settings:")
 }
 
-fn detect_system_command(raw_trimmed: &str, clean_low: &str) -> Option<SystemCommand> {
-    // Normalize common spaced/transposed typos seen in real user logs first.
-    let norm_owned = clean_low
-        .replace("bright ness", "brightness")
+/// Normalize common typed & TinyASR STT misrecognitions of "wallpaper" / "brightness" / "personalization".
+pub fn normalize_os_typos(low: &str) -> String {
+    low.replace("bright ness", "brightness")
         .replace("wallerpaper", "wallpaper")
         .replace("wall paper", "wallpaper")
+        .replace("valve pepper", "wallpaper")
+        .replace("well pepper", "wallpaper")
+        .replace("wall pepper", "wallpaper")
+        .replace("mile purple", "wallpaper")
         .replace("personlaztion", "personalization")
-        .replace("personalzation", "personalization");
+        .replace("personalzation", "personalization")
+}
+
+/// True when the user asks to revert/restore the previous wallpaper (including STT variants).
+pub fn is_wallpaper_undo_request(raw: &str) -> bool {
+    let norm = normalize_os_typos(&raw.to_ascii_lowercase());
+    if !norm.contains("wallpaper") && !norm.contains("background") {
+        return false;
+    }
+    [
+        "change back",
+        "switch back",
+        "go back",
+        "restore",
+        "revert",
+        "previous",
+        "previously",
+        "before you changed",
+        "before you have changed",
+        "old wallpaper",
+    ]
+    .iter()
+    .any(|k| norm.contains(k))
+}
+
+fn detect_system_command(raw_trimmed: &str, clean_low: &str) -> Option<SystemCommand> {
+    // Normalize common spaced/transposed typos & TinyASR STT variants seen in real user logs first.
+    let norm_owned = normalize_os_typos(clean_low);
     let clean_low = norm_owned.as_str();
 
     // Wallpaper / background changes with an explicit verb run natively even if the user
@@ -927,5 +957,8 @@ mod tests {
             route_host_intent("open wallpaper settings", &[]),
             HostAction::OpenSettings("ms-settings:personalization-background".into())
         );
+        assert!(is_wallpaper_undo_request("change back to that well pepper?"));
+        assert!(is_wallpaper_undo_request("Change my laptop's valve pepper previously I had that valve pepper"));
+        assert!(!is_wallpaper_undo_request("change my wallpaper to sunset"));
     }
 }

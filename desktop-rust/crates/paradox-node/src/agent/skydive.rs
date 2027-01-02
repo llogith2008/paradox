@@ -333,9 +333,10 @@ impl SkydiveCursorAgent {
              {click_rule}\n\
              3. If LAST ACTION VERDICT is NO_EFFECT or FOCUS_ONLY, the button action did NOT complete — adapt your next click/shortcut.\n\
              4. NEVER press Enter or click Send after «type!», and NEVER re-type text listed under COMMITTED EFFECTS.\n\
+             5. Output ONLY the single «...» command (NO explanation prose). NEVER click the PARADOX icon/orb in the corner — you are already running.\n\
              Commands: «click_id 9» «dclick_id 12» «click_ui \"Name\"» «click 500,300» «dclick 420,380» «drag 300,400 600,400» \
              «draw 300,500 500,500 500,700 300,700 300,500» «type \"text\"» «type! \"text then Enter\"» «key ctrl+f» \
-             «scroll down 3» «focus \"Paint\"» «open App Name» «done \"what is visibly confirmed\"»\n\
+             «scroll down 3» «focus \"Paint\"» «open Notepad» «done \"what is visibly confirmed\"»\n\
              Never output «done» in the same reply as actions.",
             std::env::consts::OS,
             if hist.is_empty() { "(nothing yet)" } else { &hist }
@@ -523,7 +524,21 @@ impl SkydiveCursorAgent {
                 Ok((format!("focus \"{q}\""), None, true))
             }
             "OPEN_APP" => {
-                let target = args["app_name"].as_str().unwrap_or("");
+                let raw = args["app_name"].as_str().unwrap_or("").trim();
+                let stripped = raw
+                    .strip_prefix("App ")
+                    .or_else(|| raw.strip_prefix("app "))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(raw);
+                let target = if matches!(
+                    stripped.to_ascii_lowercase().as_str(),
+                    "settings" | "setting" | "windows settings" | "system settings"
+                ) {
+                    "ms-settings:"
+                } else {
+                    stripped
+                };
                 self.platform.open_app(target).map_err(|e| e.to_string())?;
                 Ok((format!("open \"{target}\""), None, true))
             }

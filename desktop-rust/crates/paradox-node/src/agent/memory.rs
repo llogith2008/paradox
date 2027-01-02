@@ -60,6 +60,10 @@ pub struct PersistentMemoryData {
     pub last_brightness_target: Option<u8>,
     #[serde(default)]
     pub last_volume_target: Option<u8>,
+    #[serde(default)]
+    pub previous_wallpaper_path: Option<String>,
+    #[serde(default)]
+    pub current_wallpaper_path: Option<String>,
 }
 
 /// Result of resolving a conversational follow-up against [`MemoryStore`].
@@ -148,6 +152,19 @@ impl MemoryStore {
     pub fn set_last_settings_pane(&mut self, uri: &str) {
         self.data.last_settings_pane = Some(uri.to_string());
         self.data.last_app = Some("Settings".into());
+        self.persist();
+    }
+
+    pub fn previous_wallpaper(&self) -> Option<&str> {
+        self.data.previous_wallpaper_path.as_deref()
+    }
+
+    pub fn record_wallpaper_change(&mut self, before: Option<&str>, after: &str) {
+        if let Some(prev) = before.filter(|s| !s.trim().is_empty() && *s != after) {
+            self.data.previous_wallpaper_path = Some(prev.to_string());
+        }
+        self.data.current_wallpaper_path = Some(after.to_string());
+        self.data.last_domain = TaskDomain::Wallpaper;
         self.persist();
     }
 
@@ -407,6 +424,9 @@ impl MemoryStore {
         }
         if let Some(v) = self.data.last_volume_target {
             lines.push(format!("Last requested volume: {v}%"));
+        }
+        if let Some(prev) = &self.data.previous_wallpaper_path {
+            lines.push(format!("Previous wallpaper: {prev}"));
         }
         let recent: Vec<String> = self
             .data

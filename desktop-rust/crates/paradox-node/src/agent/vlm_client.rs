@@ -307,10 +307,11 @@ impl VlmBackend for HttpVlmClient {
                             ]
                         }],
                         "temperature": 0.05,
-                        "max_tokens": 256
+                        "max_tokens": 384
                     });
                     if self.cfg.kind == ProviderKind::ModalQwen {
                         payload["chat_template_kwargs"] = json!({"enable_thinking": false});
+                        payload["reasoning_effort"] = json!("none");
                     }
                     self.post_openai(payload, tier, timeout).await
                 }
@@ -377,6 +378,7 @@ impl VlmBackend for HttpVlmClient {
                     }
                     if self.cfg.kind == ProviderKind::ModalQwen {
                         payload["chat_template_kwargs"] = json!({"enable_thinking": false});
+                        payload["reasoning_effort"] = json!("none");
                     }
                     self.post_openai(payload, tier, timeout).await
                 }
