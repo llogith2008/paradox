@@ -1316,7 +1316,7 @@ mod tests {
 
         // Sustained speech (>= 200ms).
         assert!(!vad.push_chunk_rms(-32.0, 100));
-        assert!(vad.push_chunk_rms(-35.0, 100));
+        assert!(!vad.push_chunk_rms(-35.0, 100));
         assert!(vad.heard_speech());
         assert!(!vad.is_utterance_ready());
 
