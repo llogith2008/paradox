@@ -435,16 +435,6 @@ impl LocalAgent {
     }
 
     async fn classify_intent_llm(&self, message: &str) -> Option<HostAction> {
-        let sys = "Classify the user's message on Windows/Linux desktop into ONE JSON object.\n\
-                   Valid actions:\n\
-                   - {\"action\":\"gui\",\"arg\":\"<goal>\"} for clicking, drawing, Paint, playing a song by name, navigating UI\n\
-                   - {\"action\":\"open_app\",\"arg\":\"<app name>\"} for opening a single app\n\
-                   - {\"action\":\"volume\",\"arg\":\"max|up|down|mute|unmute|0..100\"} for volume control\n\
-                   - {\"action\":\"settings\",\"arg\":\"ms-settings:sound|display|network-wifi|bluetooth|\"} for OS settings\n\
-                   - {\"action\":\"forge_create\",\"arg\":\"<tool description>\"} when asked to build/create a reusable tool\n\
-                   - {\"action\":\"chat\",\"arg\":\"\"} for general Q&A only\n\
-                   Reply ONLY JSON.";
-    async fn classify_intent_llm(&self, message: &str) -> Option<HostAction> {
         let catalog = self.forge.catalog_summary(16);
         let hints = self
             .self_improver
