@@ -29,7 +29,7 @@ use paradox_node::{
 };
 use paradox_platform::{
     compute_rms_dbfs, decode_wav_pcm16, encode_wav_pcm16, native_platform, trim_silence_pcm16,
-    AudioRecorder, DEFAULT_VAD_SPEECH_DBFS,
+    AudioRecorder, DEFAULT_VAD_TRIM_DBFS,
 };
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle as TokioJoinHandle;
@@ -505,7 +505,7 @@ async fn worker_loop(
                         match outcome {
                             LocalTurnRichOutcome::Reply(rich) => {
                                 let fb = if rich.language == ReplyLang::Ta { "Done. Check your screen for details.".to_string() } else { rich.spoken_text.clone() };
-                                let hint = rich.language.as_hint().to_string();
+                                let hint = rich.language.as_tts_hint().to_string();
                                 let spoken = rich.spoken_text.clone();
                                 emit(&tx, &ctx, UiEvent::ChatRichReply { chat_text: rich.chat_text, tech_detail: rich.tech_detail, language: rich.language });
                                 speak_reply_async(&voice_c, &spoken, &fb, &hint, my_gen, &tx, &ctx);
@@ -701,7 +701,7 @@ async fn worker_loop(
                     if let Ok((rate, samples)) = decode_wav_pcm16(&wav) {
                         if !samples.is_empty() && compute_rms_dbfs(&samples) > SILENCE_DROP_DBFS {
                             let bytes = if was_vad {
-                                let t = trim_silence_pcm16(&samples, rate, DEFAULT_VAD_SPEECH_DBFS, 300);
+                                let t = trim_silence_pcm16(&samples, rate, DEFAULT_VAD_TRIM_DBFS, 350);
                                 if t.is_empty() { voice.set_transcribing(false); continue; }
                                 encode_wav_pcm16(t, rate)
                             } else {

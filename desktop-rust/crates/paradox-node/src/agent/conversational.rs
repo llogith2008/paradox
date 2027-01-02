@@ -7,7 +7,7 @@
 
 use serde::{Deserialize, Serialize};
 
-const MAX_SPOKEN_CHARS: usize = 320;
+const MAX_SPOKEN_CHARS: usize = 160;
 
 /// Detected or overridden conversation language.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -25,6 +25,16 @@ impl ReplyLang {
             ReplyLang::En => "en",
             ReplyLang::Ta => "ta",
             ReplyLang::Tanglish => "en-IN",
+        }
+    }
+
+    /// Language hint specifically for offline TTS routing (`piper-ta` vs legacy EN `piper`).
+    /// Tanglish routes to `"ta-latn"` so it never hits US-English `en_US-lessac-medium`.
+    pub fn as_tts_hint(self) -> &'static str {
+        match self {
+            ReplyLang::En => "en",
+            ReplyLang::Ta => "ta",
+            ReplyLang::Tanglish => "ta-latn",
         }
     }
 
@@ -165,17 +175,293 @@ fn is_tamil_combining_mark(c: char) -> bool {
     )
 }
 
-fn is_windows_drive_path(token: &str) -> bool {
-    let b = token.as_bytes();
-    b.len() >= 4
-        && b[0].is_ascii_alphabetic()
-        && b[1] == b':'
-        && (b[2] == b'\\' || b[2] == b'/')
+/// True for emojis, pictographs, variation selectors, ZWJ, arrows, box symbols, and glyphs
+/// that cause `espeak-ng` / Piper to read literal names (e.g. "smiling face with smiling eyes").
+pub fn is_emoji_or_tts_noise(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00A9}'
+            | '\u{00AE}'
+            | '\u{00B7}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{2022}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{203C}'
+            | '\u{2049}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{20E3}'
+            | '\u{2122}'
+            | '\u{2139}'
+            | '\u{2190}'..='\u{21FF}'
+            | '\u{2300}'..='\u{23FF}'
+            | '\u{2500}'..='\u{25FF}'
+            | '\u{2600}'..='\u{27BF}'
+            | '\u{2B00}'..='\u{2BFF}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{1F000}'..='\u{1FAFF}'
+            | '\u{E0020}'..='\u{E007F}'
+            | '*'
+            | '`'
+            | '#'
+            | '~'
+            | '«'
+            | '»'
+            | '|'
+            | '_'
+    )
 }
 
-fn is_unix_system_path(token: &str) -> bool {
-    const ROOTS: &[&str] = &["/home/", "/usr/", "/etc/", "/var/", "/tmp/", "/opt/", "/mnt/"];
-    ROOTS.iter().any(|r| token.starts_with(r))
+/// Remove emojis, variation selectors, ZWJ sequences, and TTS-noisy symbols while keeping text clean.
+pub fn strip_emojis_and_symbols(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for c in raw.chars() {
+        if is_emoji_or_tts_noise(c) {
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn is_known_file_ext(seg_low: &str) -> bool {
+    const EXTS: &[&str] = &[
+        ".exe", ".lnk", ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".pdf", ".txt",
+        ".json", ".jsonl", ".md", ".py", ".rs", ".js", ".ts", ".wav", ".mp3", ".mp4", ".zip",
+        ".log", ".bat", ".ps1", ".sh", ".csv", ".xlsx", ".docx", ".pptx", ".ini", ".toml",
+    ];
+    EXTS.iter().any(|e| seg_low.ends_with(e))
+}
+
+fn is_path_segment_char(c: char) -> bool {
+    !matches!(
+        c,
+        '\'' | '"' | ')' | ']' | '>' | '\n' | '\r' | ',' | ';' | '!' | '?'
+    )
+}
+
+/// Replace Windows (`C:\...`, including spaces like `Start Menu\Programs\File Explorer.lnk`)
+/// and Unix (`/home/...`) file paths as whole spans before word splitting.
+fn replace_file_paths_in_text(raw: &str, lang: ReplyLang) -> String {
+    let chars: Vec<char> = raw.chars().collect();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0usize;
+
+    while i < chars.len() {
+        let prev_ok = i == 0
+            || chars[i - 1].is_whitespace()
+            || matches!(chars[i - 1], '\'' | '"' | '(' | '[' | '<' | '`');
+
+        let is_win = prev_ok
+            && i + 3 < chars.len()
+            && chars[i].is_ascii_alphabetic()
+            && chars[i + 1] == ':'
+            && (chars[i + 2] == '\\' || chars[i + 2] == '/');
+
+        let tail_slice: String = if prev_ok && chars[i] == '/' {
+            chars[i..chars.len().min(i + 8)].iter().collect()
+        } else {
+            String::new()
+        };
+        let is_unix = prev_ok
+            && ["/home/", "/usr/", "/etc/", "/var/", "/tmp/", "/opt/", "/mnt/"]
+                .iter()
+                .any(|r| tail_slice.starts_with(r));
+
+        if is_win || is_unix {
+            let mut end = i;
+            while end < chars.len() && is_path_segment_char(chars[end]) {
+                if chars[end].is_whitespace() {
+                    let cur_so_far: String = chars[i..end].iter().collect();
+                    let cur_low = cur_so_far.to_ascii_lowercase();
+                    if is_known_file_ext(&cur_low) {
+                        break;
+                    }
+                    // Continue across a space only if another slash or known file extension follows before stop char.
+                    let mut look = end + 1;
+                    while look < chars.len() && chars[look].is_whitespace() {
+                        look += 1;
+                    }
+                    let mut next_end = look;
+                    let mut found_sep = false;
+                    while next_end < chars.len() && is_path_segment_char(chars[next_end]) {
+                        if chars[next_end] == '\\' || chars[next_end] == '/' {
+                            found_sep = true;
+                            break;
+                        }
+                        if chars[next_end].is_whitespace() {
+                            let tok: String = chars[look..next_end].iter().collect();
+                            if is_known_file_ext(&tok.to_ascii_lowercase()) {
+                                found_sep = true;
+                            }
+                            break;
+                        }
+                        next_end += 1;
+                    }
+                    if !found_sep && next_end > look {
+                        let tok: String = chars[look..next_end].iter().collect();
+                        if is_known_file_ext(&tok.to_ascii_lowercase()) {
+                            found_sep = true;
+                        }
+                    }
+                    if !found_sep {
+                        break;
+                    }
+                }
+                end += 1;
+            }
+            // Trim trailing sentence dot unless part of extension.
+            while end > i && matches!(chars[end - 1], '.' | ':') {
+                let candidate: String = chars[i..end - 1].iter().collect();
+                if candidate.len() >= 3 {
+                    end -= 1;
+                } else {
+                    break;
+                }
+            }
+            let path_str: String = chars[i..end].iter().collect();
+            out.push_str(friendly_path_noun(&path_str, lang));
+            i = end;
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+fn is_ipv4_or_port(s: &str) -> bool {
+    let host = match s.split_once(':') {
+        Some((h, port)) => {
+            if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) && port.len() <= 5 {
+                h
+            } else {
+                return false;
+            }
+        }
+        None => s,
+    };
+    is_ipv4_core(host)
+}
+
+fn is_email_core(s: &str) -> bool {
+    let Some((local, domain)) = s.split_once('@') else {
+        return false;
+    };
+    if local.is_empty() || domain.contains('@') {
+        return false;
+    }
+    if let Some((_, tld)) = domain.rsplit_once('.') {
+        domain.contains('.') && tld.len() >= 2 && tld.bytes().all(|b| b.is_ascii_alphabetic())
+    } else {
+        false
+    }
+}
+
+fn is_ipv6_or_mac(s: &str) -> bool {
+    let parts: Vec<&str> = s.split(':').collect();
+    if parts.len() == 6
+        && parts
+            .iter()
+            .all(|p| p.len() == 2 && p.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return true;
+    }
+    parts.len() >= 3
+        && parts.iter().all(|p| {
+            p.is_empty() || p.bytes().all(|b| b.is_ascii_hexdigit() || b == b'%')
+        })
+}
+
+fn strip_parenthetical_tech(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(open) = rest.find('(') {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 1..];
+        if let Some(close) = after.find(')') {
+            let inner_low = after[..close].to_ascii_lowercase();
+            let is_tech = inner_low.starts_with("status=")
+                || inner_low.starts_with("code=")
+                || inner_low.starts_with("exit=")
+                || inner_low.starts_with("pid=")
+                || inner_low.starts_with("fast=")
+                || inner_low.starts_with("expert=")
+                || inner_low.starts_with("err=");
+            if is_tech {
+                rest = &after[close + 1..];
+                continue;
+            }
+            out.push('(');
+            out.push_str(&after[..close + 1]);
+            rest = &after[close + 1..];
+        } else {
+            out.push_str(&rest[open..]);
+            rest = "";
+            break;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn has_ascii_table(raw: &str) -> bool {
+    let lines: Vec<&str> = raw.lines().collect();
+    lines.len() >= 3
+        && lines.iter().any(|l| {
+            let t = l.trim();
+            t.contains("----") && t.bytes().all(|b| b == b'-' || b == b' ' || b == b'\t')
+        })
+}
+
+fn extract_json_message(raw: &str) -> Option<String> {
+    let s = raw.find('{')?;
+    let e = raw.rfind('}')?;
+    if e <= s {
+        return None;
+    }
+    let v: serde_json::Value = serde_json::from_str(&raw[s..=e]).ok()?;
+    for key in ["message", "summary", "result", "status"] {
+        if let Some(val) = v.get(key).and_then(|x| x.as_str()) {
+            let t = val.trim();
+            if !t.is_empty() {
+                return Some(t.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn friendly_app_label(app: &str) -> String {
+    let clean = app.trim().trim_matches('\'').trim_matches('"');
+    match clean.to_ascii_lowercase().as_str() {
+        "mspaint" | "ms paint" => "MS Paint".into(),
+        "calc" => "Calculator".into(),
+        "msedge" => "Edge".into(),
+        "taskmgr" => "Task Manager".into(),
+        "explorer" => "File Explorer".into(),
+        "chrome" => "Chrome".into(),
+        _ => clean.to_string(),
+    }
+}
+
+fn extract_primary_ipv4(raw: &str) -> Option<String> {
+    let body = raw.strip_prefix("IPv4:").unwrap_or(raw);
+    let mut fallback: Option<String> = None;
+    for part in body.split(',') {
+        let low = part.to_ascii_lowercase();
+        if let Some((_, addr)) = part.rsplit_once(':') {
+            let ip = addr.trim();
+            if is_ipv4_core(ip) {
+                if !low.contains("vethernet") && !low.contains("wsl") && !low.contains("hyper-v") {
+                    return Some(ip.to_string());
+                }
+                if fallback.is_none() {
+                    fallback = Some(ip.to_string());
+                }
+            }
+        }
+    }
+    fallback
 }
 
 fn friendly_path_noun(path: &str, lang: ReplyLang) -> &'static str {
@@ -367,6 +653,24 @@ fn friendly_error_phrase(raw: &str, lang: ReplyLang) -> Option<String> {
 
 fn truncate_utf8_safe(text: &str, max_chars: usize) -> String {
     let chars: Vec<char> = text.chars().collect();
+    if chars.is_empty() {
+        return String::new();
+    }
+    // Prefer the first crisp natural sentence for spoken replies so TTS stays brief and human.
+    for i in 0..chars.len().min(max_chars) {
+        let c = chars[i];
+        let is_end = matches!(c, '!' | '?' | '।')
+            || (c == '.'
+                && (i + 1 == chars.len() || chars[i + 1].is_whitespace())
+                && i >= 10);
+        if is_end && i >= 10 {
+            let mut end = i + 1;
+            while end > 0 && end < chars.len() && is_tamil_combining_mark(chars[end]) {
+                end -= 1;
+            }
+            return chars[..end].iter().collect::<String>().trim().to_string();
+        }
+    }
     if chars.len() <= max_chars {
         return text.trim().to_string();
     }
@@ -374,15 +678,6 @@ fn truncate_utf8_safe(text: &str, max_chars: usize) -> String {
     // Never leave an orphaned Tamil combining mark or break a base consonant cluster.
     while end > 0 && end < chars.len() && is_tamil_combining_mark(chars[end]) {
         end -= 1;
-    }
-    // Prefer cutting cleanly at a sentence boundary in the back half.
-    if let Some(pos) = chars[..end]
-        .iter()
-        .rposition(|c| matches!(c, '.' | '!' | '?' | '।'))
-    {
-        if pos >= max_chars / 3 {
-            return chars[..=pos].iter().collect::<String>().trim().to_string();
-        }
     }
     // Otherwise cut cleanly on whitespace.
     if let Some(ws) = chars[..end].iter().rposition(|c| c.is_whitespace()) {
@@ -397,21 +692,54 @@ fn truncate_utf8_safe(text: &str, max_chars: usize) -> String {
     out
 }
 
-/// Convert any raw model/tool output into clean, natural text safe for offline TTS.
+/// Convert any raw model/tool output into clean, short, emoji-free text safe for offline TTS.
 pub fn to_spoken_text(raw: &str, lang: ReplyLang, user_asked_ip: bool) -> String {
     if let Some(friendly) = friendly_error_phrase(raw, lang) {
         return friendly;
     }
-    let s0 = strip_step_counters(raw);
-    let s1 = strip_code_fences(&s0, lang);
+    if has_ascii_table(raw) {
+        return match lang {
+            ReplyLang::Ta => "விவரங்களை சாட்டில் காட்டியுள்ளேன்.".into(),
+            ReplyLang::Tanglish => "Details chat-la kaattirukken.".into(),
+            ReplyLang::En => "I put those details in chat for you.".into(),
+        };
+    }
+    if raw.trim_start().starts_with("IPv4:") {
+        if user_asked_ip {
+            if let Some(ip) = extract_primary_ipv4(raw) {
+                return match lang {
+                    ReplyLang::Ta => format!("உங்கள் ஐபி முகவரி {ip}."),
+                    ReplyLang::Tanglish => format!("Unga IP address {ip}."),
+                    ReplyLang::En => format!("Your IP address is {ip}."),
+                };
+            }
+        }
+        return match lang {
+            ReplyLang::Ta => "உங்கள் நெட்வொர்க் விவரங்களை சாட்டில் காட்டியுள்ளேன்.".into(),
+            ReplyLang::Tanglish => "Network details chat-la irukku.".into(),
+            ReplyLang::En => "I put your network details in chat.".into(),
+        };
+    }
+
+    let s0 = strip_step_counters(raw).replace("\r\n", "\n");
+    // Speak only the first paragraph so multi-paragraph chat replies stay brief aloud.
+    let s0_first_para = s0
+        .split("\n\n")
+        .map(str::trim)
+        .find(|p| !p.is_empty())
+        .unwrap_or(s0.as_str());
+    let s1 = strip_code_fences(s0_first_para, lang);
     let s2 = strip_json_blobs(&s1);
-    let s3 = summarize_bullet_lists(&s2, lang);
+    let s3 = strip_parenthetical_tech(&s2);
+    let s4 = replace_file_paths_in_text(&s3, lang);
+    let s5 = summarize_bullet_lists(&s4, lang);
+    let s6 = strip_emojis_and_symbols(&s5);
 
     let mut out_words: Vec<String> = Vec::new();
-    for raw_word in s3.split_whitespace() {
-        let lead = raw_word.trim_start_matches(|c: char| matches!(c, '\'' | '"' | '(' | '[' | '`'));
+    for raw_word in s6.split_whitespace() {
+        let lead = raw_word.trim_start_matches(|c: char| matches!(c, '\'' | '"' | '(' | '['));
         let trail_trimmed = lead.trim_end_matches(|c: char| {
-            matches!(c, '\'' | '"' | ')' | ']' | '`' | ',' | ';' | '.' | '!' | '?')
+            matches!(c, '\'' | '"' | ')' | ']' | ',' | ';' | '.' | '!' | '?')
         });
         let end_punct = lead
             .chars()
@@ -420,65 +748,90 @@ pub fn to_spoken_text(raw: &str, lang: ReplyLang, user_asked_ip: bool) -> String
             .map(|c| c.to_string())
             .unwrap_or_default();
 
-        if trail_trimmed.starts_with("http://") || trail_trimmed.starts_with("https://") {
-            continue;
-        }
-        if trail_trimmed.eq_ignore_ascii_case("shell:appsfolder")
-            || trail_trimmed.eq_ignore_ascii_case("wmisetbrightness")
-            || trail_trimmed.eq_ignore_ascii_case("wda_excludefromcapture")
-            || trail_trimmed.starts_with("exit=")
+        if trail_trimmed.starts_with("http://")
+            || trail_trimmed.starts_with("https://")
+            || trail_trimmed.starts_with("file://")
             || trail_trimmed.starts_with("ms-settings:")
         {
             continue;
         }
-        if trail_trimmed == "·" || trail_trimmed == "—" && out_words.last().map(|w| w == "—").unwrap_or(false) {
+        if trail_trimmed.eq_ignore_ascii_case("shell:appsfolder")
+            || trail_trimmed.eq_ignore_ascii_case("shellexecutew")
+            || trail_trimmed.eq_ignore_ascii_case("wmisetbrightness")
+            || trail_trimmed.eq_ignore_ascii_case("wda_excludefromcapture")
+            || trail_trimmed.eq_ignore_ascii_case("vethernet")
+            || trail_trimmed.starts_with("exit=")
+            || trail_trimmed.starts_with("status=")
+            || trail_trimmed.starts_with("code=")
+        {
             continue;
         }
-        if is_windows_drive_path(trail_trimmed) || is_unix_system_path(trail_trimmed) {
-            out_words.push(format!("{}{}", friendly_path_noun(trail_trimmed, lang), end_punct));
+        if trail_trimmed == "—" && out_words.last().map(|w| w == "—").unwrap_or(false) {
             continue;
         }
-        if !user_asked_ip && is_ipv4_core(trail_trimmed) {
-            let ip_noun = match lang {
-                ReplyLang::Ta => "உங்கள் நெட்வொர்க் முகவரி",
-                ReplyLang::Tanglish => "unga network address",
-                ReplyLang::En => "your local network address",
+        if is_email_core(trail_trimmed) {
+            let noun = match lang {
+                ReplyLang::Ta => "அந்த மின்னஞ்சல் முகவரி",
+                ReplyLang::Tanglish => "andha email address",
+                ReplyLang::En => "that email address",
             };
-            out_words.push(format!("{ip_noun}{end_punct}"));
+            out_words.push(format!("{noun}{end_punct}"));
             continue;
         }
-        let cleaned: String = raw_word
-            .chars()
-            .filter(|c| !matches!(c, '*' | '`' | '#' | '~' | '«' | '»' | '✓' | '✗' | '⏹' | '⏸' | '|' | '_'))
-            .collect();
-        if !cleaned.is_empty() {
-            out_words.push(cleaned);
+        if is_ipv4_or_port(trail_trimmed) || is_ipv6_or_mac(trail_trimmed) {
+            if !user_asked_ip {
+                let ip_noun = match lang {
+                    ReplyLang::Ta => "உங்கள் நெட்வொர்க் முகவரி",
+                    ReplyLang::Tanglish => "unga network address",
+                    ReplyLang::En => "your network address",
+                };
+                out_words.push(format!("{ip_noun}{end_punct}"));
+                continue;
+            }
+        }
+        if !raw_word.is_empty() {
+            out_words.push(raw_word.to_string());
         }
     }
 
-    let joined = out_words.join(" ").replace("  ", " ");
+    let joined = out_words.join(" ").replace("  ", " ").replace(" .", ".");
     truncate_utf8_safe(joined.trim(), MAX_SPOKEN_CHARS)
 }
 
 fn friendly_chat_rewrite(raw: &str, lang: ReplyLang, _tone: ToneMode) -> String {
-    let cleaned = strip_step_counters(raw);
+    let cleaned = strip_parenthetical_tech(&strip_step_counters(raw))
+        .trim()
+        .to_string();
     let low = cleaned.to_ascii_lowercase();
 
     // Friendly rewrites for common robotic OS receipts.
-    if let Some(rest) = cleaned.strip_prefix("Wallpaper verified changed to '") {
-        let _ = rest;
+    if cleaned.starts_with("Wallpaper verified changed to '") {
         return match lang {
             ReplyLang::Ta => "உங்கள் வால்பேப்பரை மாற்றிவிட்டேன்.".into(),
-            ReplyLang::Tanglish => "Wallpaper change pannitten nanba.".into(),
+            ReplyLang::Tanglish => "Wallpaper change pannitten.".into(),
             ReplyLang::En => "Done — I've updated your wallpaper.".into(),
         };
     }
-    if let Some(rest) = cleaned.strip_prefix("Opened 'launched '") {
-        let app = rest.split('\'').next().unwrap_or("the app");
+    if let Some(rest) = cleaned.strip_prefix("Opened 'launched ") {
+        let app_raw = if let Some(quoted) = rest.strip_prefix('\'') {
+            quoted.split('\'').next().unwrap_or("the app")
+        } else {
+            rest.split(" via ").next().unwrap_or(rest).split('(').next().unwrap_or("the app")
+        };
+        let app = friendly_app_label(app_raw);
         return match lang {
             ReplyLang::Ta => format!("{app} திறந்துவிட்டேன்."),
             ReplyLang::Tanglish => format!("{app} open pannitten."),
             ReplyLang::En => format!("Opened {app} for you."),
+        };
+    }
+    if let Some(rest) = cleaned.strip_prefix("Could not open '") {
+        let app_raw = rest.split('\'').next().unwrap_or("that app");
+        let app = friendly_app_label(app_raw);
+        return match lang {
+            ReplyLang::Ta => format!("{app} திறக்க முடியவில்லை."),
+            ReplyLang::Tanglish => format!("{app} open panna mudiyala."),
+            ReplyLang::En => format!("I couldn't find or open {app} on this PC."),
         };
     }
     if low.starts_with("opened ms-settings:") {
@@ -487,6 +840,28 @@ fn friendly_chat_rewrite(raw: &str, lang: ReplyLang, _tone: ToneMode) -> String 
             ReplyLang::Tanglish => "Settings page open pannitten.".into(),
             ReplyLang::En => "I've opened Settings for you.".into(),
         };
+    }
+    if let Some(rest) = cleaned.strip_prefix("Battery:") {
+        let pct = rest.trim().trim_end_matches('.');
+        return match lang {
+            ReplyLang::Ta => format!("பேட்டரி {pct} இருக்கிறது."),
+            ReplyLang::Tanglish => format!("Battery {pct} irukku."),
+            ReplyLang::En => format!("Battery is at {pct}."),
+        };
+    }
+    if low.starts_with("i built and ran a helper tool") && cleaned.contains('{') {
+        if let Some(msg) = extract_json_message(&cleaned) {
+            return format!("Done — {}.", msg.trim_end_matches('.'));
+        }
+    }
+    if low.starts_with("saved and verified '") && cleaned.contains('{') {
+        if let Some(msg) = extract_json_message(&cleaned) {
+            let name = cleaned
+                .strip_prefix("Saved and verified '")
+                .and_then(|r| r.split('\'').next())
+                .unwrap_or("helper");
+            return format!("Saved '{name}' — {}.", msg.trim_end_matches('.'));
+        }
     }
     if let Some(err_friendly) = friendly_error_phrase(&cleaned, lang) {
         return err_friendly;
@@ -561,7 +936,7 @@ mod tests {
         assert!(!spoken.contains("exit=0"));
         assert!(!spoken.contains("UIA:"));
         assert!(spoken.contains("that wallpaper file"));
-        assert!(spoken.contains("your local network address"));
+        assert!(spoken.contains("your network address"));
 
         // Explicit IP question keeps IP readable.
         let ip_spoken = to_spoken_text("Your IP is 192.168.1.4", ReplyLang::En, true);
@@ -611,5 +986,75 @@ mod tests {
         assert_eq!(r.chat_text, "Opened Apple Music for you.");
         assert!(!r.spoken_text.contains("shell:AppsFolder"));
         assert!(r.tech_detail.contains("shell:AppsFolder"));
+
+        let paint = format_turn_reply(
+            "open ms paint",
+            "Opened 'launched mspaint via ShellExecuteW' natively.",
+            None,
+            ToneMode::Friend,
+            false,
+        );
+        assert_eq!(paint.chat_text, "Opened MS Paint for you.");
+
+        let batt = format_turn_reply(
+            "check battery",
+            "Battery: 79% (status=2)",
+            None,
+            ToneMode::Friend,
+            false,
+        );
+        assert_eq!(batt.chat_text, "Battery is at 79%.");
+        assert!(!batt.spoken_text.contains("status"));
+
+        let forge = format_turn_reply(
+            "close apple music",
+            "I built and ran a helper tool called 'close_apple_music' and got: {\"message\":\"Apple Music is not currently running\",\"status\":\"not_running\"}",
+            None,
+            ToneMode::Friend,
+            false,
+        );
+        assert_eq!(forge.chat_text, "Done — Apple Music is not currently running.");
+        assert!(!forge.spoken_text.contains('{'));
+
+        let fail_open = format_turn_reply(
+            "open chrome",
+            "Could not open 'Google Chrome browser': app launch failed: ShellExecuteW failed for 'Google Chrome browser' (code=2)",
+            None,
+            ToneMode::Friend,
+            true,
+        );
+        assert_eq!(fail_open.chat_text, "I couldn't find or open Google Chrome browser on this PC.");
+        assert!(!fail_open.spoken_text.contains("ShellExecuteW"));
+    }
+
+    #[test]
+    fn strips_emojis_spaced_paths_emails_tables_and_routes_tanglish_tts() {
+        let emoji_reply = "Hey! Naan nalla iruken 😊🔥🎵\n\nSecond sentence should stay concise.";
+        let sp = to_spoken_text(emoji_reply, ReplyLang::Tanglish, false);
+        assert!(!sp.contains('😊'));
+        assert!(!sp.contains('🔥'));
+        assert!(!sp.contains('🎵'));
+        assert!(!sp.contains("Second sentence"), "should keep 1 short sentence: {sp}");
+        assert_eq!(ReplyLang::Tanglish.as_tts_hint(), "ta-latn");
+
+        let spaced = "Opened (C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\File Explorer.lnk) and sent mail to test@example.com from 10.0.0.5:8080.";
+        let sp2 = to_spoken_text(spaced, ReplyLang::En, false);
+        assert!(!sp2.contains("Start Menu"), "spaced path leaked: {sp2}");
+        assert!(!sp2.contains("Explorer.lnk"), "ext leaked: {sp2}");
+        assert!(!sp2.contains("test@example.com"), "email leaked: {sp2}");
+        assert!(!sp2.contains("10.0.0.5"), "ip:port leaked: {sp2}");
+
+        let table = "Name                  Id RAM_MB\r\n----                  -- ------\r\nMemory Compression  4020 1036.8";
+        assert_eq!(
+            to_spoken_text(table, ReplyLang::En, false),
+            "I put those details in chat for you."
+        );
+
+        let ip_raw = "IPv4: vEthernet (WSL (Hyper-V firewall)): 172.17.0.1, Ethernet 2: 10.77.174.14";
+        let ip_sp = to_spoken_text(ip_raw, ReplyLang::En, true);
+        assert_eq!(ip_sp, "Your IP address is 10.77.174.14.");
+        let ip_unasked = to_spoken_text(ip_raw, ReplyLang::En, false);
+        assert!(!ip_unasked.contains("172.17.0.1"));
+        assert!(!ip_unasked.contains("10.77.174.14"));
     }
 }

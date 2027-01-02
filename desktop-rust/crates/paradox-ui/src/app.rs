@@ -25,6 +25,8 @@ pub struct ParadoxApp {
     overlay: CursorOverlayHandle,
     worker: WorkerHandle,
     last_frame_at: Option<Instant>,
+    typing_pause_until: Option<Instant>,
+    typing_paused_sent: bool,
 }
 
 impl ParadoxApp {
@@ -48,6 +50,8 @@ impl ParadoxApp {
             overlay,
             worker,
             last_frame_at: None,
+            typing_pause_until: None,
+            typing_paused_sent: false,
         }
     }
 
@@ -488,7 +492,6 @@ impl eframe::App for ParadoxApp {
         }
 
         let palette = self.state.prefs.theme.palette();
-        let prev_focus = self.state.prompt_focused;
 
         if self.state.orb_mode {
             let act = orb::render_orb_view(ctx, &mut self.state, &palette);
@@ -543,9 +546,35 @@ impl eframe::App for ParadoxApp {
             self.handle_deck_action(ctx, chat_act);
         }
 
-        if self.state.prompt_focused != prev_focus {
-            self.worker
-                .send(UiCommand::SetTypingActive(self.state.prompt_focused));
+        let typed_key = self.state.prompt_focused
+            && ctx.input(|i| {
+                i.events.iter().any(|ev| {
+                    matches!(ev, egui::Event::Text(_))
+                        || matches!(
+                            ev,
+                            egui::Event::Key {
+                                key: Key::Backspace | Key::Delete,
+                                pressed: true,
+                                ..
+                            }
+                        )
+                })
+            });
+        let now = Instant::now();
+        if typed_key {
+            self.typing_pause_until = Some(now + Duration::from_millis(2500));
+        }
+        let typing_active = self.state.prompt_focused
+            && self
+                .typing_pause_until
+                .map(|until| now < until)
+                .unwrap_or(false);
+        if typing_active {
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
+        if typing_active != self.typing_paused_sent {
+            self.typing_paused_sent = typing_active;
+            self.worker.send(UiCommand::SetTypingActive(typing_active));
         }
         if let Some(c) = modals::render_modals(ctx, &mut self.state, &palette) {
             self.worker.send(c);

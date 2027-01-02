@@ -748,7 +748,16 @@ pub fn route_host_intent(input: &str, recent_user_msgs: &[String]) -> HostAction
                 is_compound = false;
             }
             if !is_compound && !words.is_empty() && words.len() <= 3 && arg.len() <= 32 {
-                return HostAction::OpenApp(arg.to_string());
+                let mut clean_app = arg.trim();
+                for suffix in [" browser", " application", " app"] {
+                    if clean_app.len() > suffix.len()
+                        && clean_app.to_ascii_lowercase().ends_with(suffix)
+                    {
+                        clean_app = clean_app[..clean_app.len() - suffix.len()].trim();
+                        break;
+                    }
+                }
+                return HostAction::OpenApp(clean_app.to_string());
             }
             return HostAction::GuiCursor(trimmed.to_string());
         }
@@ -985,5 +994,9 @@ mod tests {
             route_host_intent("change back to previous wallpaper", &[]),
             HostAction::SystemControl(SystemCommand::SetWallpaper(_))
         ));
+        assert_eq!(
+            route_host_intent("Open Google Chrome browser", &[]),
+            HostAction::OpenApp("Google Chrome".into())
+        );
     }
 }

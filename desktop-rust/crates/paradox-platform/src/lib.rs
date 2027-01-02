@@ -16,7 +16,7 @@ pub mod windows;
 pub use audio::{
     compute_rms_dbfs, decode_wav_pcm16, encode_wav_pcm16, has_speech, trim_silence_pcm16,
     AudioPlayer, AudioRecorder, VadTracker, DEFAULT_VAD_MIN_SPEECH_MS, DEFAULT_VAD_SPEECH_DBFS,
-    DEFAULT_VAD_TRAILING_SILENCE_MS, SAMPLE_RATE,
+    DEFAULT_VAD_TRAILING_SILENCE_MS, DEFAULT_VAD_TRIM_DBFS, SAMPLE_RATE,
 };
 
 pub use delta::{

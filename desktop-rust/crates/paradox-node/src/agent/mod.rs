@@ -621,7 +621,12 @@ impl LocalAgent {
                     let sample = self
                         .forge
                         .execute_tool(&saved.name, test_input)
-                        .map(|out| out.to_string())
+                        .map(|out| {
+                            out.get("message")
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.to_string())
+                                .unwrap_or_else(|| out.to_string())
+                        })
                         .unwrap_or_else(|e| format!("smoke error: {e}"));
                     let clean_sample: String = sample.chars().take(300).collect();
                     return if auto_mode {
@@ -1123,8 +1128,7 @@ impl LocalAgent {
                     .and_then(|l| *l)
                     .unwrap_or_else(|| ReplyLang::detect(message));
                 let lang_rule = match lang_hint {
-                    ReplyLang::Ta => "Reply naturally in conversational Tamil (தமிழ்). Do not read raw file paths or error codes.",
-                    ReplyLang::Tanglish => "Reply naturally in friendly Tanglish (Tamil written in English letters) without being robotic.",
+                    ReplyLang::Ta | ReplyLang::Tanglish => "Reply naturally in conversational spoken Tamil script (தமிழ்), NOT romanized Tanglish in English letters, so the Tamil neural voice pronounces it natively.",
                     ReplyLang::En => "Reply naturally in clear, spoken-friendly English.",
                 };
                 let sys = format!(
@@ -1133,7 +1137,8 @@ impl LocalAgent {
                      STRICT RULES:\n\
                      1. This is a TEXT-ONLY reply — NO screen capture, cursor, click, draw, file-save, brightness, wallpaper, or volume tool ran in this turn.\n\
                      2. NEVER pretend you see the screen, NEVER narrate fake steps, NEVER say a drawing/file/volume/brightness/wallpaper change succeeded, NEVER output `(fast=...`, raw paths, JSON, or Siri/macOS shortcuts on Windows.\n\
-                     3. Keep answers natural and concise (<= 3 sentences).{ctx_section}{hints_section}",
+                     3. Keep answers natural, warm, and short (1-2 sentences).\n\
+                     4. NEVER include emojis, emoticons, file paths, IP/email addresses, URLs, markdown symbols, or error codes.{ctx_section}{hints_section}",
                     friendly_os_name(),
                     std::env::consts::ARCH,
                     active_tone.prompt_directive(),

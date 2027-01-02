@@ -6,25 +6,26 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use paradox_node::agent::{
-    detect_local_tts, format_turn_reply, is_voice_stop_phrase, transcribe_wav_local,
-    GateDecision, LocalAgent, LocalTts, LocalTurnRichOutcome, OverlayEvent, ReplyLang,
-    TinyAsrPack, ToneMode, VoiceGate,
+    default_log_dir, detect_local_tts, format_turn_reply, is_voice_stop_phrase,
+    transcribe_wav_local, GateDecision, LocalAgent, LocalTts, LocalTurnRichOutcome, OverlayEvent,
+    ReplyLang, TinyAsrPack, ToneMode, TraceLogger, VoiceGate,
 };
 use paradox_platform::{
-    trim_silence_pcm16, decode_wav_pcm16, encode_wav_pcm16, AudioPlayer, AudioRecorder,
-    DEFAULT_VAD_SPEECH_DBFS,
+    compute_rms_dbfs, decode_wav_pcm16, encode_wav_pcm16, trim_silence_pcm16, AudioPlayer,
+    AudioRecorder, DEFAULT_VAD_TRIM_DBFS,
 };
+use serde_json::json;
 
 use crate::overlay::CursorOverlayHandle;
 use crate::worker::{emit, run_offline_logged, SessionState, UiEvent};
 
 pub const VAD_POLL_INTERVAL: Duration = Duration::from_millis(120);
-pub const VAD_ECHO_COOLDOWN: Duration = Duration::from_millis(300);
+pub const VAD_ECHO_COOLDOWN: Duration = Duration::from_millis(500);
 pub const VAD_BARGE_IN_COOLDOWN: Duration = Duration::from_millis(500);
 const VAD_MAX_UTTERANCE_DURATION: Duration = Duration::from_secs(15);
-const VAD_IDLE_RECYCLE_DURATION: Duration = Duration::from_secs(12);
+const VAD_IDLE_RECYCLE_DURATION: Duration = Duration::from_secs(25);
 const VAD_TRANSCRIBING_TIMEOUT: Duration = Duration::from_secs(25);
-const VAD_TRIM_PAD_MS: u32 = 300;
+const VAD_TRIM_PAD_MS: u32 = 350;
 
 /// Live voice pipeline state rendered in the V1 sidebar LEDs and Floating Companion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -217,19 +218,45 @@ pub fn dispatch_local_voice_clip(
     ctx: egui::Context,
 ) {
     tokio::spawn(async move {
+        let stt_started = Instant::now();
         let stt_res = transcribe_wav_local(&wav_bytes, &lang, tinyasr_pack).await;
+        let stt_ms = stt_started.elapsed().as_millis() as u64;
         if voice.audio_gen.load(Ordering::Acquire) != my_gen {
             return;
         }
         let text = match stt_res {
             Ok(t) => t,
             Err(e) => {
+                TraceLogger::new(default_log_dir()).record(
+                    "voice_stt",
+                    json!({
+                        "ok": false,
+                        "from_vad": from_vad,
+                        "lang": lang,
+                        "pack": format!("{tinyasr_pack:?}"),
+                        "latency_ms": stt_ms,
+                        "wav_bytes": wav_bytes.len(),
+                        "error": e.to_string().chars().take(180).collect::<String>(),
+                    }),
+                );
                 voice.set_transcribing(false);
                 emit(&tx, &ctx, UiEvent::VoiceState(VoiceUiState::Error));
                 emit(&tx, &ctx, UiEvent::DiagError("STT", format!("STT error: {e}")));
                 return;
             }
         };
+        TraceLogger::new(default_log_dir()).record(
+            "voice_stt",
+            json!({
+                "ok": true,
+                "from_vad": from_vad,
+                "lang": lang,
+                "pack": format!("{tinyasr_pack:?}"),
+                "latency_ms": stt_ms,
+                "wav_bytes": wav_bytes.len(),
+                "chars": text.chars().count(),
+            }),
+        );
         if text.trim().is_empty() {
             voice.set_transcribing(false);
             emit(&tx, &ctx, UiEvent::VoiceState(VoiceUiState::Idle));
@@ -264,6 +291,10 @@ pub fn dispatch_local_voice_clip(
                     return;
                 }
                 GateDecision::Ignore(reason) => {
+                    TraceLogger::new(default_log_dir()).record(
+                        "voice_gate",
+                        json!({"decision": "ignore", "reason": reason, "chars": text.chars().count()}),
+                    );
                     voice.set_transcribing(false);
                     emit(&tx, &ctx, UiEvent::VoiceState(VoiceUiState::Idle));
                     emit(&tx, &ctx, UiEvent::AudioStatus("Listening hands-free...".into()));
@@ -275,6 +306,10 @@ pub fn dispatch_local_voice_clip(
                     return;
                 }
                 GateDecision::Accept { stripped, reason } => {
+                    TraceLogger::new(default_log_dir()).record(
+                        "voice_gate",
+                        json!({"decision": "accept", "reason": format!("{reason:?}"), "chars": stripped.chars().count()}),
+                    );
                     emit(
                         &tx,
                         &ctx,
@@ -379,7 +414,7 @@ pub fn dispatch_local_voice_clip(
                     } else {
                         rich.spoken_text.clone()
                     };
-                    (rich.spoken_text, fb, rich.language.as_hint().to_string())
+                    (rich.spoken_text, fb, rich.language.as_tts_hint().to_string())
                 }
                 LocalTurnRichOutcome::NeedsCommandApproval { command, reason } => {
                     emit(
@@ -422,7 +457,7 @@ pub fn dispatch_local_voice_clip(
             } else {
                 rich.spoken_text.clone()
             };
-            (rich.spoken_text, fb, rich.language.as_hint().to_string())
+            (rich.spoken_text, fb, rich.language.as_tts_hint().to_string())
         };
 
         if voice.audio_gen.load(Ordering::Acquire) == my_gen {
@@ -565,7 +600,18 @@ pub async fn poll_always_on_vad(
                     return;
                 };
                 let trimmed =
-                    trim_silence_pcm16(&samples, rate, DEFAULT_VAD_SPEECH_DBFS, VAD_TRIM_PAD_MS);
+                    trim_silence_pcm16(&samples, rate, DEFAULT_VAD_TRIM_DBFS, VAD_TRIM_PAD_MS);
+                let rms_db = compute_rms_dbfs(&samples);
+                TraceLogger::new(default_log_dir()).record(
+                    "voice_vad_clip",
+                    json!({
+                        "raw_samples": samples.len(),
+                        "trimmed_samples": trimmed.len(),
+                        "sample_rate": rate,
+                        "rms_dbfs": (rms_db * 10.0).round() / 10.0,
+                        "kept": !trimmed.is_empty(),
+                    }),
+                );
                 if trimmed.is_empty() {
                     return;
                 }

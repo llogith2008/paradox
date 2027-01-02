@@ -19,9 +19,12 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use crate::agent::conversational::{strip_emojis_and_symbols, strip_step_counters};
+use crate::agent::trace_log::{default_log_dir, TraceLogger};
 use crate::error::NodeError;
+use serde_json::json;
 
-const MAX_TTS_CHARS: usize = 320;
+const MAX_TTS_CHARS: usize = 160;
 const EN_VOICE_FILE: &str = "en_US-lessac-medium.onnx";
 const TA_VOICE_FILE: &str = "ta_IN-google-medium.onnx";
 #[cfg(target_os = "windows")]
@@ -164,30 +167,28 @@ pub fn is_voice_stop_phrase(text: &str) -> bool {
     )
 }
 
-/// Strip markdown formatting, URLs, receipts, and verbose telemetry before feeding text to TTS.
+/// Strip markdown formatting, emojis, URLs, receipts, and verbose telemetry before feeding text to TTS.
 pub fn clean_text_for_tts(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len().min(MAX_TTS_CHARS));
-    for word in raw.split_whitespace() {
-        if word.starts_with("http://") || word.starts_with("https://") {
+    let base = strip_emojis_and_symbols(&strip_step_counters(raw));
+    let mut out = String::with_capacity(base.len().min(MAX_TTS_CHARS));
+    for word in base.split_whitespace() {
+        if word.starts_with("http://")
+            || word.starts_with("https://")
+            || word.starts_with("file://")
+            || word.starts_with("ms-settings:")
+        {
             continue;
         }
-        if word.starts_with("(fast=") || word == "·" || word.starts_with("expert=") {
+        if word.starts_with("(fast=") || word.starts_with("expert=") {
             continue;
         }
-        let cleaned: String = word
-            .chars()
-            .filter(|c| !matches!(c, '*' | '`' | '#' | '~' | '«' | '»' | '✓' | '✗' | '⏹' | '⏸'))
-            .collect();
-        if cleaned.is_empty() {
-            continue;
+        if out.chars().count() + word.chars().count() + 1 > MAX_TTS_CHARS {
+            break;
         }
         if !out.is_empty() {
             out.push(' ');
         }
-        if out.len() + cleaned.len() > MAX_TTS_CHARS {
-            break;
-        }
-        out.push_str(&cleaned);
+        out.push_str(word);
     }
     out.trim().trim_end_matches('(').trim().to_string()
 }
@@ -359,26 +360,29 @@ impl LocalTts {
         let my_gen = self.gen.fetch_add(1, Ordering::AcqRel) + 1;
         let want_tamil =
             contains_tamil_script(&cleaned) || lang_hint.to_ascii_lowercase().starts_with("ta");
+        let lang_hint_owned = lang_hint.to_string();
 
         let selected_engine = if want_tamil {
             if let (Some(ta_bin), Some(ta_onnx)) = (find_bundled_piper_ta(), find_tts_voice(true)) {
-                Some((ta_bin, ta_onnx, "--output-file", cleaned.clone()))
+                Some(("piper-ta", ta_bin, ta_onnx, "--output-file", cleaned.clone()))
             } else if !contains_tamil_script(en_fallback) && !en_fallback.trim().is_empty() {
                 // Dev build without piper-ta sidecar: speak clean English fallback on Piper EN.
                 find_bundled_piper()
                     .zip(find_tts_voice(false))
-                    .map(|(en_bin, en_onnx)| (en_bin, en_onnx, "--output_file", clean_text_for_tts(en_fallback)))
+                    .map(|(en_bin, en_onnx)| ("piper-en-fallback", en_bin, en_onnx, "--output_file", clean_text_for_tts(en_fallback)))
             } else {
                 None
             }
         } else {
             find_bundled_piper()
                 .zip(find_tts_voice(false))
-                .map(|(en_bin, en_onnx)| (en_bin, en_onnx, "--output_file", cleaned.clone()))
+                .map(|(en_bin, en_onnx)| ("piper-en", en_bin, en_onnx, "--output_file", cleaned.clone()))
         };
 
-        // Priority 1: Bundled offline neural TTS (`piper-ta` for TA, `piper` 1.2 for EN).
-        if let Some(((piper_bin, piper_dir), voice_onnx, out_flag, text_owned)) = selected_engine {
+        // Priority 1: Bundled offline neural TTS (`piper-ta` for TA/Tanglish, `piper` 1.2 for EN).
+        if let Some((engine_label, (piper_bin, piper_dir), voice_onnx, out_flag, text_owned)) =
+            selected_engine
+        {
             self.speaking.store(true, Ordering::Release);
             let slot_ref = Arc::clone(&self.active_child);
             let flag_ref = Arc::clone(&self.speaking);
@@ -416,6 +420,7 @@ impl LocalTts {
                 }
 
                 let mut piper_ok = false;
+                let mut exit_code: Option<i32> = None;
                 if let Ok(mut child) = cmd.spawn() {
                     if let Some(mut stdin) = child.stdin.take() {
                         let _ = stdin.write_all(text_owned.as_bytes());
@@ -435,26 +440,52 @@ impl LocalTts {
                                 Some(c) if c.id() == pid => match c.try_wait() {
                                     Ok(Some(st)) => {
                                         let _ = slot.take();
-                                        Some(st.success())
+                                        Some((st.success(), st.code()))
                                     }
                                     Ok(None) => None,
                                     Err(_) => {
                                         let _ = slot.take();
-                                        Some(false)
+                                        Some((false, None))
                                     }
                                 },
                                 _ => return,
                             },
                             Err(_) => return,
                         };
-                        if let Some(ok) = state {
-                            piper_ok = ok
-                                && fs::metadata(&tmp_wav)
-                                    .map(|m| m.len() > 44)
-                                    .unwrap_or(false);
+                        if let Some((ok, code)) = state {
+                            exit_code = code;
+                            let wav_len = fs::metadata(&tmp_wav).map(|m| m.len()).unwrap_or(0);
+                            piper_ok = ok && wav_len > 44;
+                            TraceLogger::new(default_log_dir()).record(
+                                "voice_tts",
+                                json!({
+                                    "engine": engine_label,
+                                    "lang_hint": lang_hint_owned,
+                                    "want_tamil": want_tamil,
+                                    "ok": piper_ok,
+                                    "exit_code": exit_code,
+                                    "wav_bytes": wav_len,
+                                    "spoken_chars": text_owned.chars().count(),
+                                    "fallback": !piper_ok,
+                                }),
+                            );
                             break;
                         }
                     }
+                } else {
+                    TraceLogger::new(default_log_dir()).record(
+                        "voice_tts",
+                        json!({
+                            "engine": engine_label,
+                            "lang_hint": lang_hint_owned,
+                            "want_tamil": want_tamil,
+                            "ok": false,
+                            "exit_code": exit_code,
+                            "wav_bytes": 0,
+                            "spoken_chars": text_owned.chars().count(),
+                            "fallback": true,
+                        }),
+                    );
                 }
 
                 if gen_ref.load(Ordering::Acquire) != my_gen {
@@ -557,7 +588,7 @@ mod tests {
         assert!(!contains_tamil_script("Hello buddy"));
 
         let cleaned = clean_text_for_tts(
-            "**Opened** `Apple Music` ✓ https://example.com (fast=2 · expert=0)",
+            "**Opened** `Apple Music` ✓ 😊🔥 https://example.com (fast=2 · expert=0)",
         );
         assert_eq!(cleaned, "Opened Apple Music");
 

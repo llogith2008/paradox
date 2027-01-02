@@ -17,11 +17,14 @@ const MAX_WAV_BYTES: usize = 64 * 1024 * 1024;
 /// Noise floor returned for empty or silent buffers (dBFS).
 const SILENCE_FLOOR_DBFS: f32 = -96.0;
 /// Default RMS energy threshold for hands-free utterance detection (dBFS).
-pub const DEFAULT_VAD_SPEECH_DBFS: f32 = -30.0;
+/// `-38.0` matches typical built-in laptop array mics without requiring raised voice.
+pub const DEFAULT_VAD_SPEECH_DBFS: f32 = -38.0;
+/// Softer RMS threshold used when trimming captured clip edges so word starts/ends stay intact.
+pub const DEFAULT_VAD_TRIM_DBFS: f32 = -42.0;
 /// Minimum sustained speech required before trailing silence can end an utterance (ms).
-pub const DEFAULT_VAD_MIN_SPEECH_MS: u32 = 250;
+pub const DEFAULT_VAD_MIN_SPEECH_MS: u32 = 200;
 /// Trailing silence duration that marks a hands-free utterance complete (ms).
-pub const DEFAULT_VAD_TRAILING_SILENCE_MS: u32 = 900;
+pub const DEFAULT_VAD_TRAILING_SILENCE_MS: u32 = 1300;
 /// Brief dip tolerance before an under-threshold impulse resets (ms).
 const VAD_SHORT_GAP_RESET_MS: u32 = 200;
 
@@ -1311,22 +1314,21 @@ mod tests {
         }
         assert!(!vad.is_utterance_ready());
 
-        // Sustained speech (>= 250ms).
-        assert!(!vad.push_chunk_rms(-24.0, 100));
-        assert!(!vad.push_chunk_rms(-22.0, 100));
-        assert!(!vad.push_chunk_rms(-25.0, 100));
+        // Sustained speech (>= 200ms).
+        assert!(!vad.push_chunk_rms(-32.0, 100));
+        assert!(vad.push_chunk_rms(-35.0, 100));
         assert!(vad.heard_speech());
         assert!(!vad.is_utterance_ready());
 
-        // Mid-utterance pause (< 900ms) followed by resumed speech resets trailing silence.
-        for _ in 0..6 {
+        // Mid-utterance pause (< 1300ms) followed by resumed speech resets trailing silence.
+        for _ in 0..9 {
             assert!(!vad.push_chunk_rms(-55.0, 100));
         }
         assert!(!vad.is_utterance_ready());
-        assert!(!vad.push_chunk_rms(-26.0, 100));
+        assert!(!vad.push_chunk_rms(-34.0, 100));
 
-        // Now 900ms of trailing silence marks the utterance ready.
-        for _ in 0..8 {
+        // Now 1300ms of trailing silence marks the utterance ready.
+        for _ in 0..12 {
             assert!(!vad.push_chunk_rms(-58.0, 100));
         }
         assert!(vad.push_chunk_rms(-58.0, 100));
