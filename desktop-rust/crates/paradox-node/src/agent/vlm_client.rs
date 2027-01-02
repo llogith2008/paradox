@@ -151,15 +151,43 @@ impl HttpVlmClient {
         let url = self.openai_chat_url()?;
         let headers = self.openai_headers()?;
         let t0 = Instant::now();
-        let resp = self
-            .client
-            .post(&url)
-            .headers(headers)
-            .json(&payload)
-            .timeout(timeout)
-            .send()
-            .await
-            .map_err(|e| NodeError::Config(format!("{} request failed: {e}", self.cfg.id)))?;
+        let mut last_err = None;
+        let mut resp_opt = None;
+        for attempt in 0..2 {
+            match self
+                .client
+                .post(&url)
+                .headers(headers.clone())
+                .json(&payload)
+                .timeout(timeout)
+                .send()
+                .await
+            {
+                Ok(r) => {
+                    resp_opt = Some(r);
+                    break;
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    let transient = e.is_connect()
+                        || msg.to_ascii_lowercase().contains("dns")
+                        || msg.to_ascii_lowercase().contains("getaddrinfo");
+                    last_err = Some(msg);
+                    if attempt == 0 && transient {
+                        tokio::time::sleep(Duration::from_millis(450)).await;
+                        continue;
+                    }
+                    break;
+                }
+            }
+        }
+        let resp = resp_opt.ok_or_else(|| {
+            NodeError::Config(format!(
+                "{} request failed: {}",
+                self.cfg.id,
+                last_err.unwrap_or_default()
+            ))
+        })?;
         let status = resp.status();
         let body = resp
             .text()
@@ -203,15 +231,42 @@ impl HttpVlmClient {
     ) -> Result<VlmResponse, NodeError> {
         let url = self.gemini_url()?;
         let t0 = Instant::now();
-        let resp = self
-            .client
-            .post(&url)
-            .header(CONTENT_TYPE, "application/json")
-            .json(&payload)
-            .timeout(timeout)
-            .send()
-            .await
-            .map_err(|e| NodeError::Config(format!("gemini request failed: {e}")))?;
+        let mut last_err = None;
+        let mut resp_opt = None;
+        for attempt in 0..2 {
+            match self
+                .client
+                .post(&url)
+                .header(CONTENT_TYPE, "application/json")
+                .json(&payload)
+                .timeout(timeout)
+                .send()
+                .await
+            {
+                Ok(r) => {
+                    resp_opt = Some(r);
+                    break;
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    let transient = e.is_connect()
+                        || msg.to_ascii_lowercase().contains("dns")
+                        || msg.to_ascii_lowercase().contains("getaddrinfo");
+                    last_err = Some(msg);
+                    if attempt == 0 && transient {
+                        tokio::time::sleep(Duration::from_millis(450)).await;
+                        continue;
+                    }
+                    break;
+                }
+            }
+        }
+        let resp = resp_opt.ok_or_else(|| {
+            NodeError::Config(format!(
+                "gemini request failed: {}",
+                last_err.unwrap_or_default()
+            ))
+        })?;
         let status = resp.status();
         let body = resp
             .text()

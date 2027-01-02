@@ -212,6 +212,10 @@ impl SkydiveCursorAgent {
             "\nApp shortcut hint: in WhatsApp, press «key ctrl+f» to search chats, click the contact, then «type! \"message\"» to send ONCE."
         } else if aw.contains("settings") {
             "\nApp shortcut hint: in Windows Settings, press «key ctrl+f» to search settings directly."
+        } else if aw.contains("calculator") || g.contains("calculat") {
+            "\nApp shortcut hint: in Calculator, DO NOT click 'Keep on top' or 'Maximize' — prefer «type! \"25+17\"» directly (or «click_id N» on keypad buttons)."
+        } else if aw.contains("paint") || g.contains("paint") || g.contains("draw") {
+            "\nApp shortcut hint: in MS Paint, select a shape/color via «click_id N» first (e.g. Rectangle/Triangle/Red), then «draw x1,y1 x2,y2 ...» on the white canvas."
         } else {
             ""
         }
@@ -359,6 +363,11 @@ impl SkydiveCursorAgent {
             "CLICK_SCREEN" => {
                 let x = args["x"].as_i64().unwrap_or(0);
                 let y = args["y"].as_i64().unwrap_or(0);
+                if !(0..=1000).contains(&x) || !(0..=1000).contains(&y) {
+                    return Err(format!(
+                        "axis out of range ({x},{y}) — normalized coordinates must be 0..1000"
+                    ));
+                }
                 let btn = match args["button"].as_str().unwrap_or("left") {
                     "right" => MouseButton::Right,
                     "middle" => MouseButton::Middle,
@@ -1052,14 +1061,17 @@ impl SkydiveCursorAgent {
             }
 
             if let Some(err) = exec_err {
-                // Recover cleanly from invalid click_id hallucinations instead of aborting the whole task!
-                if err.starts_with("invalid click_id") && step_idx < clamped {
+                // Recover cleanly from invalid click_id or out-of-range raw-pixel coordinates (e.g. x=1536)!
+                if (err.starts_with("invalid click_id") || err.starts_with("axis out of range"))
+                    && step_idx < clamped
+                {
+                    let is_axis = err.starts_with("axis out of range");
                     self.log(
                         "action_error",
                         json!({"step": step_idx, "error": err, "uia_count": elems.len()}),
                     );
                     on_progress(
-                        format!("Step {step_idx}/{clamped}: [RECOVER] {err} (UIA={}) — switching to visual x,y", elems.len()),
+                        format!("Step {step_idx}/{clamped}: [RECOVER] {err} (UIA={})", elems.len()),
                         step_idx,
                         clamped,
                     );
@@ -1068,15 +1080,23 @@ impl SkydiveCursorAgent {
                         tier: tier.as_str().into(),
                         detail: err.clone(),
                         changed: false,
-                        verdict: "INVALID_ID".into(),
+                        verdict: if is_axis { "AXIS_ERROR" } else { "INVALID_ID" }.into(),
                         roi_pct: None,
                         latency_ms: resp.latency_ms,
                     });
-                    stall_note = format!(
-                        "ERROR: {err}. Available UIA boxes: {}. DO NOT use click_id above {} — use raw «click x,y» or keyboard shortcuts!",
-                        elems.len(),
-                        elems.len()
-                    );
+                    stall_note = if is_axis {
+                        format!(
+                            "ERROR: {err}. DO NOT output raw pixels (>1000)! Use «click_id N» or divide pixel x,y by screen {w}x{h} and multiply by 1000.",
+                            w = frame.width,
+                            h = frame.height
+                        )
+                    } else {
+                        format!(
+                            "ERROR: {err}. Available UIA boxes: {}. DO NOT use click_id above {} — use raw «click x,y» (0..1000) or keyboard shortcuts!",
+                            elems.len(),
+                            elems.len()
+                        )
+                    };
                     escalate_next = true;
                     no_change_streak += 1;
                     if no_change_streak >= 4 {
@@ -1759,5 +1779,29 @@ mod tests {
         assert!(p0.contains("Last active app: Apple Music"), "missing memory block: {p0}");
         let p1 = &prompts[1];
         assert!(p1.contains("invalid click_id [7]"), "missing recovery error note: {p1}");
+    }
+
+    #[tokio::test]
+    async fn skydive_recovers_from_raw_pixel_axis_error() {
+        let mock = Arc::new(ChangingFramePlatform {
+            inner: MockPlatform::new(1920, 1080),
+            click_count: Mutex::new(0),
+        });
+        let vlm = Arc::new(ScriptedVlm::new(vec![
+            "«click 1536,375»",
+            "«click 500,500»",
+        ]));
+        let router = Arc::new(TwoBrainRouter::new(
+            Arc::clone(&vlm) as Arc<dyn VlmBackend>,
+            None,
+            None,
+        ));
+        let agent = SkydiveCursorAgent::new(mock, router);
+        let report = agent.run_goal("click center", 2, |_, _, _| {}).await;
+        assert_eq!(report.steps.len(), 2);
+        assert_eq!(report.steps[0].verdict, "AXIS_ERROR");
+        assert!(report.steps[1].changed);
+        let prompts = vlm.prompts.lock().unwrap();
+        assert!(prompts[1].contains("axis out of range (1536,375)"));
     }
 }
